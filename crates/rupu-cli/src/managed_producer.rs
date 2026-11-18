@@ -27,6 +27,46 @@ impl AdmittedProducer {
         })
     }
 
+    /// A bounded provider operation can be dropped at an await boundary. This
+    /// is deliberately separate from producer loops whose work has detached
+    /// descendants: cancellation never fabricates those descendants' endings.
+    pub(crate) async fn run_cancellable<T>(
+        self,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let Some((context, stamp)) = self.owner else {
+            return managed_work::scope(None, work).await;
+        };
+        let watch = context.cancellation_watch(&stamp)?;
+        let cancelled = async {
+            loop {
+                if watch.is_requested()? {
+                    return Ok::<(), std::io::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let (result, outcome) = managed_work::scope(Some(context.clone()), async move {
+            tokio::select! {
+                biased;
+                requested = cancelled => {
+                    match requested {
+                        Ok(()) => (Err(anyhow::anyhow!("operation cancelled by operator")), "cancelled"),
+                        Err(error) => (Err(error.into()), "failed"),
+                    }
+                }
+                result = work => {
+                    let outcome = if result.is_ok() { "execution_returned" } else { "failed" };
+                    (result, outcome)
+                }
+            }
+        }).await;
+        // The scoped provider future has been dropped before publishing a
+        // terminal outcome. An abandoned wrapper never reaches this point.
+        context.finish_observed(&stamp, outcome).await?;
+        result
+    }
+
     pub(crate) async fn run<T>(
         self,
         work: impl Future<Output = anyhow::Result<T>>,
@@ -56,6 +96,13 @@ pub(crate) async fn run<T>(
     work: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     AdmittedProducer::begin(kind)?.run(work).await
+}
+
+pub(crate) async fn run_cancellable<T>(
+    kind: &str,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    AdmittedProducer::begin(kind)?.run_cancellable(work).await
 }
 
 #[cfg(all(test, unix))]
@@ -106,6 +153,52 @@ mod tests {
                 .unwrap();
         assert_eq!(observed.as_deref(), Some(target.as_str()));
         assert_eq!(context.snapshot(100).unwrap().total_unresolved, 0);
+    }
+
+    #[tokio::test]
+    async fn exact_generation_cancel_drops_provider_then_records_terminal() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = context(temp.path());
+        let admitted = managed_work::scope(Some(context.clone()), async {
+            AdmittedProducer::begin("definition_generation").unwrap()
+        })
+        .await;
+        let owner = admitted.owner.as_ref().unwrap().1.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct OnDrop(Arc<AtomicBool>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let in_work = entered.clone();
+        let on_drop = dropped.clone();
+        let task = tokio::spawn(admitted.run_cancellable(async move {
+            let _drop = OnDrop(on_drop);
+            in_work.store(true, Ordering::SeqCst);
+            std::future::pending::<anyhow::Result<()>>().await
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !entered.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        context.request_cancel(&owner).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled by operator"));
+        assert!(dropped.load(Ordering::SeqCst));
+        let snapshot = context.snapshot(100).unwrap();
+        assert_eq!(snapshot.total_unresolved, 0);
+        assert_eq!(snapshot.terminal_count, 1);
     }
 
     #[tokio::test]

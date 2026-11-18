@@ -46,6 +46,22 @@ impl RuntimeDefinitionGenerator {
 #[async_trait::async_trait]
 impl DefinitionGenerator for RuntimeDefinitionGenerator {
     async fn generate(&self, req: GenerateDefRequest) -> Result<GeneratedDef, GenDefError> {
+        // Admission precedes credential resolution and provider setup. Keep
+        // typed generation errors while the journal records execution return.
+        crate::managed_producer::run_cancellable("definition_generation", async {
+            Ok(self.generate_inner(req).await)
+        })
+        .await
+        .map_err(|error| GenDefError::Failed(error.to_string()))?
+    }
+
+    async fn available_models(&self) -> Vec<ProviderModels> {
+        self.available_models_inner().await
+    }
+}
+
+impl RuntimeDefinitionGenerator {
+    async fn generate_inner(&self, req: GenerateDefRequest) -> Result<GeneratedDef, GenDefError> {
         // Loaded here (rather than at its previous spot, right before
         // `gen_provider_config` below) so the SAME config also builds the
         // resolver: a declared account's SSO credential must be reachable
@@ -99,7 +115,7 @@ impl DefinitionGenerator for RuntimeDefinitionGenerator {
         })
     }
 
-    async fn available_models(&self) -> Vec<ProviderModels> {
+    async fn available_models_inner(&self) -> Vec<ProviderModels> {
         // Mirrors `generate` above: build the resolver from this same
         // config so a declared account's SSO credential (not just the
         // bare `DEFAULT_GEN_MODELS` vendor names) is reflected here too.
@@ -143,6 +159,34 @@ mod tests {
         assert!(req(DefKind::Agent).available_skills.is_empty());
     }
 
+    #[tokio::test]
+    async fn fenced_generation_is_refused_before_provider_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let context = rupu_runtime::managed_work::Context::activate(
+            tmp.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        context.fence().unwrap();
+        let adapter = RuntimeDefinitionGenerator {
+            global_dir: context.global_dir.clone(),
+        };
+        let result = rupu_runtime::managed_work::scope(
+            Some(context.clone()),
+            adapter.generate(GenerateDefRequest {
+                kind: DefKind::Agent,
+                description: "never sent".into(),
+                provider: None,
+                model: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(GenDefError::Failed(message)) if message.contains("admission is closed"))
+        );
+        assert_eq!(context.snapshot(10).unwrap().terminal_count, 0);
+    }
+
     const VALID_AGENT_MD: &str = "---\nname: a\ndescription: d\nprovider: anthropic\nmodel: claude-sonnet-4-6\n---\n\nbody\n";
 
     #[tokio::test]
@@ -158,16 +202,26 @@ mod tests {
         let adapter = RuntimeDefinitionGenerator {
             global_dir: tmp.path().to_path_buf(),
         };
-        let out = adapter
-            .generate(GenerateDefRequest {
+        let context = rupu_runtime::managed_work::Context::activate(
+            tmp.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        let out = rupu_runtime::managed_work::scope(
+            Some(context.clone()),
+            adapter.generate(GenerateDefRequest {
                 kind: DefKind::Agent,
                 description: "x".into(),
                 provider: Some("anthropic".into()),
                 model: Some("claude-sonnet-4-6".into()),
-            })
-            .await
-            .expect("ok");
+            }),
+        )
+        .await
+        .expect("ok");
         std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
         assert!(out.raw.contains("name: a"));
+        let snapshot = context.snapshot(10).unwrap();
+        assert_eq!(snapshot.total_unresolved, 0);
+        assert_eq!(snapshot.terminal_count, 1);
     }
 }
