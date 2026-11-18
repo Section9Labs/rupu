@@ -208,7 +208,6 @@ enum Job {
     Workspace(PathBuf, String),
     Project(PathBuf),
     Worker(PathBuf, String),
-    TerminalProof(OwnerStamp),
 }
 impl Job {
     fn path_bytes(&self) -> usize {
@@ -220,17 +219,18 @@ impl Job {
             | Self::Workspace(path, id)
             | Self::Worker(path, id) => path.as_os_str().len() + id.len(),
             Self::Queue(path, session, file) => path.as_os_str().len() + session.len() + file.len(),
-            Self::TerminalProof(owner) => {
-                owner.instance_id.len()
-                    + owner.launch_id.len()
-                    + owner.intent_id.len()
-                    + owner.target.len()
-                    + owner.kind.len()
-                    + owner.parent_intent.as_ref().map_or(0, String::len)
-                    + owner.continuation_of.as_ref().map_or(0, String::len)
-            }
         }
     }
+}
+
+fn owner_bytes(owner: &OwnerStamp) -> usize {
+    owner.instance_id.len()
+        + owner.launch_id.len()
+        + owner.intent_id.len()
+        + owner.target.len()
+        + owner.kind.len()
+        + owner.parent_intent.as_ref().map_or(0, String::len)
+        + owner.continuation_of.as_ref().map_or(0, String::len)
 }
 
 struct Cursor {
@@ -298,6 +298,7 @@ struct Scan {
     key: Key,
     phase: Phase,
     jobs: VecDeque<Job>,
+    proof_jobs: VecDeque<OwnerStamp>,
     cursor: Option<Cursor>,
     visited: BTreeSet<(PathBuf, String)>,
     proofs: Vec<(PathBuf, Fingerprint)>,
@@ -318,6 +319,7 @@ impl Scan {
             key,
             phase: Phase::Scanning,
             jobs: VecDeque::new(),
+            proof_jobs: VecDeque::new(),
             cursor: None,
             visited: BTreeSet::new(),
             proofs: Vec::new(),
@@ -441,7 +443,7 @@ impl Scan {
     fn merge_leaf(&mut self, _context: &Context, leaf: observe::Leaf) -> usize {
         let work = leaf.observation.scanned_entries + leaf.observation.inspected_records + 1;
         for owner in leaf.terminal_owners {
-            self.jobs.push_back(Job::TerminalProof(owner));
+            self.proof_jobs.push_back(owner);
         }
         self.observation.complete &= leaf.observation.complete;
         self.observation.scanned_entries += leaf.observation.scanned_entries;
@@ -514,6 +516,15 @@ impl Scan {
                 continue;
             }
             let Some(job) = self.jobs.pop_front() else {
+                if !self.proof_jobs.is_empty() {
+                    let checked = self.check_proofs(context);
+                    work += checked;
+                    self.processed += checked;
+                    if self.retry_later {
+                        break;
+                    }
+                    continue;
+                }
                 for id in std::mem::take(&mut self.deferred) {
                     if !self.covered.contains(&id) {
                         self.block("standalone_runs", Some(&id), "ownership_not_recorded");
@@ -528,7 +539,9 @@ impl Scan {
                 break;
             }
         }
-        if self.jobs.iter().map(Job::path_bytes).sum::<usize>() > MAX_PATH_BYTES {
+        let pending_bytes = self.jobs.iter().map(Job::path_bytes).sum::<usize>()
+            + self.proof_jobs.iter().map(owner_bytes).sum::<usize>();
+        if pending_bytes > MAX_PATH_BYTES {
             self.block("inventory", None, "qualification_capacity");
             self.phase = Phase::Blocked;
         }
@@ -548,6 +561,36 @@ impl Scan {
         }
         work
     }
+    fn check_proofs(&mut self, context: &Context) -> usize {
+        let count = self.proof_jobs.len().min(64);
+        let batch = self.proof_jobs.drain(..count).collect::<Vec<_>>();
+        let ids = batch
+            .iter()
+            .map(|owner| owner.intent_id.clone())
+            .collect::<Vec<_>>();
+        match context.intent_records(&ids) {
+            Ok(records) if records.len() == batch.len() => {
+                for (owner, record) in batch.iter().zip(records) {
+                    if record.owner != *owner || record.state != IntentState::Terminal {
+                        self.block(
+                            "history",
+                            Some(&owner.target),
+                            "terminal_managed_proof_unavailable",
+                        );
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                for owner in batch.iter().rev() {
+                    self.proof_jobs.push_front(owner.clone());
+                }
+                self.retry_later = true;
+            }
+            _ => self.block("history", None, "terminal_managed_proof_unavailable"),
+        }
+        batch.len()
+    }
+
     fn cursor_step(&mut self) -> usize {
         let mut cursor = self.cursor.take().unwrap();
         match cursor.entries.next() {
@@ -751,25 +794,6 @@ impl Scan {
                 ));
                 2
             }
-            Job::TerminalProof(owner) => {
-                match context.intent_record(&owner.intent_id) {
-                    Ok(record)
-                        if record.owner == owner && record.state == IntentState::Terminal =>
-                    {
-                        ()
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        self.jobs.push_front(Job::TerminalProof(owner));
-                        self.retry_later = true;
-                    }
-                    _ => self.block(
-                        "history",
-                        Some(&owner.target),
-                        "terminal_managed_proof_unavailable",
-                    ),
-                }
-                1
-            }
             Job::Worker(path, file) => {
                 self.remember(&path.join(file));
                 self.block("autoflow_workers", None, "producer_lease_not_reconciled");
@@ -788,7 +812,9 @@ impl Scan {
             phase: self.phase,
             processed_items: self.processed,
             work_this_advance: work,
-            pending_items: self.jobs.len() + usize::from(self.cursor.is_some()),
+            pending_items: self.jobs.len()
+                + self.proof_jobs.len()
+                + usize::from(self.cursor.is_some()),
             validated_items: self.validated,
             receipt: self.receipt.clone(),
             revision: self.key.revision,

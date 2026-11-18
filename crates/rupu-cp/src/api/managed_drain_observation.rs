@@ -1148,6 +1148,7 @@ mod tests {
                     owner,
                     state: IntentState::Running,
                     pid: None,
+                    supervisor_pid: None,
                     outcome: None,
                     cancel_requested: false,
                     storage_roots: Vec::new(),
