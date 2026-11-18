@@ -65,6 +65,7 @@ struct Scan<'a> {
     incremental: bool,
     terminal_owners: Vec<OwnerStamp>,
     parked_owners: Vec<OwnerStamp>,
+    remote_owners: Vec<OwnerStamp>,
 }
 
 pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
@@ -88,6 +89,7 @@ pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
         incremental: false,
         terminal_owners: Vec::new(),
         parked_owners: Vec::new(),
+        remote_owners: Vec::new(),
     };
     if !snapshot.complete || snapshot.truncated {
         scan.block("journal", None, "incomplete_journal");
@@ -495,6 +497,11 @@ impl Scan<'_> {
                                 match serde_json::from_value::<OwnerStamp>(sidecar["owner"].clone())
                                 {
                                     Ok(owner)
+                                        if owner.target == id && owner.kind == "remote_unit" =>
+                                    {
+                                        self.remote_owners.push(owner);
+                                    }
+                                    Ok(owner)
                                         if owner.target == id
                                             && kinds.contains(&owner.kind.as_str()) =>
                                     {
@@ -545,7 +552,21 @@ impl Scan<'_> {
             } else {
                 None
             };
-            if let Some(owner) = parked {
+            let remote = if self.incremental && recorded_execution_status(current) {
+                current
+                    .get("managed_owner")
+                    .cloned()
+                    .and_then(|raw| serde_json::from_value::<OwnerStamp>(raw).ok())
+                    .filter(|owner| owner.kind == "remote_unit" && owner.target == id)
+            } else {
+                None
+            };
+            if let Some(owner) = remote {
+                // Only exact child/parent private provenance can exclude this
+                // mirror. Its process IDs and backend labels are not evidence.
+                self.remote_owners.push(owner);
+                self.covered_runs.insert(id.to_owned());
+            } else if let Some(owner) = parked {
                 // This is only a candidate. The incremental scanner must prove
                 // the exact archived receipt and storage binding before exposing
                 // an action. A returned execution is not a cancelled workflow.
@@ -867,6 +888,22 @@ pub(super) fn safe_target(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
 }
 
+pub(super) fn recorded_execution_status(record: &Value) -> bool {
+    matches!(
+        record.get("status").and_then(Value::as_str),
+        Some(
+            "pending"
+                | "running"
+                | "completed"
+                | "failed"
+                | "awaiting_approval"
+                | "rejected"
+                | "cancelled"
+                | "paused"
+        )
+    )
+}
+
 pub(super) fn parked_workflow_record(record: &Value, id: &str) -> bool {
     record.get("id").and_then(Value::as_str) == Some(id)
         && matches!(
@@ -1016,6 +1053,7 @@ pub(super) struct Leaf {
     pub deferred_metadata: BTreeSet<String>,
     pub terminal_owners: Vec<OwnerStamp>,
     pub parked_owners: Vec<OwnerStamp>,
+    pub remote_owners: Vec<OwnerStamp>,
     pub next_offset: Option<usize>,
 }
 
@@ -1045,6 +1083,7 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
         incremental: true,
         terminal_owners: Vec::new(),
         parked_owners: Vec::new(),
+        remote_owners: Vec::new(),
     };
     let mut next_offset = None;
     if let Ok(dir) = open_absolute(path) {
@@ -1170,6 +1209,7 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
         deferred_metadata: scan.deferred_metadata,
         terminal_owners: scan.terminal_owners,
         parked_owners: scan.parked_owners,
+        remote_owners: scan.remote_owners,
         next_offset,
     }
 }

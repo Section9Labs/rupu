@@ -11,7 +11,10 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -20,7 +23,7 @@ const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT: usize = 1000;
 const ADVANCE_TARGET: usize = 256;
 const ADVANCE_TIME: Duration = Duration::from_secs(2);
-const RECEIPT_TTL: Duration = Duration::from_secs(5);
+const BLOCKED_RECHECK_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
@@ -31,9 +34,10 @@ struct Key {
     fenced: bool,
     roots: Vec<StorageRoot>,
     global: PathBuf,
+    invalidation: u64,
 }
 impl Key {
-    fn new(context: &Context, snapshot: &Snapshot) -> Self {
+    fn new(context: &Context, snapshot: &Snapshot, invalidation: u64) -> Self {
         Self {
             instance: snapshot.instance_id.clone(),
             generation: snapshot.generation,
@@ -42,6 +46,7 @@ impl Key {
             fenced: snapshot.fenced,
             roots: snapshot.storage_roots.clone(),
             global: context.global_dir.clone(),
+            invalidation,
         }
     }
 }
@@ -79,6 +84,7 @@ pub(crate) struct Qualification {
 #[derive(Default)]
 pub(crate) struct Cache {
     state: Mutex<Option<Scan>>,
+    invalidation: AtomicU64,
 }
 
 impl Cache {
@@ -107,32 +113,33 @@ impl Cache {
             });
             return result;
         }
-        let key = Key::new(context, snapshot);
+        let key = Key::new(context, snapshot, self.invalidation.load(Ordering::Acquire));
         if held.as_ref().is_none_or(|state| {
             state.key != key
                 || state.phase == Phase::Blocked
                     && state
                         .completed_at
-                        .is_some_and(|at| at.elapsed() > RECEIPT_TTL)
+                        .is_some_and(|at| at.elapsed() > BLOCKED_RECHECK_DELAY)
         }) {
             *held = Some(Scan::new(key));
         }
         let scan = held.as_mut().unwrap();
-        if scan.phase == Phase::Complete
-            && scan
-                .completed_at
-                .is_some_and(|at| at.elapsed() > RECEIPT_TTL)
-        {
-            scan.phase = Phase::Revalidating;
-            scan.validated = 0;
-            scan.receipt = None;
-        }
         let work = scan.advance(context, snapshot);
+        if scan.key.invalidation != self.invalidation.load(Ordering::Acquire) {
+            scan.invalidate();
+        }
         let result = scan.response(work);
         if scan.phase == Phase::Invalidated {
             *held = None;
         }
         result
+    }
+
+    /// Discard qualification after an authoritative artifact mutation, including
+    /// parked cancellation which need not change the execution journal. This is
+    /// nonblocking and does not acquire the cache or admission lock.
+    pub(crate) fn invalidate(&self) {
+        self.invalidation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Pure cache lookup for the exact fenced-revision stop guard. No files,
@@ -144,13 +151,16 @@ impl Cache {
     ) -> Option<String> {
         let state = self.state.try_lock().ok()?;
         let scan = state.as_ref()?;
-        if scan.key == Key::new(context, snapshot)
+        if snapshot.fenced
+            && snapshot.complete
+            && !snapshot.truncated
+            && snapshot.total_unresolved == 0
+            && snapshot.storage_roots.len() == snapshot.total_storage_roots
+            && scan.key == Key::new(context, snapshot, self.invalidation.load(Ordering::Acquire))
             && scan.phase == Phase::Complete
             && scan.observation.complete
             && scan.observation.blockers.is_empty()
-            && scan
-                .completed_at
-                .is_some_and(|at| at.elapsed() <= RECEIPT_TTL)
+            && scan.observation.owned.is_empty()
         {
             scan.receipt.clone()
         } else {
@@ -300,10 +310,12 @@ struct Scan {
     jobs: VecDeque<Job>,
     proof_jobs: VecDeque<OwnerStamp>,
     parked: BTreeMap<String, Option<PathBuf>>,
+    remote_mirrors: BTreeMap<String, Option<PathBuf>>,
     cursor: Option<Cursor>,
     visited: BTreeSet<(PathBuf, String)>,
     proofs: Vec<(PathBuf, Fingerprint)>,
     proof_index: BTreeMap<PathBuf, usize>,
+    external_mutable: BTreeSet<PathBuf>,
     path_bytes: usize,
     identifier_bytes: usize,
     processed: usize,
@@ -323,10 +335,12 @@ impl Scan {
             jobs: VecDeque::new(),
             proof_jobs: VecDeque::new(),
             parked: BTreeMap::new(),
+            remote_mirrors: BTreeMap::new(),
             cursor: None,
             visited: BTreeSet::new(),
             proofs: Vec::new(),
             proof_index: BTreeMap::new(),
+            external_mutable: BTreeSet::new(),
             path_bytes: 0,
             identifier_bytes: 0,
             processed: 0,
@@ -446,7 +460,12 @@ impl Scan {
     }
     fn merge_leaf(&mut self, _context: &Context, leaf: observe::Leaf) -> usize {
         let work = leaf.observation.scanned_entries + leaf.observation.inspected_records + 1;
-        for owner in leaf.terminal_owners.into_iter().chain(leaf.parked_owners) {
+        for owner in leaf
+            .terminal_owners
+            .into_iter()
+            .chain(leaf.parked_owners)
+            .chain(leaf.remote_owners)
+        {
             self.proof_jobs.push_back(owner);
         }
         self.observation.complete &= leaf.observation.complete;
@@ -507,7 +526,9 @@ impl Scan {
             if self.phase == Phase::Revalidating {
                 if self.validated < self.proofs.len() {
                     let (path, stamp) = &self.proofs[self.validated];
-                    if fingerprint(path).ok().as_ref() != Some(stamp) {
+                    if !self.external_mutable.contains(path)
+                        && fingerprint(path).ok().as_ref() != Some(stamp)
+                    {
                         self.invalidate();
                         break;
                     }
@@ -517,11 +538,14 @@ impl Scan {
                 }
                 match context.snapshot(1) {
                     Ok(current)
-                        if Key::new(context, &current) == self.key
+                        if Key::new(context, &current, self.key.invalidation) == self.key
                             && current.total_unresolved == 0
                             && current.complete =>
                     {
-                        self.phase = if self.observation.complete {
+                        self.phase = if self.observation.complete
+                            && self.observation.blockers.is_empty()
+                            && self.observation.owned.is_empty()
+                        {
                             Phase::Complete
                         } else {
                             Phase::Blocked
@@ -581,6 +605,18 @@ impl Scan {
                 .iter()
                 .map(|(id, path)| id.len() + path.as_ref().map_or(0, |p| p.as_os_str().len()))
                 .sum::<usize>();
+        let pending_bytes = pending_bytes
+            + self
+                .remote_mirrors
+                .iter()
+                .map(|(id, path)| id.len() + path.as_ref().map_or(0, |p| p.as_os_str().len()))
+                .sum::<usize>();
+        let pending_bytes = pending_bytes
+            + self
+                .external_mutable
+                .iter()
+                .map(|p| p.as_os_str().len())
+                .sum::<usize>();
         if pending_bytes > MAX_PATH_BYTES {
             self.block("inventory", None, "qualification_capacity");
             self.phase = Phase::Blocked;
@@ -591,7 +627,8 @@ impl Scan {
         if !matches!(self.phase, Phase::Invalidated | Phase::Blocked) {
             match context.snapshot(1) {
                 Ok(current)
-                    if Key::new(context, &current) == self.key && current.total_unresolved == 0 =>
+                    if Key::new(context, &current, self.key.invalidation) == self.key
+                        && current.total_unresolved == 0 =>
                 {
                     ()
                 }
@@ -604,19 +641,76 @@ impl Scan {
     fn check_proofs(&mut self, context: &Context) -> usize {
         let count = self.proof_jobs.len().min(64);
         let batch = self.proof_jobs.drain(..count).collect::<Vec<_>>();
-        let ids = batch
+        let mut ids = batch
             .iter()
             .map(|owner| owner.intent_id.clone())
             .collect::<Vec<_>>();
+        for owner in &batch {
+            if self.remote_mirrors.contains_key(&owner.intent_id) {
+                if let Some(parent) = &owner.parent_intent {
+                    ids.push(parent.clone());
+                }
+            }
+        }
         match context.intent_records(&ids) {
-            Ok(records) if records.len() == batch.len() => {
-                for (owner, record) in batch.iter().zip(records) {
+            Ok(records) if records.len() == ids.len() => {
+                let records = records
+                    .into_iter()
+                    .map(|record| (record.owner.intent_id.clone(), record))
+                    .collect::<BTreeMap<_, _>>();
+                for owner in &batch {
+                    let Some(record) = records.get(&owner.intent_id) else {
+                        self.block(
+                            "history",
+                            Some(&owner.target),
+                            "terminal_managed_proof_unavailable",
+                        );
+                        continue;
+                    };
                     if record.owner != *owner || record.state != IntentState::Terminal {
                         self.block(
                             "history",
                             Some(&owner.target),
                             "terminal_managed_proof_unavailable",
                         );
+                    } else if let Some(directory) =
+                        self.remote_mirrors.get(&owner.intent_id).cloned()
+                    {
+                        let parent = owner.parent_intent.as_ref().and_then(|id| records.get(id));
+                        let valid =
+                            record.outcome.as_deref() == Some("execution_returned")
+                                && parent.is_some_and(|parent| {
+                                    parent.owner.kind == "remote_unit"
+                                        && parent.owner.instance_id == owner.instance_id
+                                })
+                                && directory.as_ref().is_some_and(|directory| {
+                                    record.storage_roots.iter().any(|root| {
+                                        root.kind == "execution" && &root.path == directory
+                                    }) && remote_mirror_current(directory, owner)
+                                });
+                        if valid {
+                            if let Some(directory) = &directory {
+                                // Remote status/stream publication may continue.
+                                // Its immutable ownership sidecar remains in the
+                                // fingerprint set, and local runner adoption of
+                                // this exact mirror is refused by RunStore.
+                                self.external_mutable.insert(directory.clone());
+                                self.external_mutable.insert(directory.join("run.json"));
+                            }
+                            if self.observation.external.len() < MAX_OUTPUT {
+                                self.observation.external.push(observe::ExcludedWork {
+                                    collection: "remote_mirrors",
+                                    target: owner.target.clone(),
+                                    reason: "verified_remote_mirror",
+                                });
+                            }
+                        } else {
+                            self.block(
+                                "remote_mirrors",
+                                Some(&owner.target),
+                                "remote_origin_not_proven",
+                            );
+                        }
                     } else if let Some(directory) = self.parked.get(&owner.intent_id).cloned() {
                         let valid = directory.as_ref().is_some_and(|directory| {
                             record
@@ -761,6 +855,19 @@ impl Scan {
                     },
                     snapshot,
                 );
+                for owner in &leaf.remote_owners {
+                    match self.remote_mirrors.entry(owner.intent_id.clone()) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(Some(path.clone()));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry)
+                            if entry.get().as_ref() != Some(&path) =>
+                        {
+                            entry.insert(None);
+                        }
+                        _ => (),
+                    }
+                }
                 for owner in &leaf.parked_owners {
                     match self.parked.entry(owner.intent_id.clone()) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -898,6 +1005,31 @@ impl Scan {
             observation,
         }
     }
+}
+
+fn remote_mirror_current(directory: &Path, owner: &OwnerStamp) -> bool {
+    if owner.kind != "remote_unit" || owner.parent_intent.is_none() {
+        return false;
+    }
+    let Ok(dir) = observe::open_absolute(directory) else {
+        return false;
+    };
+    let record = observe::read_file(&dir, "run.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let sidecar = observe::read_file(&dir, "managed-execution.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    record.as_ref().is_some_and(|record| {
+        record["id"].as_str() == Some(owner.target.as_str())
+            && observe::recorded_execution_status(record)
+    }) && sidecar.is_some_and(|sidecar| {
+        sidecar["schema"] == "rupu.managed_execution.v1"
+            && serde_json::from_value::<OwnerStamp>(sidecar["owner"].clone())
+                .ok()
+                .as_ref()
+                == Some(owner)
+    })
 }
 
 fn parked_candidate_current(directory: &Path, owner: &OwnerStamp) -> bool {
@@ -1233,5 +1365,214 @@ mod tests {
             .blockers
             .iter()
             .any(|b| b.reason == "parked_execution_changed"));
+    }
+    fn mirror_fixture(context: &Context, parent_kind: &str, correct_root: bool) -> OwnerStamp {
+        let parent = context
+            .begin(parent_kind, "remote_host/requested_run")
+            .unwrap();
+        let parent_owner = parent.stamp().clone();
+        let child_context = parent.context();
+        drop(parent);
+        let directory = context.global_dir.join("runs/run_actual");
+        fs::create_dir_all(&directory).unwrap();
+        let mut child = child_context.begin("remote_unit", "run_actual").unwrap();
+        let owner = child.stamp().clone();
+        let binding = if correct_root {
+            directory.clone()
+        } else {
+            let other = context.global_dir.join("unrelated");
+            fs::create_dir_all(&other).unwrap();
+            other
+        };
+        child.record_storage_root("execution", &binding).unwrap();
+        write(
+            &directory.join("managed-execution.json"),
+            json!({"schema":"rupu.managed_execution.v1","owner":owner}),
+        );
+        // A remote PID can collide with this process; it must not override
+        // authoritative external connector and actual-ID mirror provenance.
+        write(
+            &directory.join("run.json"),
+            json!({"id":"run_actual","status":"running","runner_pid":std::process::id()}),
+        );
+        child.terminal("execution_returned").unwrap();
+        drop(child);
+        if parent_kind != "remote_unit" {
+            context.finish(&parent_owner, "completed").unwrap();
+        }
+        context.compact_settled().unwrap();
+        owner
+    }
+
+    #[test]
+    fn exact_remote_mirror_lineage_is_excluded_while_remote_work_continues() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        mirror_fixture(&context, "remote_unit", true);
+        let snapshot = context.fence().unwrap();
+        assert_eq!(snapshot.total_unresolved, 0);
+        assert_eq!(snapshot.total_remote_unresolved, 1);
+        let (result, _) = drive(&Cache::default(), &context, &snapshot);
+        assert_eq!(
+            result.phase,
+            Phase::Complete,
+            "{:?}",
+            result.observation.blockers
+        );
+        assert!(result.observation.owned.is_empty());
+        assert!(result
+            .observation
+            .external
+            .iter()
+            .any(|e| e.target == "run_actual" && e.reason == "verified_remote_mirror"));
+        assert_eq!(
+            context.snapshot(1000).unwrap().total_remote_unresolved,
+            1,
+            "observation never cancels remote work"
+        );
+    }
+
+    #[test]
+    fn generic_placement_parent_or_wrong_storage_cannot_exclude_a_mirror() {
+        for (kind, correct_root) in [("placed_unit", true), ("remote_unit", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            mirror_fixture(&context, kind, correct_root);
+            let snapshot = context.fence().unwrap();
+            let (result, _) = drive(&Cache::default(), &context, &snapshot);
+            assert_eq!(result.phase, Phase::Blocked);
+            assert!(!result
+                .observation
+                .external
+                .iter()
+                .any(|e| e.reason == "verified_remote_mirror"));
+            assert!(result
+                .observation
+                .blockers
+                .iter()
+                .any(|b| b.reason == "remote_origin_not_proven"));
+        }
+    }
+
+    #[test]
+    fn remote_backend_labels_without_private_lineage_remain_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        write(
+            &context.global_dir.join("runs/run_unknown/run.json"),
+            json!({"id":"run_unknown","status":"running","backend_id":"ssh","worker_id":"remote_host"}),
+        );
+        let snapshot = context.fence().unwrap();
+        let (result, _) = drive(&Cache::default(), &context, &snapshot);
+        assert_eq!(result.phase, Phase::Blocked);
+        assert!(result.observation.external.is_empty());
+    }
+
+    #[test]
+    fn artifact_mutation_invalidation_refreshes_a_parked_action_without_epoch_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        parked_fixture(&context, "paused", None, true);
+        let snapshot = context.fence().unwrap();
+        let cache = Cache::default();
+        let (before, _) = drive(&cache, &context, &snapshot);
+        assert_eq!(before.phase, Phase::Blocked);
+        write(
+            &context.global_dir.join("runs/run_parked/run.json"),
+            json!({"id":"run_parked","status":"cancelled","finished_at":"2026-11-18T00:00:00Z"}),
+        );
+        assert_eq!(context.snapshot(1000).unwrap().revision, snapshot.revision);
+        cache.invalidate();
+        let (after, _) = drive(&cache, &context, &snapshot);
+        assert_eq!(
+            after.phase,
+            Phase::Complete,
+            "{:?}",
+            after.observation.blockers
+        );
+        let receipt = after.receipt.unwrap();
+        assert!(cache.receipt_is_current(&context, &snapshot, &receipt));
+        cache.invalidate();
+        assert!(cache.completed_receipt(&context, &snapshot).is_none());
+    }
+    #[test]
+    fn completed_receipt_is_epoch_bound_not_a_short_time_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        let snapshot = context.fence().unwrap();
+        let cache = Cache::default();
+        let (result, _) = drive(&cache, &context, &snapshot);
+        assert_eq!(result.phase, Phase::Complete);
+        cache.state.lock().unwrap().as_mut().unwrap().completed_at =
+            Some(Instant::now() - Duration::from_secs(60));
+        assert!(cache.receipt_is_current(&context, &snapshot, result.receipt.as_deref().unwrap()));
+        assert_eq!(cache.advance(&context, &snapshot).phase, Phase::Complete);
+        cache.invalidate();
+        assert!(cache.completed_receipt(&context, &snapshot).is_none());
+    }
+    #[test]
+    fn completed_receipt_refuses_any_remaining_owned_action() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        let owner = parked_fixture(&context, "paused", None, true);
+        write(
+            &context.global_dir.join("runs/run_parked/run.json"),
+            json!({"id":"run_parked","status":"cancelled","finished_at":"2026-11-18T00:00:00Z"}),
+        );
+        let snapshot = context.fence().unwrap();
+        let cache = Cache::default();
+        let (result, _) = drive(&cache, &context, &snapshot);
+        assert_eq!(result.phase, Phase::Complete);
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .observation
+            .owned
+            .push(observe::ObservedWork {
+                collection: "parked_workflows",
+                target: "run_parked".into(),
+                owner,
+            });
+        assert!(cache.completed_receipt(&context, &snapshot).is_none());
+    }
+    #[test]
+    fn proven_remote_status_progress_does_not_prevent_local_qualification() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        fixture_history(&context, 400, false);
+        mirror_fixture(&context, "remote_unit", true);
+        let snapshot = context.fence().unwrap();
+        let cache = Cache::default();
+        for _ in 0..100 {
+            if cache.advance(&context, &snapshot).phase == Phase::Revalidating {
+                break;
+            }
+        }
+        let directory = context.global_dir.join("runs/run_actual");
+        {
+            let held = cache.state.lock().unwrap();
+            let state = held.as_ref().unwrap();
+            assert_eq!(state.phase, Phase::Revalidating);
+            assert!(state.external_mutable.contains(&directory.join("run.json")));
+            assert!(!state
+                .external_mutable
+                .contains(&directory.join("managed-execution.json")));
+        }
+        write(
+            &directory.join("run.pending"),
+            json!({"id":"run_actual","status":"running","active_step_id":"next_remote_step"}),
+        );
+        fs::rename(directory.join("run.pending"), directory.join("run.json")).unwrap();
+        let (result, _) = drive(&cache, &context, &snapshot);
+        assert_eq!(
+            result.phase,
+            Phase::Complete,
+            "{:?}",
+            result.observation.blockers
+        );
+        assert_eq!(context.snapshot(1000).unwrap().total_remote_unresolved, 1);
     }
 }
