@@ -94,7 +94,8 @@ pub(crate) fn api_routes() -> Router<AppState> {
         .merge(crate::api::scm::routes())
         .merge(crate::api::auth_status::routes())
         .merge(crate::api::cron::routes())
-        .merge(crate::api::maintenance::routes());
+        .merge(crate::api::maintenance::routes())
+        .merge(crate::api::managed_drain::routes());
     #[cfg(unix)]
     let router = router.merge(crate::api::session_approvals::routes());
     router

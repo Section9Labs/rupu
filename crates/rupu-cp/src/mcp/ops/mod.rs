@@ -356,6 +356,9 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
         "/api/sessions/:id/orchestration",
         "operator-only session orchestration configuration",
     ),
+    ("GET", "/api/managed-runtime/drain", "operator-only managed lifecycle inventory; never a model tool"),
+    ("POST", "/api/managed-runtime/drain/fence", "operator-only exact-generation managed admission fence"),
+    ("POST", "/api/managed-runtime/drain/cancel", "operator-only reviewed managed work cancellation"),
     ("GET", "/api/runs/:id/log", "SSE stream"),
     ("GET", "/api/events/stream", "SSE stream"),
     (

@@ -59,6 +59,8 @@ pub mod issues_discussion;
 pub mod launch_preview;
 pub(crate) mod local_only;
 pub mod maintenance;
+pub(crate) mod managed_drain;
+pub(crate) mod managed_drain_observation;
 #[cfg(unix)]
 pub(crate) mod retention_policy;
 pub(crate) mod mcp_servers;

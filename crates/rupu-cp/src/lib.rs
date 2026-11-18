@@ -419,6 +419,14 @@ async fn serve_on_with_presentation(
             )
             .map_err(anyhow::Error::msg)?,
         );
+        if let Some(context) = rupu_runtime::managed_work::Context::current()? {
+            anyhow::ensure!(
+                context.launch_id == value.to_str()?
+                    && context.global_dir == app_state.global_dir.canonicalize()?,
+                "managed producer scope does not match this control plane"
+            );
+            app_state.managed_work = Some(context);
+        }
     }
     spawn_prewarm(&app_state);
 

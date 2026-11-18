@@ -1,0 +1,478 @@
+//! Review and cooperatively stop exactly recorded managed work.
+//!
+//! Fencing stops new admissions; it does not mean existing work stopped. Every
+//! response carries the observed inventory and its limitations. This module
+//! never signals the control plane, a worker, or a process group.
+use crate::{
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
+use axum::{
+    extract::{Query, State},
+    routing::{get, post},
+    Json, Router,
+};
+use rupu_runtime::managed_work::{Context, OwnerStamp, Snapshot};
+use serde::{Deserialize, Serialize};
+
+use super::managed_drain_observation::{self as observation, Observation};
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/managed-runtime/drain", get(status))
+        .route("/api/managed-runtime/drain/fence", post(fence))
+        .route("/api/managed-runtime/drain/cancel", post(cancel))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusQuery {
+    host: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    expected_instance_id: String,
+    expected_generation: u64,
+    expected_launch_id: String,
+}
+
+impl Binding {
+    fn check(&self, context: &Context) -> ApiResult<()> {
+        if self.expected_instance_id != context.instance_id
+            || self.expected_generation != context.generation
+            || self.expected_launch_id != context.launch_id
+        {
+            return Err(ApiError::conflict(
+                "managed runtime identity changed; review it again",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FenceBody {
+    binding: Binding,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelBody {
+    binding: Binding,
+    owner: OwnerStamp,
+}
+
+#[derive(Serialize)]
+struct DrainView {
+    schema: &'static str,
+    scope: &'static str,
+    inventory: Snapshot,
+    observation: Observation,
+    actions: Vec<IntentAction>,
+    /// No client may turn an empty *journal page* into permission to stop.
+    safe_to_stop: bool,
+    producer_coverage_complete: bool,
+    uncovered_producers: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct IntentAction {
+    intent_id: String,
+    cancellation: &'static str,
+}
+
+fn cancellation_mode(kind: &str) -> &'static str {
+    match kind {
+        "session_turn" | "session_compaction" => "queued_or_active",
+        "agent_run"
+        | "workflow_run"
+        | "agentiflow_run"
+        | "agent_process"
+        | "workflow_process"
+        | "agentiflow_process"
+        | "session_compaction_process" => "cooperative",
+        _ => "wait_only",
+    }
+}
+
+// Keep these limitations explicit until each producer and its cancellation
+// boundary has independent acceptance evidence. No full-drain host capability
+// is published while this list is nonempty.
+const UNCOVERED_PRODUCERS: &[&str] = &["tool_subprocess_context", "managed_remote_dispatch"];
+
+fn context(state: &AppState, host: Option<&str>) -> ApiResult<Context> {
+    if !matches!(host, None | Some("local")) {
+        return Err(ApiError::not_available("managed drain is local-only"));
+    }
+    if !state.token_set
+        || state.managed_runtime.is_none()
+        || !state
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback())
+    {
+        return Err(ApiError::not_available(
+            "managed drain requires an authenticated, app-started local runtime",
+        ));
+    }
+    state.managed_work.clone().ok_or_else(|| {
+        ApiError::not_available(
+            "this runtime has process identity but no managed producer ownership",
+        )
+    })
+}
+
+fn io_error(error: std::io::Error) -> ApiError {
+    match error.kind() {
+        std::io::ErrorKind::InvalidInput => ApiError::bad_request(error.to_string()),
+        std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::NotFound => ApiError::conflict(error.to_string()),
+        _ => ApiError::internal(error.to_string()),
+    }
+}
+
+fn view(context: &Context, inventory: Snapshot) -> DrainView {
+    let observation = observation::observe(&context.global_dir, &inventory);
+    let actions = inventory
+        .entries
+        .iter()
+        .map(|entry| IntentAction {
+            intent_id: entry.owner.intent_id.clone(),
+            cancellation: cancellation_mode(&entry.owner.kind),
+        })
+        .collect();
+    DrainView {
+        schema: "rupu.managed_drain.v1",
+        scope: "recorded_managed_work",
+        inventory,
+        observation,
+        actions,
+        safe_to_stop: false,
+        producer_coverage_complete: UNCOVERED_PRODUCERS.is_empty(),
+        uncovered_producers: UNCOVERED_PRODUCERS,
+    }
+}
+
+fn current_snapshot(context: &Context, limit: usize) -> ApiResult<Snapshot> {
+    let snapshot = context.snapshot(limit).map_err(io_error)?;
+    if snapshot.instance_id != context.instance_id
+        || snapshot.generation != context.generation
+        || snapshot.launch_id != context.launch_id
+    {
+        return Err(ApiError::conflict(
+            "another managed launch is current; reconnect before reviewing drain",
+        ));
+    }
+    Ok(snapshot)
+}
+
+async fn status(
+    State(state): State<AppState>,
+    Query(query): Query<StatusQuery>,
+) -> ApiResult<Json<DrainView>> {
+    let context = context(&state, query.host.as_deref())?;
+    let limit = query.limit.unwrap_or(256);
+    if !(1..=1000).contains(&limit) {
+        return Err(ApiError::bad_request("limit must be between 1 and 1000"));
+    }
+    crate::api::runs::blocking(move || {
+        let inventory = current_snapshot(&context, limit)?;
+        Ok(Json(view(&context, inventory)))
+    })
+    .await
+}
+
+async fn fence(
+    State(state): State<AppState>,
+    Query(query): Query<StatusQuery>,
+    Json(body): Json<FenceBody>,
+) -> ApiResult<Json<DrainView>> {
+    super::config::require_writable_to(&state, "fencing managed work")?;
+    let context = context(&state, query.host.as_deref())?;
+    body.binding.check(&context)?;
+    crate::api::runs::blocking(move || {
+        let inventory = context
+            .fence_if_revision(body.expected_revision)
+            .map_err(io_error)?;
+        Ok(Json(view(&context, inventory)))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct CancelResponse {
+    intent_id: String,
+    outcome: &'static str,
+    terminal_observed: bool,
+}
+
+async fn cancel(
+    State(state): State<AppState>,
+    Query(query): Query<StatusQuery>,
+    Json(body): Json<CancelBody>,
+) -> ApiResult<Json<CancelResponse>> {
+    super::config::require_writable_to(&state, "cancelling managed work")?;
+    let context = context(&state, query.host.as_deref())?;
+    body.binding.check(&context)?;
+    crate::api::runs::blocking(move || cancel_exact(&context, body.owner))
+        .await
+        .map(Json)
+}
+
+fn cancel_exact(context: &Context, owner: OwnerStamp) -> ApiResult<CancelResponse> {
+    // The owner is an exact persisted capability, not a caller-supplied path.
+    // Locking it validates every field against the durable intent.
+    {
+        let _owner = context.lock_owner(&owner).map_err(io_error)?;
+    }
+    if !current_snapshot(context, 1)?.fenced {
+        return Err(ApiError::conflict(
+            "review and fence managed admissions before cancelling",
+        ));
+    }
+    match owner.kind.as_str() {
+        "session_turn" | "session_compaction" => {
+            let (session, run) = owner
+                .target
+                .split_once('/')
+                .ok_or_else(|| ApiError::conflict("recorded session target is invalid"))?;
+            super::runs::validate_id(session)?;
+            super::runs::validate_id(run)?;
+            context.request_cancel(&owner).map_err(io_error)?;
+            use rupu_runtime::session_pending_cancel::{request, PendingCancelResult};
+            let pending = request(&context.global_dir, session, run, &owner)
+                .map_err(|e| ApiError::conflict(e.to_string()))?;
+            let (outcome, terminal_observed) = match pending {
+                PendingCancelResult::Cancelled | PendingCancelResult::AlreadyCancelled => {
+                    ("queued_turn_cancelled", true)
+                }
+                PendingCancelResult::AlreadyClaimed | PendingCancelResult::NotFound => {
+                    // Active cancellation remains exact-run and cooperative.
+                    // An absent queue record is never evidence of completion.
+                    rupu_runtime::session_cancel::request(
+                        &context.global_dir.join("sessions").join(session),
+                        run,
+                        rupu_launch::proc::process_alive,
+                    )
+                    .map_err(|e| ApiError::conflict(e.to_string()))?;
+                    ("active_turn_cancel_requested", false)
+                }
+            };
+            Ok(CancelResponse {
+                intent_id: owner.intent_id,
+                outcome,
+                terminal_observed,
+            })
+        }
+        "agent_run"
+        | "workflow_run"
+        | "agentiflow_run"
+        | "agent_process"
+        | "workflow_process"
+        | "agentiflow_process"
+        | "session_compaction_process" => {
+            // Actual execution monitors this exact durable intent (and its
+            // validated ancestor chain). A process or model may still be
+            // unwinding after this acknowledgement; status observes that
+            // separately. This sends no process signal.
+            context.request_cancel(&owner).map_err(io_error)?;
+            Ok(CancelResponse {
+                intent_id: owner.intent_id,
+                outcome: "cooperative_cancel_requested",
+                terminal_observed: false,
+            })
+        }
+        _ => Err(ApiError::not_available(
+            "this recorded producer does not yet expose cooperative managed cancellation",
+        )),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    const LAUNCH: &str = "352b0b5b-8851-4c1c-9c91-5c347bdc2f18";
+
+    struct NoLaunch;
+    #[async_trait::async_trait]
+    impl crate::launcher::RunLauncher for NoLaunch {
+        async fn launch(
+            &self,
+            _: crate::launcher::LaunchRequest,
+        ) -> Result<String, crate::launcher::LaunchError> {
+            panic!("managed drain must never launch work")
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, AppState, Context) {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        let mut state = AppState::new(temp.path().to_path_buf(), Default::default());
+        state.bind = "127.0.0.1:12345".into();
+        state.token_set = true;
+        state.managed_runtime =
+            Some(crate::managed_runtime::ManagedProcessIdentity::from_launch_id(LAUNCH).unwrap());
+        state.managed_work = Some(context.clone());
+        state.launcher = Some(std::sync::Arc::new(NoLaunch));
+        (temp, state, context)
+    }
+
+    fn binding(context: &Context) -> Binding {
+        Binding {
+            expected_instance_id: context.instance_id.clone(),
+            expected_generation: context.generation,
+            expected_launch_id: context.launch_id.clone(),
+        }
+    }
+
+    #[test]
+    fn process_identity_alone_and_remote_selection_never_grant_drain() {
+        let (_temp, mut state, _) = fixture();
+        assert!(context(&state, Some("remote")).is_err());
+        state.managed_work = None;
+        assert!(context(&state, None).is_err());
+    }
+
+    #[test]
+    fn unauthenticated_or_externally_listening_runtime_is_refused() {
+        let (_temp, mut state, _) = fixture();
+        state.token_set = false;
+        assert!(context(&state, None).is_err());
+        state.token_set = true;
+        state.bind = "0.0.0.0:12345".into();
+        assert!(context(&state, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_runtime_binding_cannot_fence_current_generation() {
+        let (_temp, state, context) = fixture();
+        let before = context.snapshot(10).unwrap();
+        let mut stale = binding(&context);
+        stale.expected_generation += 1;
+        let error = fence(
+            State(state),
+            Query(StatusQuery::default()),
+            Json(FenceBody {
+                binding: stale,
+                expected_revision: before.revision,
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        let after = context.snapshot(10).unwrap();
+        assert!(!after.fenced);
+        assert_eq!(before.revision, after.revision);
+    }
+
+    #[tokio::test]
+    async fn read_only_deployment_cannot_fence_or_cancel() {
+        let (_temp, mut state, context) = fixture();
+        state.launcher = None;
+        let owner = {
+            let guard = context.begin("agent_run", "run_one").unwrap();
+            guard.stamp().clone()
+        };
+        let before = context.snapshot(10).unwrap();
+        let error = fence(
+            State(state.clone()),
+            Query(StatusQuery::default()),
+            Json(FenceBody {
+                binding: binding(&context),
+                expected_revision: before.revision,
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.0, StatusCode::NOT_IMPLEMENTED);
+        let error = cancel(
+            State(state),
+            Query(StatusQuery::default()),
+            Json(CancelBody {
+                binding: binding(&context),
+                owner: owner.clone(),
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.0, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(context.snapshot(10).unwrap().revision, before.revision);
+        assert!(!context.cancel_requested(&owner).unwrap());
+    }
+
+    #[tokio::test]
+    async fn router_requires_authentication_before_managed_work_is_visible() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let (_temp, state, _context) = fixture();
+        let app = crate::server::router(state, Some("managed-test-token".into()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/managed-runtime/drain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn superseded_control_plane_cannot_review_a_new_launch_as_its_own() {
+        let (temp, state, _context) = fixture();
+        let next = Context::activate(temp.path(), "452b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let error = status(State(state), Query(StatusQuery::default()))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(!next.snapshot(10).unwrap().fenced);
+    }
+
+    #[tokio::test]
+    async fn fence_stops_admission_but_empty_journal_does_not_authorize_service_stop() {
+        let (_temp, state, context) = fixture();
+        let before = context.snapshot(10).unwrap();
+        let Json(result) = fence(
+            State(state),
+            Query(StatusQuery::default()),
+            Json(FenceBody {
+                binding: binding(&context),
+                expected_revision: before.revision,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(result.inventory.fenced);
+        assert!(!result.safe_to_stop);
+        assert!(!result.producer_coverage_complete);
+        assert!(context.begin("agent_process", "run_late").is_err());
+    }
+
+    #[test]
+    fn tampered_owner_never_targets_arbitrary_run() {
+        let (_temp, _state, context) = fixture();
+        let mut owner = {
+            let guard = context
+                .begin("session_turn", "session_one/run_one")
+                .unwrap();
+            guard.stamp().clone()
+        };
+        context.fence().unwrap();
+        owner.target = "session_two/run_two".into();
+        assert!(cancel_exact(&context, owner).is_err());
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+    }
+}
