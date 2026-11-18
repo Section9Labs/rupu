@@ -6,9 +6,58 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const MODE: &str = "__rupu-command-supervisor-v1";
+
+fn qualify_helper_startup() {
+    static STARTUP: OnceLock<Duration> = OnceLock::new();
+    STARTUP.get_or_init(|| {
+        let started = Instant::now();
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rupu"));
+        command
+            .args([MODE, "/usr/bin/true"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(directory.path())
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let control = child.stdin.take();
+        let deadline = started + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                drop(control);
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("private supervisor cold-start qualification exceeded 20 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(control);
+        let elapsed = started.elapsed();
+        // Keep startup timing visible in central logs independently of test
+        // capture. This is Debug loader qualification, not Release timing.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "command supervisor startup qualification: {:.3}s, status {status}",
+            elapsed.as_secs_f64()
+        );
+        assert!(
+            status.success(),
+            "private supervisor startup failed: {status}"
+        );
+        elapsed
+    });
+}
 
 struct Supervisor {
     child: Child,
@@ -17,6 +66,7 @@ struct Supervisor {
 
 impl Supervisor {
     fn spawn(directory: &Path, script: &str) -> Self {
+        qualify_helper_startup();
         let mut command = Command::new(env!("CARGO_BIN_EXE_rupu"));
         command
             .args([MODE, "/bin/sh", "-c", script])
@@ -192,6 +242,7 @@ fn control_eof_stops_background_child_after_shell_exit() {
 
 #[test]
 fn closed_control_before_start_does_not_spawn_target() {
+    qualify_helper_startup();
     let directory = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rupu"))
         .args([MODE, "/bin/sh", "-c", "echo started > must-not-exist"])
@@ -206,6 +257,7 @@ fn closed_control_before_start_does_not_spawn_target() {
 
 #[test]
 fn missing_target_reports_failure_without_protocol_in_stdout() {
+    qualify_helper_startup();
     let directory = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_rupu"))
         .arg(MODE)
@@ -293,6 +345,7 @@ fn worker_fixture() {
 
 #[test]
 fn worker_sigkill_closes_control_and_stops_owned_descendants() {
+    qualify_helper_startup();
     let directory = tempfile::tempdir().unwrap();
     let mut worker = Command::new(std::env::current_exe().unwrap())
         .args([
