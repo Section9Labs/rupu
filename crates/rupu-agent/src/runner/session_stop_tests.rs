@@ -305,7 +305,7 @@ impl rupu_tools::Launcher for ChildWaitLauncher {
         std::future::pending().await
     }
     async fn finish(&self, from: &rupu_tools::RunIdentity, how: rupu_tools::ParentEnd) {
-        assert_eq!(how, rupu_tools::ParentEnd::Paused);
+        assert_eq!(how, rupu_tools::ParentEnd::Stopped);
         self.finished.lock().unwrap().push(from.run_id.clone());
     }
     fn children(&self, _: &rupu_tools::RunIdentity) -> Vec<rupu_tools::ChildStatus> {

@@ -92,7 +92,7 @@ async fn session_checkpoint_reschedules_pending_work_with_current_permission_cei
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_cancel_checkpoints_children_and_resumes_with_current_permission_ceiling() {
+async fn session_pause_checkpoints_children_and_resumes_with_current_permission_ceiling() {
     checkpoint_then_resume(ParentEnd::Paused).await;
 }
 
@@ -380,5 +380,59 @@ async fn generated_workflow_belongs_to_the_session_across_turns() {
     let mut unrelated = context(&h, "turn_foreign", PermissionMode::Readonly);
     unrelated.identity_mut().scope_name = Some("ses_other".into());
     assert!(l2.check(&req, &unrelated).await.is_err());
+    l2.finish(&ctx2.identity, ParentEnd::Completed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_explicit_stop_terminates_exact_child_and_does_not_relaunch_next_turn() {
+    let h = home();
+    let dir = h.global().join("sessions/ses_test");
+    let ctx1 = context(&h, "turn_one", PermissionMode::Readonly);
+    let backend = Arc::new(ScriptedProcesses::scripted(vec![]));
+    let l1 = SessionLauncher::open(
+        &dir,
+        "ses_test",
+        &ctx1,
+        h.launcher_with(h.assembler(config()), backend.clone(), None),
+    )
+    .await
+    .unwrap();
+    let child = l1
+        .launch(
+            request(ChildKind::Agent, "probe", Some("stopped work")),
+            &ctx1,
+        )
+        .await
+        .unwrap();
+    l1.finish(&ctx1.identity, ParentEnd::Stopped).await;
+    // Actual production scheduler calls its process backend with this child's
+    // exact run ID; a terminal enum alone would not establish termination.
+    assert_eq!(backend.terminated(), vec![child.run_id.clone()]);
+    assert_eq!(
+        ledger::read(&h.runs().join("turn_one"))[0].state(),
+        ChildState::Abandoned
+    );
+    drop(l1);
+    let ctx2 = context(&h, "turn_two", PermissionMode::Readonly);
+    let next = Arc::new(ScriptedProcesses::done("must not restart stopped work"));
+    let l2 = SessionLauncher::open(
+        &dir,
+        "ses_test",
+        &ctx2,
+        h.launcher_with(h.assembler(config()), next.clone(), None),
+    )
+    .await
+    .unwrap();
+    let results = l2
+        .join(
+            &ctx2.identity,
+            JoinSet::Handles(vec![child.handle]),
+            Duration::ZERO,
+            Until::All,
+        )
+        .await;
+    assert_eq!(results[0].state, ChildState::Abandoned);
+    assert!(next.spawned().is_empty());
+    assert!(next.terminated().is_empty());
     l2.finish(&ctx2.identity, ParentEnd::Completed).await;
 }
