@@ -200,8 +200,7 @@ mod tests {
         .unwrap();
         assert_eq!(spec.cwd, request.working_directory);
         let args = spec.argv.to_args();
-        assert!(args.windows(2).any(
-            |pair| pair[0] == "--source-pin" && pair[1] == request.source_pin.clone().unwrap()
-        ));
+        assert!(args.windows(2).any(|pair| pair[0] == "--source-pin"
+            && pair[1] == std::ffi::OsStr::new(request.source_pin.as_deref().unwrap())));
     }
 }
