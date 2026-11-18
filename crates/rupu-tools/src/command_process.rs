@@ -383,7 +383,7 @@ impl CommandGuard {
                 // No wait/reap occurs while this await holds the ownership
                 // anchor. A cancelled observation resumes against the SAME
                 // deadline when kill_and_reap retries it.
-                let receipt = group_observation::observe(pgid, deadline).await;
+                let receipt = group_observation::observe_exited_anchor(pgid, deadline).await;
                 let mut owner = lock(&self.child);
                 owner.group_observation = Some(if owner.child.id() == Some(pgid) {
                     receipt
@@ -719,8 +719,10 @@ mod tests {
         let child = registry.spawn(&mut cmd).unwrap();
         let pgid = child.id().unwrap();
         assert_eq!(child.wait().await.unwrap().code(), Some(7));
+        let observation = child.group_observation();
         assert!(
-            matches!(child.group_observation(), GroupObservation::Terminal { pgid: observed, .. } if observed == pgid)
+            matches!(observation, GroupObservation::Terminal { pgid: observed, .. } if observed == pgid),
+            "actual owned group observation: {observation:?}"
         );
         let descendant: u32 = std::fs::read_to_string(directory.path().join("descendant"))
             .unwrap()
