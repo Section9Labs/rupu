@@ -269,7 +269,7 @@ fn read(owner: Owner, request: Request, limit: usize) -> ApiResult<Value> {
         .ok_or_else(|| ApiError::bad_request("unknown coverage section"))?;
     let matches: Vec<&Value> = rows
         .iter()
-        .filter(|v| query.is_empty() || searchable(v, &query))
+        .filter(|v| request.section == "overview" || query.is_empty() || searchable(v, &query))
         .collect();
     let offset = cursor.map_or(0, |c| c.offset);
     if offset > matches.len() {

@@ -240,12 +240,12 @@ fn insert<T: Serialize>(
 }
 pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
     let paths = CoveragePaths::new(&owner.workspace, &owner.target);
-    crate::api::fs_safety::validate_within(&paths.root, &owner.workspace)?;
     if !paths.root.is_dir() {
         return Err(ApiError::not_found(
             "coverage target not found in registered workspace",
         ));
     }
+    crate::api::fs_safety::validate_within(&paths.root, &owner.workspace)?;
     let stamps = [
         paths.files.clone(),
         paths.concerns.clone(),
