@@ -1,6 +1,11 @@
 //! Admission for foreground producer work inside a managed control plane.
 //!
 //! A dropped future never fabricates completion: its intent remains unresolved.
+//!
+//! Box work before returning each wrapper future. Autoflow ticks compose several
+//! producers whose inline state machines otherwise multiply on a normal Tokio
+//! worker stack, even when there are no configured jobs to execute. Admission
+//! still occurs only when the returned future is first polled.
 use std::future::Future;
 
 use rupu_runtime::managed_work::{self, Context, OwnerStamp};
@@ -30,23 +35,25 @@ impl AdmittedProducer {
     /// A bounded provider operation can be dropped at an await boundary. This
     /// is deliberately separate from producer loops whose work has detached
     /// descendants: cancellation never fabricates those descendants' endings.
-    pub(crate) async fn run_cancellable<T>(
+    pub(crate) fn run_cancellable<T>(
         self,
         work: impl Future<Output = anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        let Some((context, stamp)) = self.owner else {
-            return managed_work::scope(None, work).await;
-        };
-        let watch = context.cancellation_watch(&stamp)?;
-        let cancelled = async {
-            loop {
-                if watch.is_requested()? {
-                    return Ok::<(), std::io::Error>(());
+    ) -> impl Future<Output = anyhow::Result<T>> {
+        let work = Box::pin(work);
+        async move {
+            let Some((context, stamp)) = self.owner else {
+                return managed_work::scope(None, work).await;
+            };
+            let watch = context.cancellation_watch(&stamp)?;
+            let cancelled = async {
+                loop {
+                    if watch.is_requested()? {
+                        return Ok::<(), std::io::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        };
-        let (result, outcome) = managed_work::scope(Some(context.clone()), async move {
+            };
+            let (result, outcome) = managed_work::scope(Some(context.clone()), async move {
             tokio::select! {
                 biased;
                 requested = cancelled => {
@@ -61,48 +68,54 @@ impl AdmittedProducer {
                 }
             }
         }).await;
-        // The scoped provider future has been dropped before publishing a
-        // terminal outcome. An abandoned wrapper never reaches this point.
-        context.finish_observed(&stamp, outcome).await?;
-        result
+            // The scoped provider future has been dropped before publishing a
+            // terminal outcome. An abandoned wrapper never reaches this point.
+            context.finish_observed(&stamp, outcome).await?;
+            result
+        }
     }
 
-    pub(crate) async fn run<T>(
+    pub(crate) fn run<T>(
         self,
         work: impl Future<Output = anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        let context = self.owner.as_ref().map(|(context, _)| context.clone());
-        let result = managed_work::scope(context, work).await;
-        if let Some((context, stamp)) = self.owner {
-            // A return is a fact about this producer, not its descendants.
-            context
-                .finish_observed(
-                    &stamp,
-                    if result.is_ok() {
-                        "execution_returned"
-                    } else {
-                        "failed"
-                    },
-                )
-                .await?;
+    ) -> impl Future<Output = anyhow::Result<T>> {
+        let work = Box::pin(work);
+        async move {
+            let context = self.owner.as_ref().map(|(context, _)| context.clone());
+            let result = managed_work::scope(context, work).await;
+            if let Some((context, stamp)) = self.owner {
+                // A return is a fact about this producer, not its descendants.
+                context
+                    .finish_observed(
+                        &stamp,
+                        if result.is_ok() {
+                            "execution_returned"
+                        } else {
+                            "failed"
+                        },
+                    )
+                    .await?;
+            }
+            result
         }
-        result
     }
 }
 
 /// Admit before polling `work` and explicitly carry Some/None into descendants.
-pub(crate) async fn run<T>(
-    kind: &str,
-    work: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    AdmittedProducer::begin(kind)?.run(work).await
+pub(crate) fn run<'a, T: 'a>(
+    kind: &'a str,
+    work: impl Future<Output = anyhow::Result<T>> + 'a,
+) -> impl Future<Output = anyhow::Result<T>> + 'a {
+    let work = Box::pin(work);
+    async move { AdmittedProducer::begin(kind)?.run(work).await }
 }
 
-pub(crate) async fn run_cancellable<T>(
-    kind: &str,
-    work: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    AdmittedProducer::begin(kind)?.run_cancellable(work).await
+pub(crate) fn run_cancellable<'a, T: 'a>(
+    kind: &'a str,
+    work: impl Future<Output = anyhow::Result<T>> + 'a,
+) -> impl Future<Output = anyhow::Result<T>> + 'a {
+    let work = Box::pin(work);
+    async move { AdmittedProducer::begin(kind)?.run_cancellable(work).await }
 }
 
 #[cfg(all(test, unix))]

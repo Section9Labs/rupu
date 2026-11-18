@@ -4685,6 +4685,70 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), N);
     }
 
+    /// Exercise the real empty-home reconciler on Tokio's normal worker stack.
+    /// A timer-only mock missed the stack overflow in nested producer futures.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn run_periodic_tick_real_autoflow_fits_default_worker_stack() {
+        let _environment = crate::test_support::ENV_LOCK.lock().await;
+        crate::test_support::ensure_crypto_provider();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("RUPU_HOME", value),
+                    None => std::env::remove_var("RUPU_HOME"),
+                }
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _restore = RestoreHome(std::env::var_os("RUPU_HOME"));
+        std::env::set_var("RUPU_HOME", home.path());
+        let context = rupu_runtime::managed_work::Context::activate(
+            home.path(),
+            "832a4e4d-747a-409c-b110-5a7b1d790723",
+        )
+        .unwrap();
+        // Both ordinary CP and app-owned CP take this same timer path. No
+        // repository is registered and this resolver has no external secrets.
+        for owner in [None, Some(context.clone())] {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let completed = Arc::new(AtomicUsize::new(0));
+            let observed = completed.clone();
+            let resolver: Arc<dyn rupu_auth::CredentialResolver> =
+                Arc::new(rupu_auth::InMemoryResolver::new());
+            let periodic = run_periodic_tick(
+                "real-empty-autoflow",
+                true,
+                Duration::from_millis(1),
+                shutdown_rx,
+                move || {
+                    let resolver = resolver.clone();
+                    let completed = completed.clone();
+                    let shutdown_tx = shutdown_tx.clone();
+                    async move {
+                        let tick = crate::cmd::autoflow_runtime::tick_with_resolver(resolver);
+                        assert!(
+                            std::mem::size_of_val(&tick) < 64 * 1024,
+                            "timer tick must leave headroom on the normal worker stack"
+                        );
+                        let report = tick.await.expect("empty autoflow tick");
+                        assert_eq!(report, crate::cmd::autoflow_runtime::TickReport::default());
+                        if completed.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                            shutdown_tx.send(true).unwrap();
+                        }
+                    }
+                },
+            );
+            let task = tokio::spawn(rupu_runtime::managed_work::scope(owner, periodic));
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("three real ticks must finish")
+                .expect("periodic worker must remain alive");
+            assert_eq!(observed.load(Ordering::SeqCst), 3);
+        }
+        assert_eq!(context.snapshot(32).unwrap().total_unresolved, 0);
+    }
+
     /// T6: `enabled: false` must be a hard off switch — the injected tick
     /// fn never runs, not even once, and the loop returns immediately
     /// instead of hanging.
