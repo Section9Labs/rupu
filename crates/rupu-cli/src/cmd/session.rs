@@ -2057,7 +2057,7 @@ fn enqueue_turn_request(
         pid: None,
         error: None,
     });
-    write_session(global, scope, &session)?;
+    write_enqueued_session(global, scope, &session)?;
 
     enqueue_session_turn_request(
         global,
@@ -2134,7 +2134,7 @@ fn enqueue_compact_request(global: &Path, session_id: &str) -> anyhow::Result<St
         pid: None,
         error: None,
     });
-    write_session(global, scope, &session)?;
+    write_enqueued_session(global, scope, &session)?;
 
     enqueue_session_turn_request(
         global,
@@ -7119,7 +7119,12 @@ async fn compact(
     )? {
         anyhow::bail!(compaction::busy_message(session_id, &m));
     }
-    let result = compact_recorded(&global, scope, session_id, window_override).await;
+    let result = crate::managed_compaction::run(
+        &dir,
+        &id,
+        compact_recorded(&global, scope, session_id, window_override),
+    )
+    .await;
     let (outcome, detail) = match &result {
         Ok((outcome, detail)) => (*outcome, detail.clone()),
         Err(e) => (compaction::Outcome::Failed, format!("{e:#}")),
@@ -7675,6 +7680,24 @@ async fn work_claimed_turn_inner(
     let session_id = session.session_id.clone();
     let run_id = claimed.run_id().to_owned();
     let transcript_path = claimed.transcript_path().to_path_buf();
+    let mut owner_guard = claimed
+        .managed_owner()
+        .map(|stamp| {
+            rupu_runtime::managed_work::Context::from_stamp(global, stamp)?.lock_owner(stamp)
+        })
+        .transpose()?;
+    if let (Some(owner), ClaimedTurn::Request(request)) = (owner_guard.as_mut(), &claimed) {
+        if owner.ensure_open().is_err() || owner.cancel_requested() {
+            // Claimed before the fence but not yet executing: no provider call
+            // has occurred, so this exact request can still be safely aborted.
+            finish_cancelled_managed_turn(global, scope, &session_id, request, claimed_path)?;
+            owner.terminal("cancelled_before_execution")?;
+            return Ok(());
+        }
+    }
+    let (current, current_scope) = read_session(global, &session_id)?;
+    anyhow::ensure!(current_scope == scope, "claimed session scope changed");
+    session = current;
     session.status = SessionStatus::Running;
     session.updated_at = Utc::now();
     session.active_run_id = Some(run_id.clone());
@@ -7686,6 +7709,7 @@ async fn work_claimed_turn_inner(
         run.transcript_path = transcript_path.clone();
     }
     write_session(global, scope, &session)?;
+    drop(owner_guard);
     clear_session_live_usage(global, scope, &session_id)?;
 
     let result = match &claimed {
@@ -9768,39 +9792,126 @@ fn write_session(
     scope: SessionScope,
     session: &SessionRecord,
 ) -> anyhow::Result<()> {
+    persist_session(global, scope, session, false)
+}
+
+/// Enqueue updates only the turn roster and execution pointers. A provider may
+/// have completed since the sender read its snapshot; retain that conversation.
+fn write_enqueued_session(
+    global: &Path,
+    scope: SessionScope,
+    session: &SessionRecord,
+) -> anyhow::Result<()> {
+    persist_session(global, scope, session, true)
+}
+
+fn persist_session(
+    global: &Path,
+    scope: SessionScope,
+    session: &SessionRecord,
+    enqueuing: bool,
+) -> anyhow::Result<()> {
     let dir = session_dir(global, scope, &session.session_id);
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    let _lease = rupu_runtime::session_persistence::SessionPersistenceLease::acquire(&dir)?;
     let path = session_record_path(global, scope, &session.session_id);
-    // A worker and an operator command can save concurrently. Each writer must
-    // own its temporary file so another writer cannot rename it away.
-    let tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    let version = session.written_version();
-    let bytes = if session.version == version {
-        serde_json::to_vec_pretty(session)?
-    } else {
-        serde_json::to_vec_pretty(&SessionRecord {
-            version,
-            ..session.clone()
-        })?
+    let existing = match fs::read(&path) {
+        Ok(bytes) => Some(parse_session_record(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
     };
-    fs::write(tmp.path(), bytes)?;
-    if session
-        .runs
-        .iter()
-        .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some())
-    {
+    let modern = |record: &SessionRecord| {
+        record
+            .runs
+            .iter()
+            .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some())
+    };
+    let mut next = session.clone();
+    if let Some(existing) = existing.filter(|existing| modern(existing) || modern(session)) {
+        anyhow::ensure!(
+            existing.session_id == session.session_id,
+            "session identity changed while saving"
+        );
+        if enqueuing {
+            anyhow::ensure!(
+                existing.status != SessionStatus::Stopped,
+                "session was stopped before turn publication"
+            );
+            next = existing.clone();
+            next.updated_at = next.updated_at.max(session.updated_at);
+            next.last_error = None;
+            next.worker_pid = session.worker_pid;
+            next.worker_binary_mtime = session.worker_binary_mtime;
+            if next.status != SessionStatus::Running {
+                let queued = session
+                    .runs
+                    .last()
+                    .context("enqueued session has no new turn")?;
+                next.status = SessionStatus::Running;
+                next.active_run_id = Some(queued.run_id.clone());
+                next.active_transcript_path = Some(queued.transcript_path.clone());
+                next.active_pid = session.worker_pid;
+            }
+        }
+        next.runs = merge_session_runs(&existing.runs, &session.runs)?;
+        next.total_turns = next.total_turns.max(existing.total_turns);
+        next.total_tokens_in = next.total_tokens_in.max(existing.total_tokens_in);
+        next.total_tokens_out = next.total_tokens_out.max(existing.total_tokens_out);
+        next.total_tokens_cached = next.total_tokens_cached.max(existing.total_tokens_cached);
+    }
+    next.version = next.written_version();
+    let durable = modern(&next);
+    let tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    fs::write(tmp.path(), serde_json::to_vec_pretty(&next)?)?;
+    if durable {
         tmp.as_file().sync_all()?;
     }
     tmp.persist(&path)?;
     #[cfg(unix)]
-    if session
-        .runs
-        .iter()
-        .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some())
-    {
+    if durable {
         fs::File::open(&dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Preserve append-only run identity across stale whole-record snapshots. A
+/// terminal run cannot regress to queued, and ownership can never be reassigned.
+fn merge_session_runs(
+    stored: &[SessionRunRecord],
+    proposed: &[SessionRunRecord],
+) -> anyhow::Result<Vec<SessionRunRecord>> {
+    let mut merged = stored.to_vec();
+    let mut positions = std::collections::HashMap::new();
+    for (index, run) in stored.iter().enumerate() {
+        anyhow::ensure!(
+            positions.insert(run.run_id.as_str(), index).is_none(),
+            "duplicate stored session run identity"
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for run in proposed {
+        anyhow::ensure!(
+            seen.insert(run.run_id.as_str()),
+            "duplicate proposed session run identity"
+        );
+        if let Some(&index) = positions.get(run.run_id.as_str()) {
+            let previous = &stored[index];
+            anyhow::ensure!(
+                previous.managed_owner == run.managed_owner
+                    && previous.managed_ownership_recorded == run.managed_ownership_recorded,
+                "session run ownership cannot change during persistence"
+            );
+            if previous.status.is_none() {
+                let mut update = run.clone();
+                update.pid = update.pid.or(previous.pid);
+                merged[index] = update;
+            }
+        } else {
+            merged.push(run.clone());
+        }
+    }
+    Ok(merged)
 }
 
 /// Load a session by identifier.
@@ -10115,6 +10226,130 @@ mod tests {
         let (stored, _) = read_session(root.path(), &session.session_id).unwrap();
         assert_eq!(stored.version, 9);
         assert_eq!(stored.runs[0].managed_owner.as_ref(), Some(&owner));
+    }
+
+    #[cfg(unix)]
+    fn append_owned_fixture_turn(
+        context: &rupu_runtime::managed_work::Context,
+        session: &mut SessionRecord,
+        run_id: &str,
+    ) {
+        let owner = context
+            .begin("session_turn", &format!("{}/{run_id}", session.session_id))
+            .unwrap();
+        let mut run = session.runs[0].clone();
+        run.run_id = run_id.to_owned();
+        run.managed_owner = Some(owner.stamp().clone());
+        run.transcript_path = session.transcripts_dir.join(format!("{run_id}.jsonl"));
+        run.status = None;
+        run.completed_at = None;
+        session.runs.push(run);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_worker_save_preserves_a_concurrently_enqueued_owned_turn() {
+        let (root, context, mut sender, _) = managed_queue_fixture();
+        let mut worker = sender.clone();
+        append_owned_fixture_turn(&context, &mut sender, "run_next");
+        write_enqueued_session(root.path(), SessionScope::Active, &sender).unwrap();
+        worker.runs[0].status = Some(RunStatus::Ok);
+        worker.runs[0].completed_at = Some(Utc::now());
+        worker.total_turns = 1;
+        write_session(root.path(), SessionScope::Active, &worker).unwrap();
+        let stored = read_session(root.path(), &sender.session_id).unwrap().0;
+        assert_eq!(stored.runs.len(), 2);
+        assert_eq!(stored.runs[0].status, Some(RunStatus::Ok));
+        assert_eq!(stored.runs[1].run_id, "run_next");
+        assert_eq!(stored.runs[1].managed_owner, sender.runs[1].managed_owner);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_enqueue_cannot_restore_pending_status_or_erase_completed_history() {
+        let (root, context, mut finished, _) = managed_queue_fixture();
+        let mut sender = finished.clone();
+        finished.runs[0].status = Some(RunStatus::Ok);
+        finished.runs[0].completed_at = Some(Utc::now());
+        finished.message_history = vec![Message::assistant("completed answer")];
+        finished.total_turns = 1;
+        write_session(root.path(), SessionScope::Active, &finished).unwrap();
+        append_owned_fixture_turn(&context, &mut sender, "run_next");
+        write_enqueued_session(root.path(), SessionScope::Active, &sender).unwrap();
+        let stored = read_session(root.path(), &sender.session_id).unwrap().0;
+        assert_eq!(stored.runs.len(), 2);
+        assert_eq!(stored.runs[0].status, Some(RunStatus::Ok));
+        assert_eq!(stored.total_turns, 1);
+        assert_eq!(
+            serde_json::to_value(stored.message_history).unwrap(),
+            serde_json::to_value(finished.message_history).unwrap()
+        );
+        assert_eq!(stored.active_run_id.as_deref(), Some("run_next"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_owned_turn_saves_keep_both_roots_and_refuse_reownership() {
+        let (root, context, session, _) = managed_queue_fixture();
+        let mut left = session.clone();
+        let mut right = session.clone();
+        append_owned_fixture_turn(&context, &mut left, "run_left");
+        append_owned_fixture_turn(&context, &mut right, "run_right");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles = [left, right]
+            .into_iter()
+            .map(|record| {
+                let path = root.path().to_owned();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    write_enqueued_session(&path, SessionScope::Active, &record).unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut stored = read_session(root.path(), &session.session_id).unwrap().0;
+        assert_eq!(stored.runs.len(), 3);
+        stored.runs[0].managed_owner = None;
+        assert!(write_session(root.path(), SessionScope::Active, &stored).is_err());
+        assert!(read_session(root.path(), &session.session_id)
+            .unwrap()
+            .0
+            .runs[0]
+            .managed_owner
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fence_after_claim_aborts_before_provider_entry_and_preserves_later_turns() {
+        let (root, context, stale, _) = managed_queue_fixture();
+        let (claimed, path) =
+            claim_next_session_turn_request(root.path(), SessionScope::Active, &stale.session_id)
+                .unwrap()
+                .unwrap();
+        let mut sender = stale.clone();
+        append_owned_fixture_turn(&context, &mut sender, "run_next");
+        write_enqueued_session(root.path(), SessionScope::Active, &sender).unwrap();
+        context.fence().unwrap();
+        work_claimed_turn(
+            root.path(),
+            SessionScope::Active,
+            stale.clone(),
+            std::process::id(),
+            claimed,
+            &path,
+        )
+        .await
+        .unwrap();
+        let stored = read_session(root.path(), &stale.session_id).unwrap().0;
+        assert_eq!(stored.runs.len(), 2);
+        assert_eq!(stored.runs[0].status, Some(RunStatus::Aborted));
+        assert_eq!(stored.runs[1].run_id, "run_next");
+        assert!(!stored.runs[0].transcript_path.exists());
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
     }
 
     #[cfg(unix)]
