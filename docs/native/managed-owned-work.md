@@ -16,8 +16,11 @@ launch does not reopen a previously fenced generation.
 
 A producer publishes an immutable owner stamp and unresolved intent before
 acknowledging work. The cross-process journal lease covers admission through
-queue or process publication. A failed or abandoned future does not manufacture
-a terminal outcome. Process exit, execution return, model completion, and a
+queue or process publication. Abandoning an arbitrary future does not establish
+a terminal outcome. Audited local coordinator wrappers can observe their own
+termination by destroying the entire inner future before finalizing their exact
+receipt; independently admitted work remains unresolved. Process exit,
+execution return, model completion, and a
 queued cancellation are distinct observations. Descendants retain their own
 intents, so observing a parent process exit never proves its descendants ended.
 
@@ -97,6 +100,22 @@ validated ancestor chain. Workflow and Agentiflow cancellation uses their
 cooperative boundaries. Offline session compaction is bound to its exact
 compaction process and drops its provider future on cancellation, retaining
 history. Process shutdown still requires an independent observed process exit.
+
+Agent assembly, admission waiting, and provider execution retain the exact
+execution lease until their local future has been destroyed. Builtin MCP calls
+and definition generation use the same bounded-lifetime rule, including MCP
+cancellation notifications and disconnected request futures. Blocking context
+construction carries the exact call owner. Installed custom launch adapters
+and MCP catalogs must explicitly support managed admission; an unsupported
+adapter blocks the full-drain capability and service-stop action.
+
+Command supervision keeps command status distinct from group termination.
+Only the original captured process group is observed, while its unreaped leader
+still anchors that group identity. Unsupported observation, permission failures,
+missing process metadata, malformed results, deadlines, lost anchors, and
+incomplete observations leave an `observation_blocker` on the unresolved receipt.
+These reasons do not prove the command is still running or that cleanup failed;
+they mean termination has not been established.
 
 The observer enumerates bounded, no-follow local records and recorded storage
 roots. Unsafe links, excessive records, unreadable metadata, unresolved intents,
