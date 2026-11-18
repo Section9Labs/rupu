@@ -10362,10 +10362,20 @@ mod tests {
         write_session(root.path(), SessionScope::Active, &session).unwrap();
         let stored = read_session(root.path(), &session.session_id).unwrap().0;
         assert_eq!(stored.version, 9);
-        assert!(!stored.runs[0].managed_ownership_recorded);
-        assert!(stored.runs[0].managed_owner.is_none());
-        assert!(stored.runs[1].managed_ownership_recorded);
-        assert!(stored.runs[1].managed_owner.is_some());
+        let legacy = stored
+            .runs
+            .iter()
+            .find(|run| run.run_id == "run_prev123")
+            .unwrap();
+        let owned = stored
+            .runs
+            .iter()
+            .find(|run| run.run_id == "run_owned")
+            .unwrap();
+        assert!(!legacy.managed_ownership_recorded);
+        assert!(legacy.managed_owner.is_none());
+        assert!(owned.managed_ownership_recorded);
+        assert!(owned.managed_owner.is_some());
     }
 
     #[cfg(unix)]
