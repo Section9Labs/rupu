@@ -269,6 +269,18 @@ mod tests {
         assert!(reasoning_levels_with_config(&config, "openai", "gpt-6.1-sol").is_empty());
         assert!(reasoning_levels_with_config(&config, "openai-unknown", "gpt-6.1-sol").is_empty());
         assert!(reasoning_levels_with_config(&config, "review", "unknown-model").is_empty());
+        assert!(reasoning_levels_with_config(&config, "review", "gpt-6.1-sol").is_empty());
+        assert!(
+            SessionSettings {
+                provider: Some("review".into()),
+                model: Some("gpt-6.1-sol".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            }
+            .validate_with_config(&config)
+            .is_err(),
+            "foreign numeric model must not invent Anthropic effort support"
+        );
         for provider in ["codex_account", "openai_codex", "codex"] {
             assert_eq!(
                 reasoning_levels_with_config(&config, provider, "gpt-6.1-sol"),
