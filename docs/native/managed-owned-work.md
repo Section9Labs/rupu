@@ -43,8 +43,23 @@ Mutations additionally require the existing writable-deployment gate.
 | `GET /api/managed-runtime/drain` | Bounded journal and storage observation, with exact intent actions and completeness limitations. |
 | `POST /api/managed-runtime/drain/fence` | Close admission after checking the reviewed instance, launch, generation, and journal revision. |
 | `POST /api/managed-runtime/drain/cancel` | Request cancellation for one exact recorded owner; never signal an arbitrary PID. |
-| `GET /api/managed-runtime/drain/intents/:id` | Read an exact retained or archived ownership receipt. Missing is unknown, never terminal. |
+| `GET /api/managed-runtime/drain/intents/:id` | Read an exact retained or archived ownership receipt and, for a terminal workflow execution, its ownership-verified current business status. Missing is unknown, never terminal. |
 | `POST /api/managed-runtime/drain/stop` | Request this authenticated service to stop after a complete, revision-bound local drain proof. |
+
+A terminal workflow execution receipt may describe a paused workflow rather
+than a cancelled one. Its exact-intent response adds `execution_status`, for
+example `{"status":"cancelled","owner_matches":true}`, only after acquiring
+the execution lease and strict run-record lock and validating the current
+sidecar, archived ownership receipt, recorded storage root and run identity.
+The status may also be `paused`, `awaiting_approval`, `completed`, `failed` or
+`rejected`. A resumed or live execution, replaced owner, unavailable lock or
+missing proof returns HTTP 409: the outcome remains unknown. Nonterminal
+execution receipts and other intent kinds omit this optional field.
+
+After an ambiguous parked-workflow cancellation response, read this exact
+intent and inspect `execution_status`; the previously terminal journal receipt
+alone does not prove cancellation, and the client must not resend the mutation
+to resolve the ambiguity.
 
 Mutation binding:
 

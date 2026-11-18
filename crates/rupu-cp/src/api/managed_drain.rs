@@ -253,6 +253,8 @@ struct IntentView {
     generation: u64,
     launch_id: String,
     record: rupu_runtime::managed_work::IntentRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_status: Option<rupu_orchestrator::runs::ManagedExecutionStatus>,
 }
 
 /// Exact durable outcome, including archived terminal proofs. Disappearance
@@ -273,12 +275,47 @@ async fn intent(
                 io_error(error)
             }
         })?;
+        let execution_status = if record.owner.kind == "workflow_run"
+            && record.state == rupu_runtime::managed_work::IntentState::Terminal
+        {
+            let mut roots = record.storage_roots.iter().filter(|root| {
+                root.kind == "execution"
+                    && root.path.file_name().and_then(|name| name.to_str())
+                        == Some(record.owner.target.as_str())
+            });
+            let directory = roots.next().ok_or_else(|| {
+                ApiError::conflict(
+                    "workflow execution storage is missing; current outcome is unknown",
+                )
+            })?;
+            if roots.next().is_some() {
+                return Err(ApiError::conflict(
+                    "workflow execution storage is ambiguous; current outcome is unknown",
+                ));
+            }
+            let collection = directory
+                .path
+                .parent()
+                .ok_or_else(|| ApiError::conflict("workflow execution storage is invalid"))?;
+            Some(
+                rupu_orchestrator::runs::RunStore::new(collection.to_path_buf())
+                    .managed_execution_status(
+                        &context.global_dir,
+                        &record.owner.target,
+                        &record.owner,
+                    )
+                    .map_err(|error| ApiError::conflict(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         Ok(Json(IntentView {
             schema: "rupu.managed_intent.v1",
             instance_id: context.instance_id,
             generation: context.generation,
             launch_id: context.launch_id,
             record,
+            execution_status,
         }))
     })
     .await
@@ -576,6 +613,18 @@ mod tests {
             rupu_orchestrator::runs::RunStatus::Paused
         );
         rupu_runtime::managed_execution::write_owner(&dir, Some(&owner)).unwrap();
+        let Json(before) = intent(
+            State(state.clone()),
+            Path(owner.intent_id.clone()),
+            Query(StatusQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            before.execution_status.unwrap().status,
+            rupu_orchestrator::runs::RunStatus::Paused
+        );
+
         let result = cancel(
             State(state.clone()),
             Query(StatusQuery::default()),
@@ -593,6 +642,33 @@ mod tests {
             state.run_store.load(id).unwrap().status,
             rupu_orchestrator::runs::RunStatus::Cancelled
         );
+        // Model a lost POST response: read the current record without sending
+        // another cancellation. The archived execution was already terminal.
+        let Json(after) = intent(
+            State(state.clone()),
+            Path(owner.intent_id.clone()),
+            Query(StatusQuery::default()),
+        )
+        .await
+        .unwrap();
+        let status = after.execution_status.unwrap();
+        assert!(status.owner_matches);
+        assert_eq!(status.status, rupu_orchestrator::runs::RunStatus::Cancelled);
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({"status":"cancelled","owner_matches":true})
+        );
+        rupu_runtime::managed_execution::write_owner(&dir, None).unwrap();
+        let stale_read = intent(
+            State(state.clone()),
+            Path(owner.intent_id.clone()),
+            Query(StatusQuery::default()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(stale_read.0, StatusCode::CONFLICT);
+        rupu_runtime::managed_execution::write_owner(&dir, Some(&owner)).unwrap();
         let repeated = cancel_exact(&context, owner).unwrap();
         assert_eq!(repeated.outcome, "parked_workflow_already_cancelled");
         assert!(repeated.terminal_observed);

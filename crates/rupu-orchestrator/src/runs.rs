@@ -3245,6 +3245,14 @@ pub enum ManagedParkedCancelOutcome {
     AlreadyCancelled,
 }
 
+/// Current business status backed by the exact execution receipt and sidecar.
+/// A terminal execution receipt alone does not establish business completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ManagedExecutionStatus {
+    pub status: RunStatus,
+    pub owner_matches: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CancelError {
     /// The run is already in a terminal state and cannot be cancelled.
@@ -4179,25 +4187,47 @@ impl RunStore {
         }
     }
 
-    /// Cancel a parked managed workflow under the SAME strict run lock used by
-    /// resume CAS and runner claims. This never delegates to `cancel`, because
-    /// that older API may signal a runner. A stale owner, changed status, live
-    /// runner or unavailable lock is a refusal, not permission to broaden scope.
-    pub fn cancel_managed_parked(
+    /// Read the current business outcome without resending a possibly applied
+    /// cancellation. The same execution/record locks exclude concurrent resume
+    /// and the sidecar must still name this exact archived execution receipt.
+    pub fn managed_execution_status(
         &self,
         global: &Path,
         run_id: &str,
         expected_owner: &rupu_runtime::managed_work::OwnerStamp,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<ManagedParkedCancelOutcome, RunStoreError> {
+    ) -> Result<ManagedExecutionStatus, RunStoreError> {
+        let _entry = rupu_runtime::managed_execution::ExecutionLease::claim(&self.root, run_id)?;
+        let _lock = self.require_run_json_lock(run_id)?;
+        let record = self.managed_execution_record_locked(global, run_id, expected_owner)?;
+        if matches!(record.status, RunStatus::Running | RunStatus::Pending)
+            || local_runners().contains(&self.run_dir(run_id))
+            || record.runner_pid.is_some_and(pid_is_running)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "workflow has resumed or has a live runner; exact parked outcome is unknown",
+            )
+            .into());
+        }
+        Ok(ManagedExecutionStatus {
+            status: record.status,
+            owner_matches: true,
+        })
+    }
+
+    // Caller holds both the execution lease and strict run.json lock.
+    fn managed_execution_record_locked(
+        &self,
+        global: &Path,
+        run_id: &str,
+        expected_owner: &rupu_runtime::managed_work::OwnerStamp,
+    ) -> Result<RunRecord, RunStoreError> {
         let refused = |message: &str| {
             RunStoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 message,
             ))
         };
-        let _entry = rupu_runtime::managed_execution::ExecutionLease::claim(&self.root, run_id)?;
-        let _lock = self.require_run_json_lock(run_id)?;
         if expected_owner.kind != "workflow_run" || expected_owner.target != run_id {
             return Err(refused("parked workflow ownership target changed"));
         }
@@ -4220,10 +4250,33 @@ impl RunStore {
         {
             return Err(refused("parked workflow execution owner changed"));
         }
-        let mut record = self.load(run_id)?;
+        let record = self.load(run_id)?;
         if record.id != run_id {
             return Err(refused("parked workflow record identity changed"));
         }
+        Ok(record)
+    }
+
+    /// Cancel a parked managed workflow under the SAME strict run lock used by
+    /// resume CAS and runner claims. This never delegates to `cancel`, because
+    /// that older API may signal a runner. A stale owner, changed status, live
+    /// runner or unavailable lock is a refusal, not permission to broaden scope.
+    pub fn cancel_managed_parked(
+        &self,
+        global: &Path,
+        run_id: &str,
+        expected_owner: &rupu_runtime::managed_work::OwnerStamp,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ManagedParkedCancelOutcome, RunStoreError> {
+        let refused = |message: &str| {
+            RunStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                message,
+            ))
+        };
+        let _entry = rupu_runtime::managed_execution::ExecutionLease::claim(&self.root, run_id)?;
+        let _lock = self.require_run_json_lock(run_id)?;
+        let mut record = self.managed_execution_record_locked(global, run_id, expected_owner)?;
         if record.status == RunStatus::Cancelled {
             return Ok(ManagedParkedCancelOutcome::AlreadyCancelled);
         }
@@ -9671,6 +9724,45 @@ mod tests {
         )
         .unwrap();
         (tmp, store, owner)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_execution_readback_is_exact_read_only_and_refuses_resumed_work() {
+        let (tmp, store, owner) = managed_parked_fixture(RunStatus::AwaitingApproval);
+        let path = store.run_dir(&owner.target).join("run.json");
+        let before = std::fs::read(&path).unwrap();
+        let status = store
+            .managed_execution_status(tmp.path(), &owner.target, &owner)
+            .unwrap();
+        assert_eq!(status.status, RunStatus::AwaitingApproval);
+        assert!(status.owner_matches);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut record = store.load(&owner.target).unwrap();
+        record.status = RunStatus::Running;
+        store.update(&record).unwrap();
+        assert!(store
+            .managed_execution_status(tmp.path(), &owner.target, &owner)
+            .is_err());
+        record.status = RunStatus::Paused;
+        record.runner_pid = Some(std::process::id());
+        store.update(&record).unwrap();
+        assert!(store
+            .managed_execution_status(tmp.path(), &owner.target, &owner)
+            .is_err());
+        record.runner_pid = None;
+        store.update(&record).unwrap();
+        let lease =
+            rupu_runtime::managed_execution::ExecutionLease::claim(&store.root, &owner.target)
+                .unwrap();
+        assert!(store
+            .managed_execution_status(tmp.path(), &owner.target, &owner)
+            .is_err());
+        drop(lease);
+        rupu_runtime::managed_execution::write_owner(&store.run_dir(&owner.target), None).unwrap();
+        assert!(store
+            .managed_execution_status(tmp.path(), &owner.target, &owner)
+            .is_err());
     }
 
     #[test]
