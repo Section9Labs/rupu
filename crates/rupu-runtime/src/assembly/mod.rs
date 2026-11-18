@@ -552,6 +552,8 @@ impl RunAssembler {
             },
             services: ToolServices {
                 scm: self.ctx.scm.clone(),
+                subprocess_environment: crate::managed_subprocess::capture(Some(&self.ctx.global))
+                    .unwrap_or_else(|_| rupu_tools::SubprocessEnvironment::unavailable()),
                 findings: Some(self.ctx.findings.clone()),
                 netflow_sink: Some(netflow_sink),
                 net_capture: self.ctx.net_capture.clone(),
@@ -1134,6 +1136,8 @@ impl RunAssembler {
                 netflow_stream,
                 netflow_sink: Some(sink),
                 net_capture: self.ctx.net_capture.clone(),
+                subprocess_environment: crate::managed_subprocess::capture(Some(&self.ctx.global))
+                    .map_err(AssembleError::ManagedAdmission)?,
                 customer: self.ctx.customer.clone(),
                 // The agent loop sets it from the permission policy.
                 prompter: None,

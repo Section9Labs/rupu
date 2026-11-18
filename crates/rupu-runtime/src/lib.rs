@@ -13,6 +13,7 @@ pub mod file_cache;
 pub mod findings_opts;
 pub mod hop_builder;
 pub mod managed_execution;
+pub mod managed_subprocess;
 pub mod managed_work;
 pub mod model_limits;
 pub mod net_capture;

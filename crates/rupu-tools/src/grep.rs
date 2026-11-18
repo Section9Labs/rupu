@@ -100,7 +100,12 @@ impl Tool for GrepTool {
             });
         };
 
-        let out = Command::new(rg)
+        let mut command = Command::new(rg);
+        ctx.services
+            .subprocess_environment
+            .apply(command.as_std_mut(), &ctx.identity.run_id)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let out = command
             .arg("--with-filename")
             .arg("--line-number")
             .arg("--no-heading")

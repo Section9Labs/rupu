@@ -50,6 +50,7 @@ pub mod roster;
 pub mod scm;
 pub mod session_reads;
 pub mod skills;
+pub mod subprocess_environment;
 pub mod tool;
 pub mod tool_ceiling;
 pub mod work_queue;
@@ -95,6 +96,7 @@ pub use ports::{
     RunStatus, Until, WorkflowGenerator, MAX_LAUNCH_DEPTH,
 };
 pub use read_file::ReadFileTool;
+pub use subprocess_environment::SubprocessEnvironment;
 pub use tool::{
     BashConfig, CallContext, DerivedEvent, LaunchPool, LaunchScope, ParentLink, RunIdentity,
     SpawnPermission, Surface, Tool, ToolContext, ToolError, ToolOutput, ToolServices,

@@ -177,7 +177,12 @@ impl Tool for AstGrepTool {
             });
         };
 
-        let out = Command::new(ast_grep)
+        let mut command = Command::new(ast_grep);
+        ctx.services
+            .subprocess_environment
+            .apply(command.as_std_mut(), &ctx.identity.run_id)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let out = command
             .arg("run")
             .arg("--pattern")
             .arg(&i.pattern)

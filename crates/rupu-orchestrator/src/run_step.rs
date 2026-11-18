@@ -106,6 +106,14 @@ pub async fn execute(r: &ResolvedRun) -> Result<RunStepOutput, RunStepError> {
     for (k, v) in &r.env {
         command.env(k, v);
     }
+    // Runtime authority follows this execution, never a warm worker's original
+    // environment or a workflow-authored env override.
+    rupu_runtime::managed_subprocess::apply_current(command.as_std_mut()).map_err(|source| {
+        RunStepError::Spawn {
+            cmd: r.cmd.clone(),
+            source,
+        }
+    })?;
 
     let child = command.spawn().map_err(|source| RunStepError::Spawn {
         cmd: r.cmd.clone(),
@@ -184,6 +192,36 @@ mod tests {
             timeout: None,
             allow_exit_codes: vec![0],
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workflow_env_cannot_replace_current_execution_ownership() {
+        use rupu_runtime::managed_work::{self, Context};
+        let temp = tempfile::tempdir().unwrap();
+        let root = Context::activate(temp.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let guard = root.begin("workflow_run", "run_workflow").unwrap();
+        let current = guard.context();
+        drop(guard);
+        let mut run = resolved(
+            "/bin/sh",
+            &["-c", "printf '%s' \"$RUPU_MANAGED_WORK_CONTEXT\""],
+        );
+        run.env.insert(
+            "RUPU_MANAGED_WORK_CONTEXT".into(),
+            "stale-worker-or-user-override".into(),
+        );
+        run.env.insert("RUPU_HOME".into(), "/wrong-storage".into());
+        let out = managed_work::scope(Some(current.clone()), execute(&run))
+            .await
+            .unwrap();
+        let child: Context = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(child, current);
+        let external = managed_work::scope(None, execute(&run)).await.unwrap();
+        assert_eq!(external.stdout, "");
+        run.args[1] = "printf '%s' \"$RUPU_HOME\"".into();
+        let custom_home = managed_work::scope(None, execute(&run)).await.unwrap();
+        assert_eq!(custom_home.stdout, "/wrong-storage");
     }
 
     #[test]
