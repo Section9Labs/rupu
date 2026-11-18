@@ -243,6 +243,69 @@ fn validate_unowned_run_entry(directory: &std::path::Path) -> std::io::Result<()
     }
 }
 
+fn claim_agent_execution(
+    collection: &std::path::Path,
+    run: &str,
+) -> std::io::Result<Option<crate::managed_execution::ExecutionLease>> {
+    #[cfg(unix)]
+    {
+        crate::managed_execution::ExecutionLease::claim(collection, run).map(Some)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (collection, run);
+        Ok(None)
+    }
+}
+
+fn read_agent_owner(
+    directory: &std::path::Path,
+) -> std::io::Result<Option<crate::managed_work::OwnerStamp>> {
+    match crate::managed_execution::read_owner(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        other => other,
+    }
+}
+
+/// Only another round of the same live Agentiflow parent may reuse this logical
+/// agent identity. A fresh run never adopts an existing sidecar or old history.
+fn managed_agent_predecessor(
+    parent: &crate::managed_work::Context,
+    origin: &Origin,
+    run: &str,
+    directory: &std::path::Path,
+) -> std::io::Result<Option<crate::managed_work::OwnerStamp>> {
+    let previous = read_agent_owner(directory)?;
+    let Some(previous) = previous else {
+        if std::fs::symlink_metadata(directory.join(crate::managed_execution::FILE_NAME)).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "managed agent refuses an existing unowned execution identity",
+            ));
+        }
+        return Ok(None);
+    };
+    if !matches!(origin, Origin::FlowLead { .. })
+        || previous.kind != "agent_run"
+        || previous.target != run
+        || previous.instance_id != parent.instance_id
+        || previous.parent_intent != parent.parent_intent
+        || parent.parent_intent.is_none()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "managed agent refuses an existing execution identity",
+        ));
+    }
+    if parent.lock_owner(&previous)?.state() != crate::managed_work::IntentState::Terminal {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "previous lead round has not finished",
+        ));
+    }
+    Ok(Some(previous))
+}
+
 /// Resolve intentional existing aliases once, then create only the missing
 /// normal components without following links. The journal records the actual
 /// transcript directory, including project roots outside RUPU_HOME.
@@ -352,6 +415,7 @@ pub struct AssembledRun {
     /// The ledger the run's usage hook appends to, for the record.
     pub usage_ledger: Option<PathBuf>,
     managed: Option<ManagedAgentRun>,
+    execution_lease: Option<crate::managed_execution::ExecutionLease>,
 }
 
 impl AssembledRun {
@@ -376,19 +440,24 @@ impl AssembledRun {
             parent_run_id,
             admission,
             managed,
+            execution_lease,
             ..
         } = self;
         let permit = if admission {
             let acquire =
                 crate::admission::acquire_run(&opts.identity().run_id, parent_run_id.as_deref());
-            if let Some(pause) = opts.pause.as_ref() {
-                tokio::select! {
-                    biased;
-                    _ = pause.cancelled() => None,
-                    permit = acquire => Some(permit),
-                }
-            } else {
-                Some(acquire.await)
+            let pause = opts.pause.clone().unwrap_or_default();
+            let cancel = opts
+                .tool_context
+                .services
+                .active_run_cancel
+                .clone()
+                .unwrap_or_default();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                _ = pause.cancelled() => None,
+                permit = acquire => Some(permit),
             }
         } else {
             None
@@ -407,6 +476,7 @@ impl AssembledRun {
             netflow,
             permit,
             managed,
+            execution_lease,
         }
     }
 }
@@ -417,6 +487,7 @@ pub struct AdmittedRun {
     netflow: Option<crate::netflow::RunNetflow>,
     permit: Option<crate::admission::JobPermit>,
     managed: Option<ManagedAgentRun>,
+    execution_lease: Option<crate::managed_execution::ExecutionLease>,
 }
 
 impl AdmittedRun {
@@ -447,6 +518,7 @@ impl AdmittedRun {
             netflow,
             permit,
             managed,
+            execution_lease,
         } = self;
         let context = managed.as_ref().map(|owned| owned.context.clone());
         let exit = crate::managed_work::scope(context, rupu_agent::run_agent_full(opts)).await;
@@ -461,6 +533,7 @@ impl AdmittedRun {
                 tracing::warn!(error = %error, "managed runtime could not record agent completion");
             }
         }
+        drop(execution_lease);
         exit
     }
 }
@@ -765,9 +838,20 @@ impl RunAssembler {
             // Assembly is not an exclusive execution claim. An external
             // duplicate must not erase the incumbent's recorded provenance
             // before a later run-store claim can reject that duplicate.
-            let prior = self.ctx.global.join("runs").join(&spec.run_id);
-            validate_unowned_run_entry(&prior).map_err(AssembleError::ManagedAdmission)?;
-            return crate::managed_work::scope(None, self.assemble_inner(spec)).await;
+            let collection = self.ctx.global.join("runs");
+            let lease = claim_agent_execution(&collection, &spec.run_id)
+                .map_err(AssembleError::ManagedAdmission)?;
+            #[cfg(unix)]
+            {
+                let prior = collection
+                    .canonicalize()
+                    .map_err(AssembleError::ManagedAdmission)?
+                    .join(&spec.run_id);
+                validate_unowned_run_entry(&prior).map_err(AssembleError::ManagedAdmission)?;
+            }
+            let mut assembled = crate::managed_work::scope(None, self.assemble_inner(spec)).await?;
+            assembled.execution_lease = lease;
+            return Ok(assembled);
         };
         let actual_global = self
             .ctx
@@ -780,39 +864,70 @@ impl RunAssembler {
                 "managed run's storage scope differs from its admitted parent",
             )));
         }
-        let mut admitted = parent
-            .begin("agent_run", &spec.run_id)
+        let owner_path = parent.global_dir.join("runs").join(&spec.run_id);
+        let previous = managed_agent_predecessor(&parent, &spec.origin, &spec.run_id, &owner_path)
             .map_err(AssembleError::ManagedAdmission)?;
-        let transcript_parent = spec.transcript_path.parent().ok_or_else(|| {
-            AssembleError::ManagedAdmission(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "transcript has no parent directory",
-            ))
-        })?;
-        let transcript_root = managed_transcript_directory(transcript_parent)
-            .map_err(AssembleError::ManagedAdmission)?;
-        admitted
-            .record_storage_root("transcripts", &transcript_root)
-            .map_err(AssembleError::ManagedAdmission)?;
+        let mut admitted = match &previous {
+            Some(previous) => parent.begin_continuation(previous, "agent_run", &spec.run_id),
+            None => parent.begin("agent_run", &spec.run_id),
+        }
+        .map_err(AssembleError::ManagedAdmission)?;
+        let publication =
+            (|| -> std::io::Result<Option<crate::managed_execution::ExecutionLease>> {
+                let lease = claim_agent_execution(&parent.global_dir.join("runs"), &spec.run_id)?;
+                // The pre-admission observation was only a candidate. The exclusive
+                // lease is held now; recheck before replacing any provenance.
+                let observed = read_agent_owner(&owner_path)?;
+                if observed != previous {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "agent execution owner changed while claiming",
+                    ));
+                }
+                if previous.is_none()
+                    && (std::fs::symlink_metadata(owner_path.join("run.json")).is_ok()
+                        || std::fs::symlink_metadata(
+                            owner_path.join(crate::managed_execution::FILE_NAME),
+                        )
+                        .is_ok())
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "managed agent refuses an existing run identity",
+                    ));
+                }
+                let transcript_parent = spec.transcript_path.parent().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "transcript has no parent directory",
+                    )
+                })?;
+                let transcript_root = managed_transcript_directory(transcript_parent)?;
+                admitted.record_storage_root("transcripts", &transcript_root)?;
+                admitted.record_storage_root("execution", &owner_path)?;
+                crate::managed_execution::write_owner(&owner_path, Some(admitted.stamp()))?;
+                admitted.set_running(Some(std::process::id()))?;
+                Ok(lease)
+            })();
+        let lease = match publication {
+            Ok(lease) => lease,
+            Err(error) => {
+                // No agent ran. Preserve any incumbent and close only this
+                // failed attempt while its admission guard still owns the lock.
+                if let Err(recording) = admitted.terminal("failed") {
+                    tracing::warn!(error = %recording, "failed agent admission remains unresolved");
+                }
+                return Err(AssembleError::ManagedAdmission(error));
+            }
+        };
         let stamp = admitted.stamp().clone();
         let context = admitted.context();
-        admitted
-            .set_running(Some(std::process::id()))
-            .map_err(AssembleError::ManagedAdmission)?;
         drop(admitted);
-        let owner_path = parent.global_dir.join("runs").join(&spec.run_id);
-        if let Err(error) = crate::managed_execution::write_owner_within(
-            &parent.global_dir,
-            &owner_path,
-            Some(&stamp),
-        ) {
-            let _ = context.finish_observed(&stamp, "failed").await;
-            return Err(AssembleError::ManagedAdmission(error));
-        }
         let result =
             crate::managed_work::scope(Some(context.clone()), self.assemble_inner(spec)).await;
         match result {
             Ok(mut assembled) => {
+                assembled.execution_lease = lease;
                 // This exact admitted run owns its cancellation token. Parent
                 // Stop reaches the child; cancelling the child never stops its
                 // parent. Workflow pause remains a separate boundary request.
@@ -1365,6 +1480,7 @@ impl RunAssembler {
             admission: d.admission,
             usage_ledger,
             managed: None,
+            execution_lease: None,
         })
     }
 }
@@ -1853,6 +1969,76 @@ mod managed_agent_tests {
     use super::*;
 
     #[test]
+    fn execution_claim_prevents_competing_publication_and_preserves_sidecar() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = crate::managed_work::Context::activate(
+            temp.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        let collection = context.global_dir.join("runs");
+        let held = claim_agent_execution(&collection, "run_one").unwrap();
+        let directory = collection.join("run_one");
+        crate::managed_execution::write_owner(&directory, None).unwrap();
+        let bytes = std::fs::read(directory.join(crate::managed_execution::FILE_NAME)).unwrap();
+        assert!(claim_agent_execution(&collection, "run_one").is_err());
+        assert_eq!(
+            std::fs::read(directory.join(crate::managed_execution::FILE_NAME)).unwrap(),
+            bytes
+        );
+        drop(held);
+        let _next = claim_agent_execution(&collection, "run_one").unwrap();
+        assert_eq!(
+            managed_agent_predecessor(&context, &Origin::Standalone, "run_one", &directory)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn only_settled_round_with_same_live_flow_parent_can_continue() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = crate::managed_work::Context::activate(
+            temp.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        let mut root = context.begin("agentiflow_run", "flow_one").unwrap();
+        let parent = root.context();
+        root.set_running(Some(std::process::id())).unwrap();
+        drop(root);
+        let mut first = parent.begin("agent_run", "run_lead").unwrap();
+        let owner = first.stamp().clone();
+        first.set_running(Some(std::process::id())).unwrap();
+        drop(first);
+        let directory = context.global_dir.join("runs/run_lead");
+        crate::managed_execution::write_owner_within(&context.global_dir, &directory, Some(&owner))
+            .unwrap();
+        let origin = Origin::FlowLead {
+            flow_id: "flow_one".into(),
+            flow_dir: context.global_dir.join("agentiflows/flow_one"),
+            messaging_off: false,
+        };
+        assert_eq!(
+            managed_agent_predecessor(&parent, &origin, "run_lead", &directory)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        parent.finish(&owner, "execution_returned").unwrap();
+        assert_eq!(
+            managed_agent_predecessor(&parent, &origin, "run_lead", &directory).unwrap(),
+            Some(owner)
+        );
+        assert!(
+            managed_agent_predecessor(&parent, &Origin::Standalone, "run_lead", &directory)
+                .is_err()
+        );
+        assert!(managed_agent_predecessor(&context, &origin, "run_lead", &directory).is_err());
+    }
+
+    #[test]
     fn rejected_unowned_duplicate_preserves_incumbent_provenance() {
         let temp = tempfile::tempdir().unwrap();
         let context = crate::managed_work::Context::activate(
@@ -1864,8 +2050,8 @@ mod managed_agent_tests {
         let owner = admitted.stamp().clone();
         admitted.set_running(Some(std::process::id())).unwrap();
         drop(admitted);
-        let directory = temp.path().join("runs/run_incumbent");
-        crate::managed_execution::write_owner_within(temp.path(), &directory, Some(&owner))
+        let directory = context.global_dir.join("runs/run_incumbent");
+        crate::managed_execution::write_owner_within(&context.global_dir, &directory, Some(&owner))
             .unwrap();
         let sidecar = directory.join(crate::managed_execution::FILE_NAME);
         let before = std::fs::read(&sidecar).unwrap();
