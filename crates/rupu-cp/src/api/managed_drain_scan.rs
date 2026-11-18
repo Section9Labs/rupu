@@ -304,6 +304,7 @@ struct Scan {
     proofs: Vec<(PathBuf, Fingerprint)>,
     proof_index: BTreeMap<PathBuf, usize>,
     path_bytes: usize,
+    identifier_bytes: usize,
     processed: usize,
     validated: usize,
     covered: BTreeSet<String>,
@@ -325,6 +326,7 @@ impl Scan {
             proofs: Vec::new(),
             proof_index: BTreeMap::new(),
             path_bytes: 0,
+            identifier_bytes: 0,
             processed: 0,
             validated: 0,
             covered: BTreeSet::new(),
@@ -460,9 +462,40 @@ impl Scan {
         self.observation
             .blockers
             .extend(leaf.observation.blockers.into_iter().take(room));
-        self.covered.extend(leaf.covered_runs);
-        self.deferred.extend(leaf.deferred_metadata);
+        self.processed = self
+            .processed
+            .saturating_add(leaf.observation.scanned_entries);
+        for id in leaf.covered_runs {
+            if self.deferred.remove(&id) {
+                self.identifier_bytes = self.identifier_bytes.saturating_sub(id.len());
+            }
+            if !self.covered.contains(&id) {
+                if !self.reserve_identifier(&id) {
+                    break;
+                }
+                self.covered.insert(id);
+            }
+        }
+        for id in leaf.deferred_metadata {
+            if !self.covered.contains(&id) && !self.deferred.contains(&id) {
+                if !self.reserve_identifier(&id) {
+                    break;
+                }
+                self.deferred.insert(id);
+            }
+        }
         work
+    }
+    fn reserve_identifier(&mut self, id: &str) -> bool {
+        if self.identifier_bytes.saturating_add(id.len()) > MAX_PATH_BYTES
+            || self.covered.len() + self.deferred.len() >= MAX_ITEMS
+        {
+            self.block("inventory", None, "qualification_capacity");
+            self.phase = Phase::Blocked;
+            return false;
+        }
+        self.identifier_bytes += id.len();
+        true
     }
     fn advance(&mut self, context: &Context, snapshot: &Snapshot) -> usize {
         let started = Instant::now();

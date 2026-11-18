@@ -1048,6 +1048,10 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
                                 scan.block("sessions", Some(id), "invalid_run_identity");
                                 continue;
                             };
+                            if !safe_target(run_id) || run_id.len() > 256 || run_id.contains('/') {
+                                scan.block("sessions", Some(id), "invalid_run_identity");
+                                continue;
+                            }
                             if terminal_session_run(run) {
                                 if let Some(owner) =
                                     run.get("managed_owner").filter(|v| !v.is_null())
