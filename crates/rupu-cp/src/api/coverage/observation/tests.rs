@@ -310,3 +310,95 @@ fn concern_query_excludes_unrelated_assertions_from_audit_work() {
         .unwrap()
         .contains(&json!("audit_projection_work_limit")));
 }
+
+#[test]
+fn audit_bounds_duplicated_path_bytes_before_joining() {
+    let (dir, owner, _guard) = setup(0);
+    let root = dir.path().join(".rupu/coverage/target");
+    let concerns = (0..20).map(|i| format!("- id: concern-{i}\n  name: Concern\n  description: Review\n  applicable_globs: ['**']\n")).collect::<String>();
+    std::fs::write(
+        root.join("catalog.yaml"),
+        format!("concerns:\n{concerns}sources: {{}}\nrender_modes: {{}}\n"),
+    )
+    .unwrap();
+    let mut output = std::fs::File::create(root.join("files.jsonl")).unwrap();
+    for i in 0..100 {
+        let row = json!({"kind":"read","path":format!("src/{i}/{}", "p".repeat(10_000)),"line_range":[1,10],"tool":"read","run_id":"run_onlyfile","model":"test","surface":"session","at":"2026-11-18T00:00:00Z"});
+        writeln!(output, "{row}").unwrap();
+    }
+    drop(output);
+    let page = read(owner, request("audit"), 40).unwrap();
+    assert!(page["rows"].as_array().unwrap().is_empty());
+    assert!(page["evidence"]["reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("audit_projection_byte_limit")));
+}
+
+#[tokio::test]
+async fn observation_route_requires_local_registered_owner_and_valid_bounds() {
+    use tower::ServiceExt as _;
+    let (_dir, owner, _guard) = setup(3);
+    std::fs::create_dir_all(owner.global.join("workspaces")).unwrap();
+    let workspace = rupu_workspace::Workspace {
+        id: owner.ws_id.clone(),
+        path: owner.workspace.to_string_lossy().into_owned(),
+        repo_remote: None,
+        initial_branch: None,
+        created_at: "2026-11-18T00:00:00Z".into(),
+        last_run_at: None,
+    };
+    std::fs::write(
+        owner.global.join("workspaces/ws_test.toml"),
+        toml::to_string(&workspace).unwrap(),
+    )
+    .unwrap();
+    let state = AppState::new(owner.global.clone(), Default::default());
+    let route = super::super::routes().with_state(state);
+    for (uri, expected) in [
+        (
+            "/api/coverage/target/observation?ws_id=ws_test&section=assertions",
+            200,
+        ),
+        (
+            "/api/coverage/target/observation?ws_id=missing&section=assertions",
+            404,
+        ),
+        (
+            "/api/coverage/target/observation?ws_id=ws_test&section=assertions&host=remote",
+            501,
+        ),
+        (
+            "/api/coverage/target/observation?ws_id=ws_test&section=assertions&limit=0",
+            400,
+        ),
+        (
+            "/api/coverage/target/observation?ws_id=ws_test&section=assertions&limit=101",
+            400,
+        ),
+        (
+            "/api/coverage/target/observation?ws_id=ws_test&section=unknown",
+            400,
+        ),
+        (
+            "/api/coverage/bad.name/observation?ws_id=ws_test&section=assertions",
+            400,
+        ),
+        ("/api/coverage/target/observation?section=assertions", 400),
+    ] {
+        let request = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = route.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), expected, "{uri}");
+        if expected == 200 {
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let page: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page["rows"].as_array().unwrap().len(), 3);
+            assert_eq!(page["ws_id"], "ws_test");
+        }
+    }
+}
