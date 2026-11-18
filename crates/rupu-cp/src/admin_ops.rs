@@ -39,6 +39,9 @@ pub enum AdminOpError {
 /// `issue`, run detached (`rupu autoflow run <name> <issue>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoflowRunRequest {
+    /// Server-qualified source pin, rechecked by the detached child.
+    pub source_pin: Option<String>,
+    pub working_directory: Option<std::path::PathBuf>,
     pub name: String,
     /// The issue in full run-target form (`github:owner/repo/issues/42`).
     pub issue: String,
@@ -69,6 +72,9 @@ pub enum CronTickOutcome {
 
 #[async_trait]
 pub trait AdminOps: Send + Sync {
+    fn supports_scoped_autoflow(&self) -> bool {
+        false
+    }
     /// Start `rupu autoflow run` detached. The endpoint has already run
     /// `rupu_autoflow::run_precheck` (the autoflow resolves for the issue,
     /// no other cycle holds its claim). Returns `{name, issue}` once the
