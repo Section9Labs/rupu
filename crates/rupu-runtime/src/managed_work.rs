@@ -695,9 +695,8 @@ impl OwnerGuard {
             .entries
             .get_mut(&self.stamp.intent_id)
             .ok_or_else(|| denied("managed intent is missing"))?;
-        if record.state == IntentState::Terminal {
-            return self.flush();
-        }
+        // A returned root may still have detached descendants. Cancellation
+        // records an ancestor signal without rewriting its terminal outcome.
         if !record.cancel_requested {
             record.cancel_requested = true;
             self.persist()?;
@@ -1468,6 +1467,32 @@ mod tests {
         assert!(child_context.begin("agent", "late_child").is_err());
         assert!(context.lock_owner(&child_owner).unwrap().cancel_requested());
         context.request_cancel(&root_owner).unwrap();
+    }
+
+    #[test]
+    fn terminal_ancestor_cancellation_reaches_live_descendants() {
+        let (_dir, context) = setup();
+        let root = context.begin("workflow_process", "workflow_one").unwrap();
+        let owner = root.stamp().clone();
+        let child_context = root.context();
+        drop(root);
+        let child = child_context
+            .begin("agent", "detached_child")
+            .unwrap()
+            .stamp()
+            .clone();
+        let watch = context.cancellation_watch(&child).unwrap();
+        context.finish(&owner, "execution_returned").unwrap();
+        assert!(!watch.is_requested().unwrap());
+        context.request_cancel(&owner).unwrap();
+        context.request_cancel(&owner).unwrap();
+        assert!(watch.is_requested().unwrap());
+        let guard = context.lock_owner(&owner).unwrap();
+        assert_eq!(guard.state(), IntentState::Terminal);
+        assert_eq!(
+            guard.journal.entries[&owner.intent_id].outcome.as_deref(),
+            Some("execution_returned")
+        );
     }
 
     #[test]
