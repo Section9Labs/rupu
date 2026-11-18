@@ -127,7 +127,7 @@ fn selected(s: &AppState, slug: &str, q: &QueryParams) -> ApiResult<Selected> {
         scope: scope.into(),
         name: workflow.name.clone(),
         workflow,
-        workflow_path: path.clone(),
+        workflow_path: pinned_path.clone(),
         project_root: project.clone(),
         repo_ref: repo,
         preferred_checkout: project,

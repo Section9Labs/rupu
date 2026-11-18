@@ -265,10 +265,16 @@ async fn scoped_http_preview_is_read_only_and_run_forwards_pinned_exact_source()
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].working_directory.as_deref(),
-        Some(project.as_path())
+        Some(project.canonicalize().unwrap().as_path())
     );
     let pin: SourcePin = serde_json::from_str(calls[0].source_pin.as_ref().unwrap()).unwrap();
-    assert_eq!(pin.path, project.join(".rupu/workflows/file-stem.yaml"));
+    assert_eq!(
+        pin.path,
+        project
+            .join(".rupu/workflows/file-stem.yaml")
+            .canonicalize()
+            .unwrap()
+    );
     assert_eq!(pin.read().unwrap(), raw);
 }
 
