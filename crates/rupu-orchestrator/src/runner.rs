@@ -8146,6 +8146,7 @@ fn record_attempt(
     workflow_run_id: &str,
     step_id: &str,
     unit_index: Option<usize>,
+    sub_id: Option<&str>,
     agent_run_id: &str,
     transcript_path: &Path,
     host: Option<&str>,
@@ -8158,7 +8159,7 @@ fn record_attempt(
         v: 1,
         step_id: step_id.to_string(),
         unit_index,
-        sub_id: None,
+        sub_id: sub_id.map(str::to_string),
         agent_run_id: agent_run_id.to_string(),
         transcript_path: transcript_path.to_path_buf(),
         host: host.map(str::to_string),
@@ -8754,6 +8755,7 @@ async fn run_linear_step(
         opts.run_store.as_deref(),
         workflow_run_id,
         &step.id,
+        None,
         None,
         &run_id,
         &transcript_path,
@@ -9729,6 +9731,7 @@ async fn run_fanout_step(
                 &workflow_run_id,
                 &step_id,
                 Some(idx),
+                None,
                 &run_id,
                 &transcript_path,
                 placement_host.as_deref(),
@@ -9956,6 +9959,7 @@ async fn run_fanout_step(
                                             &workflow_run_id,
                                             &step_id,
                                             Some(idx),
+                                            None,
                                             &retry_run_id,
                                             &transcript_path,
                                             placement_host.as_deref(),
@@ -10449,6 +10453,7 @@ async fn run_parallel_step(
             .as_ref()
             .map(|n| n.sub(&step.id, &sub_id, &sub_agent_name));
         let event_sink = opts.event_sink.clone();
+        let run_store = opts.run_store.clone();
         let workflow_run_id = workflow_run_id.to_string();
 
         handles.push(tokio::spawn(execution::inherit(async move {
@@ -10456,6 +10461,19 @@ async fn run_parallel_step(
                 .acquire_owned()
                 .await
                 .expect("semaphore not closed");
+            // Persist exact local ownership before AgentStarted or any provider
+            // work, including attempts that fail or are interrupted at launch.
+            record_attempt(
+                run_store.as_deref(),
+                &workflow_run_id,
+                &parent_step_id,
+                Some(idx),
+                Some(&sub_id),
+                &run_id_clone,
+                &transcript_clone,
+                None,
+                None,
+            );
             // Per-unit live-view events, like `for_each` and panel steps: each
             // declared sub-step is a unit of its parallel step (`index` = its
             // declared position, `unit_key` = its sub-step id — the same pair
@@ -11527,6 +11545,17 @@ async fn dispatch_fixer(
     let run_id = format!("run_{}", Ulid::new());
     let transcript_path = opts.transcript_dir.join(format!("{run_id}.jsonl"));
     let unit_key = format!("iter{iteration}:fix:{fixer_agent}");
+    record_attempt(
+        opts.run_store.as_deref(),
+        workflow_run_id,
+        &step.id,
+        Some(unit_index),
+        Some(&format!("fixer:iter{iteration}")),
+        &run_id,
+        &transcript_path,
+        None,
+        None,
+    );
     if let Some(sink) = opts.event_sink.as_ref() {
         sink.emit(
             workflow_run_id,
@@ -11684,6 +11713,7 @@ async fn run_panel_iteration(
         // brackets the panelist's REAL start/finish under the panel's
         // `max_parallel` concurrency, mirroring the fan-out path.
         let event_sink = opts.event_sink.clone();
+        let run_store = opts.run_store.clone();
         let workflow_run_id = workflow_run_id.to_string();
         let unit_agent = agent_name.clone();
         // Spec §3: a panelist def that appears once in the panel is a
@@ -11713,6 +11743,19 @@ async fn run_panel_iteration(
                 .acquire_owned()
                 .await
                 .expect("semaphore not closed");
+            // Persist exact local ownership before AgentStarted or any provider
+            // work, including attempts that fail or are interrupted at launch.
+            record_attempt(
+                run_store.as_deref(),
+                &workflow_run_id,
+                &parent_step_id,
+                Some(view_index),
+                Some(&agent_name_clone),
+                &run_id_clone,
+                &transcript_clone,
+                None,
+                None,
+            );
             if let Some(sink) = event_sink.as_ref() {
                 sink.emit(
                     &workflow_run_id,

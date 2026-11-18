@@ -399,6 +399,37 @@ async fn panel_and_fixer_units_are_ledgered_with_real_tokens() {
 
     let res = run_workflow(opts).await.expect("run completes");
 
+    // Every panel round and fixer launch has its own exact attribution before
+    // typed transcript access. Rounds reuse role names but never run IDs.
+    let attempts = store.read_attempts(&res.run_id).unwrap();
+    let events: Vec<serde_json::Value> = std::fs::read_to_string(&events_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let started: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "agent_started")
+        .collect();
+    assert_eq!(attempts.len(), started.len());
+    assert!(started.len() >= 3, "panel rounds and fixer must all run");
+    for event in started {
+        let matching: Vec<_> = attempts
+            .iter()
+            .filter(|a| Some(a.agent_run_id.as_str()) == event["agent_run_id"].as_str())
+            .collect();
+        assert_eq!(matching.len(), 1);
+        let a = matching[0];
+        assert_eq!(a.step_id, "scan");
+        assert_eq!(a.unit_index.map(|n| n as u64), event["unit_index"].as_u64());
+        assert_eq!(
+            a.transcript_path.to_str(),
+            event["transcript_path"].as_str()
+        );
+        assert_eq!(a.host, None);
+        assert!(a.transcript_path.exists());
+    }
+
     let completed = unit_completed_for_step(&events_path, "scan");
     let keys: Vec<&str> = completed
         .iter()
