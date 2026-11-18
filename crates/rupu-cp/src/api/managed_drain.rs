@@ -381,13 +381,22 @@ fn cancel_exact(context: &Context, owner: OwnerStamp) -> ApiResult<CancelRespons
                 PendingCancelResult::AlreadyClaimed | PendingCancelResult::NotFound => {
                     // Active cancellation remains exact-run and cooperative.
                     // An absent queue record is never evidence of completion.
-                    rupu_runtime::session_cancel::request(
+                    match rupu_runtime::session_cancel::request(
                         &context.global_dir.join("sessions").join(session),
                         run,
                         rupu_launch::proc::process_alive,
-                    )
-                    .map_err(|e| ApiError::conflict(e.to_string()))?;
-                    ("active_turn_cancel_requested", false)
+                    ) {
+                        Ok(_) => ("active_turn_cancel_requested", false),
+                        Err(error) => {
+                            // The exact durable marker is already accepted.
+                            // A claimed turn can be between dequeue and control
+                            // publication; its managed watcher observes the same
+                            // marker when execution begins. Never report this
+                            // accepted request as a failed mutation or terminal.
+                            tracing::debug!(%error, "managed cancellation awaits active turn control");
+                            ("durable_cancel_requested", false)
+                        }
+                    }
                 }
             };
             Ok(CancelResponse {
@@ -754,6 +763,24 @@ mod tests {
         assert!(!result.safe_to_stop);
         assert!(!result.producer_coverage_complete);
         assert!(context.begin("agent_process", "run_late").is_err());
+    }
+
+    #[test]
+    fn cancellation_before_active_control_is_still_durably_acknowledged() {
+        let (_temp, _state, context) = fixture();
+        let owner = {
+            let mut guard = context
+                .begin("session_turn", "session_one/run_one")
+                .unwrap();
+            guard.set_running(Some(std::process::id())).unwrap();
+            guard.stamp().clone()
+        };
+        context.fence().unwrap();
+        let response = cancel_exact(&context, owner.clone()).unwrap();
+        assert_eq!(response.outcome, "durable_cancel_requested");
+        assert!(!response.terminal_observed);
+        assert!(context.cancel_requested(&owner).unwrap());
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
     }
 
     #[test]
