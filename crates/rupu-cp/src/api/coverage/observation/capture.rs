@@ -309,17 +309,31 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
         evidence.partial("run_projection_work_limit");
         Vec::new()
     };
-    let audit_work = catalog
+    let mut audit_catalog = catalog.clone();
+    let mut audit_assertions = assertions.clone();
+    if concern_query {
+        audit_catalog.concerns.retain(|c| {
+            serde_json::to_value(c)
+                .is_ok_and(|value| super::searchable(&value, &query.to_lowercase()))
+        });
+        let ids: std::collections::BTreeSet<_> = audit_catalog
+            .concerns
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        audit_assertions.retain(|a| ids.contains(a.concern_id.as_str()));
+    }
+    let audit_work = audit_catalog
         .concerns
         .len()
-        .saturating_mul(views.len() + assertions.len())
-        + views.len().saturating_mul(assertions.len());
+        .saturating_mul(views.len() + audit_assertions.len())
+        + views.len().saturating_mul(audit_assertions.len());
     let audit = if audit_work <= AUDIT_WORK {
         Some(rupu_coverage::audit::generate::audit_records(
             &owner.target,
-            &catalog,
+            &audit_catalog,
             &views,
-            &assertions,
+            &audit_assertions,
             &findings,
         ))
     } else {
