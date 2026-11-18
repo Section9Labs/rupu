@@ -311,3 +311,37 @@ async fn live_fixture_catalog_is_friendly_and_explicit_edit_freezes_exact_metada
     );
     calls.assert_hits(0);
 }
+
+#[tokio::test]
+async fn account_effort_survives_mcp_selection_edit_without_network_or_model_switch() {
+    let (tmp, state, original) = setup();
+    std::fs::write(
+        tmp.path().join("config.toml"),
+        "[providers.review]\nkind='openai-codex'\n",
+    )
+    .unwrap();
+    let (status, saved) = request(state.clone(), "PUT", "/api/sessions/ses_fixture/settings", json!({"revision":0,"provider":"review","model":"gpt-6.1-sol","effort":"high","tools":null})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let path = "/api/sessions/ses_fixture/mcp";
+    let (status, selection) = request(state.clone(), "GET", path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{selection}");
+    let (status, updated) =
+        request(state.clone(), "PUT", path, json!({"revision":1,"tools":[]})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let settings = SessionSettings::read(&tmp.path().join("sessions/ses_fixture")).unwrap();
+    assert_eq!(settings.revision, 2);
+    assert_eq!(settings.provider.as_deref(), Some("review"));
+    assert_eq!(settings.effort.as_deref(), Some("high"));
+    assert_eq!(
+        std::fs::read(tmp.path().join("sessions/ses_fixture/session.json")).unwrap(),
+        original
+    );
+    let prior = std::fs::read(tmp.path().join("sessions/ses_fixture/settings.json")).unwrap();
+    std::fs::write(tmp.path().join("config.toml"), "invalid=[").unwrap();
+    let (status, _) = request(state, "PUT", path, json!({"revision":2,"tools":null})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read(tmp.path().join("sessions/ses_fixture/settings.json")).unwrap(),
+        prior
+    );
+}

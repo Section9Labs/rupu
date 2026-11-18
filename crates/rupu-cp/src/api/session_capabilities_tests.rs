@@ -698,3 +698,36 @@ async fn tool_preset_provenance_is_gated_and_never_replaces_frozen_or_empty_decl
     assert!(current["effective"].is_null());
     assert_eq!(tree(tmp.path()), before);
 }
+
+#[tokio::test]
+async fn account_effort_capability_read_uses_project_kind_without_changing_recorded_settings() {
+    let (_tmp, state, _) = fixture();
+    fs::write(
+        state.global_dir.join("config.toml"),
+        "[providers.review]\nkind='anthropic'\n",
+    )
+    .unwrap();
+    let record: Value =
+        serde_json::from_slice(&fs::read(session_dir(&state).join("session.json")).unwrap())
+            .unwrap();
+    let project = PathBuf::from(record["project_root"].as_str().unwrap());
+    fs::create_dir_all(project.join(".rupu")).unwrap();
+    let path = project.join(".rupu/config.toml");
+    fs::write(&path, "[providers.review]\nkind='openai-codex'\n").unwrap();
+    write_json(
+        &session_dir(&state).join("settings.json"),
+        &json!({"revision":3,"provider":"review","model":"gpt-6.1-sol","effort":"high","tools":null}),
+    );
+    let before = tree(&state.global_dir);
+    let (status, body) = get(
+        state.clone(),
+        &format!("/api/sessions/{SESSION}/capabilities"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settings_revision"], 3);
+    assert_eq!(tree(&state.global_dir), before);
+    fs::write(path, "invalid=[").unwrap();
+    let (status, _) = get(state, &format!("/api/sessions/{SESSION}/capabilities")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

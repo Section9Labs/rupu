@@ -1432,22 +1432,36 @@ async fn start(args: StartArgs) -> anyhow::Result<()> {
 
 async fn start_in(args: StartArgs, global: PathBuf, pwd: PathBuf) -> anyhow::Result<()> {
     let (session, first_turn) = prepare_start(&args, global.clone(), pwd).await?;
-    write_session(&global, SessionScope::Active, &session)?;
-    if args.provider.is_some() || args.model.is_some() || args.effort.is_some() {
+    let cfg_paths = paths::config_paths(
+        &global,
+        session.project_root.as_deref(),
+        session
+            .launch_dir
+            .as_deref()
+            .unwrap_or(&session.workspace_path),
+    )?;
+    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
+    let selection = if args.provider.is_some() || args.model.is_some() || args.effort.is_some() {
         // Persist selection before the worker can read the record. Besides
         // freezing identity, this suppresses a definition/config fallback
         // chain for an explicit selection on the first and later turns.
-        rupu_runtime::session_settings::SessionSettings {
+        let settings = rupu_runtime::session_settings::SessionSettings {
             provider: args.provider.clone(),
             model: args.model.clone(),
             effort: args.effort.clone(),
             ..Default::default()
-        }
-        .save(&session_dir(
-            &global,
-            SessionScope::Active,
-            &session.session_id,
-        ))?;
+        };
+        settings.validate_with_config(&cfg)?;
+        Some(settings)
+    } else {
+        None
+    };
+    write_session(&global, SessionScope::Active, &session)?;
+    if let Some(settings) = selection {
+        settings.save_with_config(
+            &session_dir(&global, SessionScope::Active, &session.session_id),
+            &cfg,
+        )?;
     }
     if args.idle {
         println!("session: {}", session.session_id);
@@ -1562,6 +1576,8 @@ async fn prepare_start_with_approval(
     };
     #[cfg(not(unix))]
     let mut spec = load_agent(&global, project_agents_parent.as_deref(), &args.agent)?;
+    let cfg_paths = paths::config_paths(&global, project_root.as_deref(), &pwd)?;
+    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
     let initial_settings = rupu_runtime::session_settings::SessionSettings {
         provider: args.provider.clone(),
         model: args.model.clone(),
@@ -1573,7 +1589,7 @@ async fn prepare_start_with_approval(
         effort: args.effort.clone(),
         ..Default::default()
     };
-    initial_settings.validate()?;
+    initial_settings.validate_with_config(&cfg)?;
     initial_settings.apply(&mut spec);
     let builtin = spec.name == rupu_agent::builtin::SESSION_AGENT_NAME;
     anyhow::ensure!(
@@ -1604,9 +1620,6 @@ async fn prepare_start_with_approval(
         preload_skills,
     )
     .await?;
-
-    let cfg_paths = paths::config_paths(&global, project_root.as_deref(), &pwd)?;
-    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
 
     let parse = |s: &str| PermissionMode::parse(s).ok();
     let cli_mode = args
@@ -7093,7 +7106,16 @@ async fn compact_recorded(
     let settings = rupu_runtime::session_settings::SessionSettings::read(&session_dir(
         &global, scope, session_id,
     ))?;
-    settings.validate()?;
+    let cfg_paths = paths::config_paths(
+        &global,
+        session.project_root.as_deref(),
+        session
+            .launch_dir
+            .as_deref()
+            .unwrap_or(&session.workspace_path),
+    )?;
+    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
+    settings.validate_with_config(&cfg)?;
     let changed_model = settings.apply(&mut effective_agent);
     anyhow::ensure!(
         !changed_model || window_override.is_some(),
@@ -7171,15 +7193,6 @@ async fn compact_recorded(
         .unwrap_or_else(|| (total_chars / 2).max(1) as u32);
 
     // Build the provider the same way the worker does.
-    let cfg_paths = paths::config_paths(
-        &global,
-        session.project_root.as_deref(),
-        session
-            .launch_dir
-            .as_deref()
-            .unwrap_or(&session.workspace_path),
-    )?;
-    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
     let resolver = crate::accounts::resolver_for(&cfg);
 
     let provider_config = provider_factory::ProviderConfig::for_agent(
@@ -7702,7 +7715,16 @@ async fn run_compact_request(
     let settings = rupu_runtime::session_settings::SessionSettings::read(&session_dir(
         global, scope, session_id,
     ))?;
-    settings.validate()?;
+    let cfg_paths = paths::config_paths(
+        global,
+        session.project_root.as_deref(),
+        session
+            .launch_dir
+            .as_deref()
+            .unwrap_or(&session.workspace_path),
+    )?;
+    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
+    settings.validate_with_config(&cfg)?;
     anyhow::ensure!(
         !settings.apply(&mut effective_agent),
         "compact a model-overridden session with `session compact --window <tokens>`"
@@ -7714,15 +7736,6 @@ async fn run_compact_request(
     // accounts, so a failed load (a dangling customer assignment, a
     // malformed layer) fails the request — the worker marks the session
     // failed with the reason — rather than compacting on the global config.
-    let cfg_paths = paths::config_paths(
-        global,
-        session.project_root.as_deref(),
-        session
-            .launch_dir
-            .as_deref()
-            .unwrap_or(&session.workspace_path),
-    )?;
-    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
     let resolver = crate::accounts::resolver_for(&cfg);
     // This request's customer: the directory's assignment now, which is
     // what the pseudo-turn transcript records and the session record shows.
@@ -8352,7 +8365,16 @@ async fn run_turn_inner(args: RunTurnArgs) -> anyhow::Result<()> {
         scope,
         &session.session_id,
     ))?;
-    settings.validate()?;
+    let cfg_paths = paths::config_paths(
+        &global,
+        session.project_root.as_deref(),
+        session
+            .launch_dir
+            .as_deref()
+            .unwrap_or(&session.workspace_path),
+    )?;
+    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
+    settings.validate_with_config(&cfg)?;
 
     #[cfg(unix)]
     let call_authorizer = if session.permission_mode == "ask" {
@@ -8388,15 +8410,6 @@ async fn run_turn_inner(args: RunTurnArgs) -> anyhow::Result<()> {
         authorizer.check_owner(&authorizer.root_owner()).await?;
     }
 
-    let cfg_paths = paths::config_paths(
-        &global,
-        session.project_root.as_deref(),
-        session
-            .launch_dir
-            .as_deref()
-            .unwrap_or(&session.workspace_path),
-    )?;
-    let cfg = rupu_config::layer_files_locked(cfg_paths.layers())?;
     let resolver = Arc::new(crate::accounts::resolver_for(&cfg));
     // This turn's customer, from the directory's assignment now (the strict
     // lookup above already failed a dangling one): recorded on the turn's
@@ -12783,6 +12796,83 @@ mod tests {
     }
 
     include!("session_orchestration_tests.rs");
+
+    #[tokio::test]
+    async fn named_account_effort_revalidates_each_actual_turn_against_recorded_scope() {
+        let _guard = crate::test_support::ENV_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (global, mut record) = idle_dense_session(&tmp, "ses_account_effort");
+        record.message_history.clear();
+        let project = record.workspace_path.clone();
+        record.project_root = Some(project.clone());
+        record.launch_dir = Some(project.clone());
+        fs::create_dir_all(project.join(".rupu")).unwrap();
+        fs::write(
+            global.join("config.toml"),
+            "[providers.review]\nkind = 'anthropic'\n",
+        )
+        .unwrap();
+        let project_config = project.join(".rupu/config.toml");
+        fs::write(&project_config, "[providers.review]\nkind = 'openai'\n").unwrap();
+        write_session(&global, SessionScope::Active, &record).unwrap();
+        let cfg_paths = paths::config_paths(&global, Some(&project), &project).unwrap();
+        let config = rupu_config::layer_files_locked(cfg_paths.layers()).unwrap();
+        rupu_runtime::session_settings::SessionSettings {
+            provider: Some("review".into()),
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("high".into()),
+            tools: Some(vec![]),
+            ..Default::default()
+        }
+        .save_with_config(
+            &session_dir(&global, SessionScope::Active, &record.session_id),
+            &config,
+        )
+        .unwrap();
+        with_mock_home(
+            &global,
+            r#"[{ "AssistantText": { "text": "Local fixture reply.", "stop": "end_turn" } }]"#,
+            run_turn(RunTurnArgs {
+                session_id: record.session_id.clone(),
+                run_id: "run_account_effort".into(),
+                prompt: "Local test".into(),
+                operator_skills: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        let events = read_events(&record.transcripts_dir.join("run_account_effort.jsonl"));
+        assert!(events.iter().any(|e| matches!(e, TranscriptEvent::RunStart { provider, model, .. } if provider == "review" && model == "gpt-6.1-sol")));
+        let saved = rupu_runtime::session_settings::SessionSettings::read(&session_dir(
+            &global,
+            SessionScope::Active,
+            &record.session_id,
+        ))
+        .unwrap();
+        assert_eq!(saved.provider.as_deref(), Some("review"));
+        assert_eq!(saved.effort.as_deref(), Some("high"));
+        // A later configuration change must not reuse the earlier kind assumption.
+        fs::write(&project_config, "[providers.review]\nkind = 'anthropic'\n").unwrap();
+        let error = with_mock_home(
+            &global,
+            "[]",
+            run_turn(RunTurnArgs {
+                session_id: record.session_id.clone(),
+                run_id: "run_account_changed".into(),
+                prompt: "Must not dispatch".into(),
+                operator_skills: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("reasoning effort is unsupported"));
+        assert!(!record
+            .transcripts_dir
+            .join("run_account_changed.jsonl")
+            .exists());
+    }
 
     #[tokio::test]
     async fn session_settings_reach_the_turn_without_rewriting_defaults_or_limits() {

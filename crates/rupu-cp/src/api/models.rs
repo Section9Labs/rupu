@@ -68,8 +68,24 @@ async fn refresh_with(
 
 async fn list_models(State(s): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let catalog = list_with(s.model_catalog.clone()).await?;
-    let mut value =
-        serde_json::to_value(&catalog).map_err(|e| ApiError::internal(e.to_string()))?;
+    // This catalog's adapter is global-only. Resolve that same scope strictly;
+    // the startup snapshot may have silently fallen back after a config error.
+    let config = tokio::task::spawn_blocking(move || {
+        rupu_config::layer_files_locked(rupu_config::LayerPaths::global_only(
+            &s.global_dir.join("config.toml"),
+        ))
+        .map_err(|e| ApiError::conflict(format!("model configuration unavailable: {e}")))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    Ok(Json(advertised_models(&catalog, &config)?))
+}
+
+fn advertised_models(
+    catalog: &[CatalogProvider],
+    config: &rupu_config::Config,
+) -> ApiResult<serde_json::Value> {
+    let mut value = serde_json::to_value(catalog).map_err(|e| ApiError::internal(e.to_string()))?;
     for (provider, entry) in catalog.iter().zip(value.as_array_mut().unwrap()) {
         for (model, row) in provider
             .models
@@ -77,11 +93,15 @@ async fn list_models(State(s): State<AppState>) -> ApiResult<Json<serde_json::Va
             .zip(entry["models"].as_array_mut().unwrap())
         {
             row["reasoning_levels"] = serde_json::json!(
-                rupu_runtime::session_settings::reasoning_levels(&provider.provider, &model.id)
+                rupu_runtime::session_settings::reasoning_levels_with_config(
+                    config,
+                    &provider.provider,
+                    &model.id
+                )
             );
         }
     }
-    Ok(Json(value))
+    Ok(value)
 }
 
 async fn refresh_models(
@@ -190,6 +210,50 @@ mod tests {
                 .unwrap_err()
                 .0,
             axum::http::StatusCode::NOT_IMPLEMENTED
+        );
+    }
+    #[test]
+    fn account_effort_advertisement_resolves_kind_and_keeps_account_identity() {
+        let config: rupu_config::Config = toml::from_str("[providers.review]\nkind='openai-codex'\n[providers.openai]\nkind='openai-compatible'\ndefault_model='gpt-6.1-sol'\nbase_url='http://localhost'\n").unwrap();
+        let catalog: Vec<CatalogProvider> = ["review", "openai", "unknown"]
+            .into_iter()
+            .map(|provider| CatalogProvider {
+                provider: provider.into(),
+                fetched_at: None,
+                stale: false,
+                models: vec![CatalogModel {
+                    id: "gpt-6.1-sol".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    source: "custom".into(),
+                }],
+            })
+            .collect();
+        let value = advertised_models(&catalog, &config).unwrap();
+        assert_eq!(value[0]["provider"], "review");
+        assert!(value[0]["models"][0]["reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("high")));
+        assert_eq!(
+            value[1]["models"][0]["reasoning_levels"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            value[2]["models"][0]["reasoning_levels"],
+            serde_json::json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn account_effort_advertisement_rejects_broken_global_config_instead_of_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("config.toml"), "invalid=[").unwrap();
+        let mut state = AppState::new(tmp.path().into(), Default::default());
+        state.model_catalog = Some(Arc::new(Fake::default()));
+        assert_eq!(
+            list_models(State(state)).await.unwrap_err().0,
+            axum::http::StatusCode::CONFLICT
         );
     }
 }
