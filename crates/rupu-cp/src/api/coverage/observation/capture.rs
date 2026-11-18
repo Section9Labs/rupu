@@ -264,10 +264,18 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
     if !query.is_empty() {
         evidence.partial("query_scoped");
     }
-    let (views, files) = files::read(&stamps[0], &mut evidence, query)?;
+    // A concern query needs its in-scope file population to compute gaps; a
+    // path-only prefilter would turn every concern into a false empty audit.
+    let catalog = catalog(&stamps[3], &mut evidence)?;
+    let concern_query = !query.is_empty()
+        && catalog.concerns.iter().any(|c| {
+            serde_json::to_value(c)
+                .is_ok_and(|value| super::searchable(&value, &query.to_lowercase()))
+        });
+    let file_query = if concern_query { "" } else { query };
+    let (views, files) = files::read(&stamps[0], &mut evidence, file_query)?;
     let assertions: Vec<ConcernAssertion> = read_lines(&stamps[1], &mut evidence)?;
     let mut findings: Vec<FindingRecord> = read_lines(&stamps[2], &mut evidence)?;
-    let catalog = catalog(&stamps[3], &mut evidence)?;
     let tags: Vec<TagEvent> = read_lines(&stamps[4], &mut evidence)?;
     rupu_coverage::fold_tags(&mut findings, &tags);
     let assertion_lines = assertions.len();
