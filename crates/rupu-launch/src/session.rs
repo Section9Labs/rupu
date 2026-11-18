@@ -164,8 +164,8 @@ impl Launcher for SessionLauncher {
         // Ordinary turn completion checkpoints unfinished work. An explicit
         // operator Stop must remain terminal: the next message cannot resume
         // a child whose effects the operator has not reviewed.
-        let how = if how == ParentEnd::Stopped {
-            ParentEnd::Stopped
+        let how = if matches!(how, ParentEnd::Stopped | ParentEnd::OperatorStopped) {
+            how
         } else {
             ParentEnd::Paused
         };

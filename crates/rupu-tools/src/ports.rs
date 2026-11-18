@@ -614,6 +614,9 @@ pub enum ParentEnd {
     Failed,
     /// An agentiflow wound down.
     Stopped,
+    /// The operator explicitly stopped this run. This remains terminal even
+    /// when process shutdown also requests a resumable checkpoint.
+    OperatorStopped,
     /// The run paused (a workflow step at a safe boundary), or its process
     /// is being stopped by a signal: its children are stopped and recorded
     /// `interrupted`, for the run that continues it.
@@ -626,6 +629,7 @@ impl ParentEnd {
             ParentEnd::Completed => "completed",
             ParentEnd::Failed => "failed",
             ParentEnd::Stopped => "stopped",
+            ParentEnd::OperatorStopped => "stopped by operator",
             ParentEnd::Paused => "paused",
         }
     }
