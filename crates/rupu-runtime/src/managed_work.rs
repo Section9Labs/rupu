@@ -377,7 +377,7 @@ impl Context {
         }
         self.validate_shape()?;
         let store = Store::open(&self.global_dir, false)?;
-        let lock = store.lock()?;
+        let lock = admission_lock(&store)?;
         let mut journal = store
             .read()?
             .ok_or_else(|| denied("managed instance is missing"))?;
@@ -804,6 +804,23 @@ impl OwnerGuard {
         self.dirty = false;
         Ok(())
     }
+}
+
+/// Retry only lock acquisition, before reading or mutating an intent. A
+/// freshly exec'd child may reach admission while its spawning parent still
+/// publishes its PID. Retrying the entire `begin` operation after an I/O error
+/// could duplicate an ambiguously committed intent and is forbidden.
+fn admission_lock(store: &Store) -> io::Result<StoreLock> {
+    for attempt in 0..=25 {
+        match store.lock() {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < 25 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("bounded admission lock loop returns on its last attempt")
 }
 
 fn valid_storage_kind(kind: &str) -> bool {
@@ -1508,6 +1525,33 @@ mod tests {
         release.join().unwrap();
         context.finish(&owner, "process_exited").unwrap();
         assert_eq!(context.snapshot(10).unwrap().terminal_count, 1);
+    }
+
+    #[test]
+    fn child_admission_waits_for_parent_publication_without_duplicate_intents() {
+        let (_dir, context) = setup();
+        let parent = context.begin("workflow_process", "workflow_one").unwrap();
+        let child_context = parent.context();
+        let child = std::thread::spawn(move || {
+            child_context
+                .begin("agent", "child_one")
+                .unwrap()
+                .stamp()
+                .clone()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        drop(parent);
+        let child_owner = child.join().unwrap();
+        let snapshot = context.snapshot(10).unwrap();
+        assert_eq!(snapshot.total_unresolved, 2);
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.owner == child_owner)
+                .count(),
+            1
+        );
     }
 
     #[test]
