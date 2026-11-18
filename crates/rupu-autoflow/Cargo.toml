@@ -23,5 +23,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+sha2.workspace = true
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile = { workspace = true }

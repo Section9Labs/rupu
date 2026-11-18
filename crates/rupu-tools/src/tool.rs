@@ -259,6 +259,9 @@ impl Default for WorkspaceScope {
 /// and concern catalog it owns.
 #[derive(Clone, Default)]
 pub struct ToolServices {
+    /// Exact active session turn cancellation. Never inherited by child assembly.
+    /// Unlike workflow pause, opted-in tools may stop before returning normally.
+    pub active_run_cancel: Option<tokio_util::sync::CancellationToken>,
     /// Exact per-launch tool metadata and body snapshot; builtin by default.
     /// Owned tools are never inherited implicitly by child launch assembly.
     pub tool_catalog: crate::ToolCatalog,
@@ -656,6 +659,15 @@ pub fn render_file_edit_diff(path: &str, before: Option<&str>, after: Option<&st
     out
 }
 
+/// Whether dropping an in-flight invocation is a supported stop boundary.
+/// Opting in promises owned-resource cleanup, not rollback of external effects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolCancellationSafety {
+    #[default]
+    FinishBeforeStop,
+    Interruptible,
+}
+
 /// One verb the agent can invoke. What the tool *is* — name, aliases,
 /// effect, needs, description, schema — is its [`ToolDescriptor`]; the
 /// agent runtime decides permission from the descriptor's effect alone.
@@ -663,6 +675,12 @@ pub fn render_file_edit_diff(path: &str, before: Option<&str>, after: Option<&st
 pub trait Tool: Send + Sync {
     /// The tool's static declaration (see [`crate::catalog`]).
     fn descriptor(&self) -> &'static ToolDescriptor;
+
+    /// Conservative by default: atomic writes and remote mutations finish and
+    /// record their result before Stop. Only cleanup-safe tools opt in.
+    fn cancellation_safety(&self) -> ToolCancellationSafety {
+        ToolCancellationSafety::FinishBeforeStop
+    }
 
     /// Invoke the tool with JSON-encoded input. The boxed `Send +
     /// Sync` future makes this trait object-safe for `Box<dyn Tool>`.

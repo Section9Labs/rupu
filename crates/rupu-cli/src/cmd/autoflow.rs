@@ -122,6 +122,9 @@ pub enum Action {
         /// Override permission mode (`bypass` | `readonly`).
         #[arg(long)]
         mode: Option<String>,
+        /// Exact operator-reviewed source (internal control-plane handoff).
+        #[arg(long, hide = true)]
+        source_pin: Option<String>,
     },
     /// Reconcile every discovered autoflow once.
     Tick,
@@ -1214,7 +1217,18 @@ async fn handle_with_resolver(
             target,
             repo,
             mode,
-        } => run(&name, &target, repo.as_deref(), mode.as_deref(), resolver).await,
+            source_pin,
+        } => {
+            run(
+                &name,
+                &target,
+                repo.as_deref(),
+                mode.as_deref(),
+                source_pin.as_deref(),
+                resolver,
+            )
+            .await
+        }
         Action::Tick => tick_with_resolver(resolver).await,
         Action::Serve {
             repo,
@@ -1416,18 +1430,25 @@ async fn run(
     target: &str,
     repo: Option<&str>,
     mode: Option<&str>,
+    source_pin: Option<&str>,
     resolver: Arc<dyn CredentialResolver>,
 ) -> anyhow::Result<()> {
     let issue_ref = parse_full_issue_target(target)?;
     let global = paths::global_dir()?;
     paths::ensure_dir(&global)?;
-    let resolved = resolve_autoflow_workflow_for_issue(
-        &global,
-        &std::env::current_dir()?,
-        name,
-        &issue_ref,
-        repo,
-    )?;
+    let resolved = if let Some(encoded) = source_pin {
+        anyhow::ensure!(encoded.len() <= 16_384, "source pin is too large");
+        let pin: rupu_autoflow::scoped::SourcePin = serde_json::from_str(encoded)?;
+        pin.resolve(&global, &std::env::current_dir()?, name, target, repo)?
+    } else {
+        resolve_autoflow_workflow_for_issue(
+            &global,
+            &std::env::current_dir()?,
+            name,
+            &issue_ref,
+            repo,
+        )?
+    };
     let _ =
         resolve_autoflow_permission_mode(mode, resolved.cfg.autoflow.permission_mode.as_deref())?;
     let claim_store = AutoflowClaimStore {
@@ -11113,6 +11134,7 @@ base_url = "{}"
         run(
             "issue-supervisor-dispatch",
             "jira:127.0.0.1/ENG/issues/42",
+            None,
             None,
             None,
             resolver,

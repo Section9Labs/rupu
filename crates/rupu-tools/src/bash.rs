@@ -167,6 +167,10 @@ fn descriptor_schema() -> Value {
 
 #[async_trait]
 impl Tool for BashTool {
+    fn cancellation_safety(&self) -> crate::ToolCancellationSafety {
+        crate::ToolCancellationSafety::Interruptible
+    }
+
     fn descriptor(&self) -> &'static ToolDescriptor {
         &DESCRIPTOR
     }

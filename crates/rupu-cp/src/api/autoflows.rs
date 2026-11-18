@@ -18,6 +18,9 @@ use rupu_orchestrator::Workflow;
 use rupu_workspace::{RepoRegistryStore, WorkspaceStore};
 use serde::{Deserialize, Serialize};
 
+mod scoped;
+pub(crate) use scoped::FEATURE as SCOPED_FEATURE;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/autoflows", get(list_autoflow_defs))
@@ -27,7 +30,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/autoflows/doctor", get(autoflow_doctor))
         .route("/api/autoflows/wakes", get(autoflow_wakes))
         .route("/api/autoflows/explain", get(autoflow_explain))
-        .route("/api/autoflows/:name", get(autoflow_show))
+        .route("/api/autoflows/:name", get(autoflow_show).put(scoped::save))
+        .route("/api/autoflows/:name/preview", get(scoped::preview))
         .route("/api/autoflows/:name/run", post(autoflow_run))
         .route("/api/autoflows/:name/enable", post(enable_autoflow))
         .route("/api/autoflows/:name/disable", post(disable_autoflow))
@@ -59,6 +63,8 @@ pub(crate) struct ExplainQuery {
 /// `POST /api/autoflows/:name/run` body.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct AutoflowRunBody {
+    #[serde(default)]
+    pub(crate) expected_revision: Option<String>,
     /// The issue in full run-target form: `github:owner/repo/issues/42` or
     /// `gitlab:group/project/issues/9`.
     pub(crate) issue: String,
@@ -83,8 +89,11 @@ fn visibility(s: &AppState) -> (std::path::PathBuf, std::path::PathBuf) {
 async fn autoflow_show(
     State(s): State<AppState>,
     Path(name): Path<String>,
-    Query(q): Query<AutoflowRepoQuery>,
-) -> ApiResult<Json<rupu_autoflow::AutoflowShowReport>> {
+    Query(q): Query<scoped::QueryParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if q.scope_kind.is_some() || q.scope_id.is_some() {
+        return Ok(Json(scoped::show(&s, &name, &q)?));
+    }
     admin_ops::local_only(q.host.as_deref(), "showing an autoflow")?;
     fs_safety::validate_name(&name)?;
     let (global, pwd) = visibility(&s);
@@ -92,7 +101,9 @@ async fn autoflow_show(
         rupu_autoflow::show_report(&global, &pwd, &name, q.repo.as_deref())
     })
     .await?;
-    Ok(Json(report))
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))?,
+    ))
 }
 
 /// `GET /api/autoflows/explain?issue_ref=` — `rupu autoflow explain`: the
@@ -153,14 +164,19 @@ async fn autoflow_wakes(
 async fn autoflow_run(
     State(s): State<AppState>,
     Path(name): Path<String>,
-    Query(q): Query<admin_ops::HostQuery>,
+    Query(q): Query<scoped::QueryParams>,
     Json(body): Json<AutoflowRunBody>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    if q.scope_kind.is_some() || q.scope_id.is_some() || body.expected_revision.is_some() {
+        return scoped::run(s, name, q, body).await;
+    }
     admin_ops::local_only(q.host.as_deref(), "running an autoflow")?;
     crate::api::config::require_writable_to(&s, "running an autoflow")?;
     fs_safety::validate_name(&name)?;
     let ops = admin_ops::ops(&s, "running an autoflow")?;
     let req = admin_ops::AutoflowRunRequest {
+        source_pin: None,
+        working_directory: None,
         name,
         issue: admin_ops::full_issue_ref(&body.issue)?,
         repo: body.repo,
@@ -348,7 +364,12 @@ async fn list_autoflow_defs(State(s): State<AppState>) -> ApiResult<Json<Vec<Aut
             .join(".rupu")
             .join("workflows");
         let scope_id = Some(r.workspace.id.clone());
-        project_rows.extend(scan_autoflow_defs(&dir, r.scope, ScopeKind::Project, scope_id));
+        project_rows.extend(scan_autoflow_defs(
+            &dir,
+            r.scope,
+            ScopeKind::Project,
+            scope_id,
+        ));
     }
 
     let project_names: std::collections::BTreeSet<&str> =
@@ -464,7 +485,9 @@ async fn set_autoflow_enabled(
         None => super::workflows::resolve_workflow_path(s, name)
             .ok_or_else(|| ApiError::not_found(format!("autoflow {name} not found")))?,
     };
-    let dir = path.parent().ok_or_else(|| ApiError::internal("workflow has no parent directory"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| ApiError::internal("workflow has no parent directory"))?;
     let _lock = super::workflows::definition_lock(dir).await?;
     let existing = std::fs::read_to_string(&path).map_err(|e| ApiError::internal(e.to_string()))?;
 
@@ -906,9 +929,13 @@ mod tests {
         let path = seed_global_autoflow(&tmp, "nightly.yaml", AUTOFLOW_ENABLED_TRUE);
         let s = with_dummy_launcher(test_state(&tmp));
 
-        let resp = disable_autoflow(State(s), Path("nightly".into()), Query(ScopeQuery::default()))
-            .await
-            .expect("disable should succeed");
+        let resp = disable_autoflow(
+            State(s),
+            Path("nightly".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect("disable should succeed");
         assert!(!resp.0.enabled);
         assert_eq!(resp.0.name, "nightly");
 
@@ -936,9 +963,13 @@ mod tests {
         let path = seed_global_autoflow(&tmp, "nightly.yaml", AUTOFLOW_ENABLED_FALSE);
         let s = with_dummy_launcher(test_state(&tmp));
 
-        let resp = enable_autoflow(State(s), Path("nightly".into()), Query(ScopeQuery::default()))
-            .await
-            .expect("enable should succeed");
+        let resp = enable_autoflow(
+            State(s),
+            Path("nightly".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect("enable should succeed");
         assert!(resp.0.enabled);
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
@@ -966,7 +997,11 @@ mod tests {
             let workflows = root.join(".rupu").join("workflows");
             std::fs::create_dir_all(&workflows).unwrap();
             let path = workflows.join("issue-triage.yaml");
-            std::fs::write(&path, AUTOFLOW_ENABLED_TRUE.replace("nightly", "issue-triage")).unwrap();
+            std::fs::write(
+                &path,
+                AUTOFLOW_ENABLED_TRUE.replace("nightly", "issue-triage"),
+            )
+            .unwrap();
             worktree_paths.insert(name.to_string(), path);
             register_workspace_with_remote(&tmp, &format!("ws_{name}"), &root, Some(remote));
         }
@@ -979,9 +1014,13 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].scope, "worktree-a");
 
-        let resp = disable_autoflow(State(s), Path("issue-triage".into()), Query(ScopeQuery::default()))
-            .await
-            .expect("disable should succeed");
+        let resp = disable_autoflow(
+            State(s),
+            Path("issue-triage".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect("disable should succeed");
         assert!(!resp.0.enabled);
 
         let a_disk = std::fs::read_to_string(&worktree_paths["worktree-a"]).unwrap();
@@ -1017,7 +1056,11 @@ mod tests {
         let proj_workflows = proj.path().join(".rupu").join("workflows");
         std::fs::create_dir_all(&proj_workflows).unwrap();
         let proj_path = proj_workflows.join("shared-name.yaml");
-        std::fs::write(&proj_path, AUTOFLOW_ENABLED_TRUE.replace("nightly", "shared-name")).unwrap();
+        std::fs::write(
+            &proj_path,
+            AUTOFLOW_ENABLED_TRUE.replace("nightly", "shared-name"),
+        )
+        .unwrap();
         register_workspace(&tmp, "ws_a", proj.path());
 
         let s = with_dummy_launcher(test_state(&tmp));
@@ -1086,7 +1129,10 @@ mod tests {
         assert!(!resp.0.enabled);
 
         let y_disk = std::fs::read_to_string(&path_y).unwrap();
-        assert!(y_disk.contains("enabled: false"), "repo Y's file must be flipped");
+        assert!(
+            y_disk.contains("enabled: false"),
+            "repo Y's file must be flipped"
+        );
         let x_disk = std::fs::read_to_string(&path_x).unwrap();
         assert!(
             x_disk.contains("enabled: true"),
@@ -1100,9 +1146,13 @@ mod tests {
         seed_global_autoflow(&tmp, "nightly.yaml", AUTOFLOW_ENABLED_FALSE);
         let s = test_state(&tmp); // no launcher installed — read-only deploy
 
-        let err = enable_autoflow(State(s), Path("nightly".into()), Query(ScopeQuery::default()))
-            .await
-            .expect_err("no launcher should be rejected");
+        let err = enable_autoflow(
+            State(s),
+            Path("nightly".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect_err("no launcher should be rejected");
         assert_eq!(err.0, axum::http::StatusCode::NOT_IMPLEMENTED);
     }
 
@@ -1112,9 +1162,13 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("workflows")).unwrap();
         let s = with_dummy_launcher(test_state(&tmp));
 
-        let err = enable_autoflow(State(s), Path("does-not-exist".into()), Query(ScopeQuery::default()))
-            .await
-            .expect_err("unknown name should 404");
+        let err = enable_autoflow(
+            State(s),
+            Path("does-not-exist".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect_err("unknown name should 404");
         assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
     }
 
@@ -1129,9 +1183,13 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("workflows")).unwrap();
         let s = with_dummy_launcher(test_state(&tmp));
 
-        let err = enable_autoflow(State(s), Path("../evil".into()), Query(ScopeQuery::default()))
-            .await
-            .expect_err("traversal name must be rejected");
+        let err = enable_autoflow(
+            State(s),
+            Path("../evil".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect_err("traversal name must be rejected");
         assert_eq!(
             err.0,
             axum::http::StatusCode::BAD_REQUEST,
@@ -1157,9 +1215,13 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("workflows")).unwrap();
         let s = with_dummy_launcher(test_state(&tmp));
 
-        let err = disable_autoflow(State(s), Path("../evil".into()), Query(ScopeQuery::default()))
-            .await
-            .expect_err("traversal name must be rejected");
+        let err = disable_autoflow(
+            State(s),
+            Path("../evil".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect_err("traversal name must be rejected");
         assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
 
         let on_disk = std::fs::read_to_string(&outside_target).unwrap();
@@ -1178,9 +1240,13 @@ mod tests {
         let path = seed_global_autoflow(&tmp, "nightly.yaml", body);
         let s = with_dummy_launcher(test_state(&tmp));
 
-        let err = enable_autoflow(State(s), Path("nightly".into()), Query(ScopeQuery::default()))
-            .await
-            .expect_err("unsupported edit should be rejected");
+        let err = enable_autoflow(
+            State(s),
+            Path("nightly".into()),
+            Query(ScopeQuery::default()),
+        )
+        .await
+        .expect_err("unsupported edit should be rejected");
         assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
 
         let on_disk = std::fs::read_to_string(&path).unwrap();

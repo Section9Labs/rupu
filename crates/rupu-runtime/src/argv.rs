@@ -406,6 +406,8 @@ pub struct AgentiflowRun {
 /// `rupu autoflow run [--repo <repo>] [--mode <mode>] -- <name> <target>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoflowRun {
+    /// Exact reviewed source; serialized by the owning control plane.
+    pub source_pin: Option<String>,
     /// The autoflow-enabled workflow.
     pub name: String,
     /// The issue in full run-target form (`github:owner/repo/issues/42`).
@@ -753,6 +755,7 @@ impl RunArgv {
                 a.push("autoflow");
                 a.push("run");
                 a.opt_flag_value("--repo", r.repo.as_deref());
+                a.opt_flag_value("--source-pin", r.source_pin.as_deref());
                 a.opt_flag_value("--mode", r.mode.map(PermissionMode::as_str));
                 // `--` keeps a name or target from being read as a flag.
                 a.push("--");
