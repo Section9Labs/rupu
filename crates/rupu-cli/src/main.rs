@@ -1,11 +1,57 @@
-//! `rupu` CLI entry point. Tiny `tokio::main` wrapper around
-//! [`rupu_cli::run`] — keep this file the thinnest possible so the
-//! testable harness in `lib.rs` carries the actual logic.
+//! CLI entry point and private command-supervisor dispatch. Normal command
+//! logic remains in the testable [`rupu_cli::run`] harness.
 
 use std::process::ExitCode;
 
+fn main() -> ExitCode {
+    // This private subprocess runs no normal CLI, credential or signal-exit
+    // machinery. Its only job is retaining command ownership if a worker dies.
+    let mut private_args = std::env::args_os().skip(1);
+    if private_args.next().as_deref()
+        == Some(std::ffi::OsStr::new(
+            rupu_tools::command_process::SUPERVISOR_MODE,
+        ))
+    {
+        let status = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                // A blocked stdio forwarding task must not delay process exit.
+                let result = runtime.block_on(rupu_tools::command_process::supervise(private_args));
+                runtime.shutdown_background();
+                result
+            });
+        match status {
+            Ok(status) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if let Some(signal) = status.signal() {
+                        let _ = signal_hook::low_level::emulate_default_handler(signal);
+                        let _ = signal_hook::low_level::raise(signal);
+                    }
+                }
+                // No normal CLI exit hooks run in this private helper.
+                std::process::exit(status.code().unwrap_or(125));
+            }
+            Err(error) => {
+                eprintln!("command supervisor: {error}");
+                std::process::exit(125);
+            }
+        }
+    }
+    match std::env::current_exe() {
+        Ok(executable) => rupu_tools::command_process::configure_supervisor(executable),
+        Err(error) => {
+            eprintln!("rupu: cannot locate command supervisor: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_cli() -> ExitCode {
     // The dependency tree enables both rustls crypto providers (aws-lc-rs via
     // object_store/reqwest, ring via octocrab/jsonwebtoken), so rustls 0.23
     // cannot auto-select one and panics on first TLS use (e.g. `rupu cp serve`

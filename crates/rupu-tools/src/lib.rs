@@ -29,6 +29,7 @@ pub mod bodies;
 pub mod budget;
 pub mod call;
 pub mod catalog;
+pub mod command_process;
 pub mod connector;
 pub mod coverage;
 pub mod coverage_emit;
@@ -56,7 +57,6 @@ pub mod tool_ceiling;
 pub mod work_queue;
 
 mod path_scope;
-mod proc_tree;
 
 pub mod permission;
 // implemented in Task 19 (line-numbered output + workspace-scope check)
