@@ -433,9 +433,17 @@ async fn cancel(
     super::config::require_writable_to(&state, "cancelling managed work")?;
     let context = context(&state, query.host.as_deref())?;
     body.binding.check(&context)?;
-    crate::api::runs::blocking(move || cancel_exact(&context, body.owner))
-        .await
-        .map(Json)
+    let cache = state.managed_drain_scan.clone();
+    crate::api::runs::blocking(move || {
+        let result = cancel_exact(&context, body.owner);
+        // A parked business-record update need not change its already-terminal
+        // execution receipt. Requalify after every attempt, including an error
+        // after a durable marker was accepted.
+        cache.invalidate();
+        result
+    })
+    .await
+    .map(Json)
 }
 
 fn cancel_exact(context: &Context, owner: OwnerStamp) -> ApiResult<CancelResponse> {
