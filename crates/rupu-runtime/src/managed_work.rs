@@ -673,6 +673,42 @@ impl Context {
         Ok(journal.snapshot(limit))
     }
 
+    /// Execute a synchronous, exact-launch self-stop decision while the
+    /// admission lease excludes a new generation. The callback must verify its
+    /// separate inventory/completeness evidence; a fenced journal alone does
+    /// not prove every producer drained. Never await or acquire this lease again
+    /// inside the callback. This grants no authority to signal another process.
+    pub fn with_fenced_revision<T>(
+        &self,
+        expected: u64,
+        callback: impl FnOnce(&Snapshot) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.validate_shape()?;
+        if self.parent_intent.is_some() {
+            return Err(denied(
+                "managed self-stop requires the root control-plane context",
+            ));
+        }
+        let store = Store::open(&self.global_dir, false)?;
+        let _lock = store.lock()?;
+        let journal = store
+            .read()?
+            .ok_or_else(|| denied("managed instance is missing"))?;
+        journal.exact_context(self)?;
+        if journal.revision != expected {
+            return Err(denied("managed inventory revision changed; review again"));
+        }
+        if !journal.fenced
+            || journal
+                .generations
+                .values()
+                .any(|generation| !generation.fenced)
+        {
+            return Err(denied("managed admission must be fenced before self-stop"));
+        }
+        callback(&journal.snapshot(1000))
+    }
+
     pub fn fence(&self) -> io::Result<Snapshot> {
         self.fence_inner(None)
     }
@@ -1770,6 +1806,29 @@ mod tests {
         guard.terminal("completed").unwrap();
         drop(guard);
         assert_eq!(context.snapshot(10).unwrap().terminal_count, 1);
+    }
+
+    #[test]
+    fn fenced_revision_self_stop_keeps_generation_activation_outside_callback() {
+        let (dir, context) = setup();
+        let revision = context.snapshot(10).unwrap().revision;
+        assert!(context.with_fenced_revision(revision, |_| Ok(())).is_err());
+        let fenced = context.fence().unwrap();
+        assert!(context.with_fenced_revision(revision, |_| Ok(())).is_err());
+        context
+            .with_fenced_revision(fenced.revision, |snapshot| {
+                assert!(snapshot.fenced);
+                assert_eq!(
+                    Context::activate(dir.path(), SECOND).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                Ok(())
+            })
+            .unwrap();
+        Context::activate(dir.path(), SECOND).unwrap();
+        assert!(context
+            .with_fenced_revision(fenced.revision, |_| Ok(()))
+            .is_err());
     }
 
     #[test]
