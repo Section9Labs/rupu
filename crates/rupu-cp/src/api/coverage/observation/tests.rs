@@ -406,3 +406,14 @@ async fn observation_route_requires_local_registered_owner_and_valid_bounds() {
         }
     }
 }
+
+#[test]
+fn query_scoped_overview_retains_its_capture_summary() {
+    let (_dir, owner, _guard) = setup(3);
+    let mut req = request("overview");
+    req.q = "src/2.rs".into();
+    let page = read(owner, req, 40).unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["query"], "src/2.rs");
+    assert_eq!(page["evidence"]["source_complete"], false);
+}
