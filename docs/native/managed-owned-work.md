@@ -1,0 +1,103 @@
+# Managed local work admission and drain
+
+This protocol separates the identity of an app-started control-plane process
+from the work it has durably admitted. It is not a machine-wide process killer.
+The original `runtime.managed_process_identity.v1` capability still proves only
+process identity. No client may infer execution ownership from that capability,
+a PID, a process group, an environment variable, or a matching run name.
+
+## Ownership and publication
+
+An authenticated managed bootstrap activates a durable instance under its exact
+canonical Rupu storage root. Every launch receives a generation. Restarting the
+control plane preserves older open generations so already-running work may
+continue; an explicit admission fence closes every existing generation. A new
+launch does not reopen a previously fenced generation.
+
+A producer publishes an immutable owner stamp and unresolved intent before
+acknowledging work. The cross-process journal lease covers admission through
+queue or process publication. A failed or abandoned future does not manufacture
+a terminal outcome. Process exit, execution return, model completion, and a
+queued cancellation are distinct observations. Descendants retain their own
+intents, so observing a parent process exit never proves its descendants ended.
+
+Warm workers have no process-wide ownership. Each queued turn records its own
+classification and, when managed, an exact stamp. Execution explicitly scopes
+that turn to its owner or to no owner. New provenance-bearing requests require
+queue version 5; session records require version 9. Old records remain unknown.
+A later session schema upgrade does not reclassify historical turns.
+
+Storage roots are recorded before execution, including destinations that are
+not registered workspaces. Actual workflow and Agentiflow entry writes a
+bounded `managed-execution.json` sidecar. Continuation validates that exact
+sidecar and journal proof; a legacy run cannot be adopted merely by resuming it.
+
+## Operator routes
+
+These routes are excluded from the operator MCP catalog. They require a
+loopback, authenticated, app-started runtime with a matching producer context.
+Mutations additionally require the existing writable-deployment gate.
+
+| Route | Meaning |
+| --- | --- |
+| `GET /api/managed-runtime/drain` | Bounded journal and storage observation, with exact intent actions and completeness limitations. |
+| `POST /api/managed-runtime/drain/fence` | Close admission after checking the reviewed instance, launch, generation, and journal revision. |
+| `POST /api/managed-runtime/drain/cancel` | Request cancellation for one exact recorded owner; never signal an arbitrary PID. |
+
+Mutation binding:
+
+```json
+{
+  "binding": {
+    "expected_instance_id": "managed_...",
+    "expected_generation": 1,
+    "expected_launch_id": "exact-bootstrap-UUID"
+  },
+  "expected_revision": 42
+}
+```
+
+The cancellation body replaces `expected_revision` with the complete reviewed
+`owner` object, including its exact intent, parent, continuation, kind and target.
+A server with a superseded launch cannot review a newer launch as its own.
+
+Fencing is not completion. Cancellation acknowledgement is not completion.
+The response keeps journal completeness, storage observation, producer coverage,
+and `safe_to_stop` separate. The current implementation candidate deliberately
+keeps `safe_to_stop` false and publishes no full-drain capability until the
+combined producer and cancellation acceptance suite passes.
+
+## Cancellation and observation
+
+Pending session cancellation and worker dequeue acquire the same ownership
+lease. Cancellation leaves an exact tombstone; already-claimed or missing
+requests do not count as successful pending cancellation. Tombstone recovery
+and terminal projection remain possible after fencing. Active session
+cancellation retains the existing exact run identity check.
+
+Actual agent execution monitors exact durable cancellation markers and its
+validated ancestor chain. Workflow and Agentiflow cancellation uses their
+cooperative boundaries. Offline session compaction is bound to its exact
+compaction process and drops its provider future on cancellation, retaining
+history. Process shutdown still requires an independent observed process exit.
+
+The observer enumerates bounded, no-follow local records and recorded storage
+roots. Unsafe links, excessive records, unreadable metadata, unresolved intents,
+missing legacy ownership, and incomplete scans prevent all-clear. Explicitly
+unowned local data is not proof of independent external origin: untyped code can
+remove a handoff, so it must not silently disappear from the review. Remote work
+is outside the local ownership contract and is never represented as stopped by
+stopping this control plane.
+
+## Verification boundary
+
+No real provider calls or production service mutations are needed to qualify
+this protocol. Disposable fixtures cover concurrent admission/fence, pending
+claim/cancel races, warm-worker owner switching, crash windows, generation
+restart, exact continuation, filesystem boundaries, terminal observation,
+operator-only routing, and cancelled inference using a mock provider.
+
+Native integration must wait for the negotiated full-drain feature. It must
+still verify the exact managed process identity and obtain a fresh authoritative
+safe-to-stop result before using the app's separate local service-stop action.
+There is no arbitrary process-stop endpoint in this protocol.
