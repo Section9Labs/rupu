@@ -77,6 +77,10 @@ fn exact_spawn_spec(
 
 #[async_trait::async_trait]
 impl AgentLauncher for SubprocessAgentLauncher {
+    fn independently_admits_managed_execution(&self) -> bool {
+        true
+    }
+
     async fn launch(&self, req: AgentLaunchRequest) -> Result<String, AgentLaunchError> {
         let (spec, run_id) = spawn_spec(&self.exe, &req)?;
         spawn_detached(spec).map_err(|e| AgentLaunchError::Spawn(e.to_string()))?;

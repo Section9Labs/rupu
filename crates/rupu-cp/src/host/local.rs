@@ -142,6 +142,12 @@ fn map_pause_err(run_id: &str, e: PauseError) -> HostConnectorError {
 
 #[async_trait::async_trait]
 impl HostConnector for LocalHostConnector {
+    fn managed_local_execution_is_independent(&self) -> bool {
+        self.agent_launcher
+            .as_ref()
+            .is_some_and(|launcher| launcher.independently_admits_managed_execution())
+    }
+
     async fn info(&self) -> Result<HostInfo, HostConnectorError> {
         Ok(HostInfo {
             reachable: true,
