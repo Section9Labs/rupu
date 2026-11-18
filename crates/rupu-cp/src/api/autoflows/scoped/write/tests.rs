@@ -101,3 +101,28 @@ fn registered_global_parent_cannot_be_selected_as_project_source() {
     assert_eq!(error.0, axum::http::StatusCode::BAD_REQUEST);
     assert!(error.1.contains("separate project layer"));
 }
+
+#[tokio::test]
+async fn lock_refuses_symlink_and_fifo_without_writing_or_blocking() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workflows");
+    std::fs::create_dir(&root).unwrap();
+    let outside = temp.path().join("outside");
+    std::fs::write(&outside, "keep").unwrap();
+    let lock_path = root.join(".workflow-definitions.lock");
+    symlink(&outside, &lock_path).unwrap();
+    assert!(lock(&root).await.is_err());
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "keep");
+    std::fs::remove_file(&lock_path).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &lock_path,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    assert!(lock(&root).await.is_err());
+    std::fs::remove_file(&lock_path).unwrap();
+    let held = lock(&root).await.unwrap();
+    assert!(held.metadata().unwrap().is_file());
+    assert!(lock_path.is_file());
+}

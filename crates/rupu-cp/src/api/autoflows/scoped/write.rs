@@ -63,6 +63,49 @@ mod unix {
         }
         Ok(metadata)
     }
+    pub(super) async fn lock(root: &Path) -> ApiResult<File> {
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let dir = directory(&root.canonicalize().map_err(invalid)?)?;
+            let flags = OFlags::RDWR
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC;
+            let file = File::from(
+                rustix::fs::openat(
+                    &dir,
+                    ".workflow-definitions.lock",
+                    flags,
+                    Mode::from_raw_mode(0o600),
+                )
+                .map_err(invalid)?,
+            );
+            let metadata = file.metadata().map_err(invalid)?;
+            if !metadata.is_file() {
+                return Err(invalid("definition lock is not a regular file"));
+            }
+            fs2::FileExt::lock_exclusive(&file).map_err(invalid)?;
+            let check = File::from(
+                rustix::fs::openat(
+                    &dir,
+                    ".workflow-definitions.lock",
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(invalid)?,
+            );
+            let current = check.metadata().map_err(invalid)?;
+            if !current.is_file()
+                || (current.dev(), current.ino()) != (metadata.dev(), metadata.ino())
+            {
+                return Err(changed());
+            }
+            Ok(file)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    }
     pub(super) fn replace(root: &Path, path: &Path, expected: &str, raw: &[u8]) -> ApiResult<()> {
         if path.parent() != Some(root) || raw.len() > 1024 * 1024 {
             return Err(invalid("invalid selected source path or size"));
@@ -101,6 +144,20 @@ mod unix {
         })();
         let _ = rustix::fs::unlinkat(&dir, temp.as_str(), AtFlags::empty());
         result
+    }
+}
+
+pub(super) async fn lock(root: &Path) -> ApiResult<std::fs::File> {
+    #[cfg(unix)]
+    {
+        unix::lock(root).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Err(ApiError::not_available(
+            "safe scoped source writes require a Unix host",
+        ))
     }
 }
 
