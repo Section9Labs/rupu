@@ -6,7 +6,7 @@
 //! - `GET /api/agentiflow-defs` — every definition, a project's shadowing a
 //!   same-named global one.
 //! - `GET|PUT|DELETE /api/agentiflow-defs/:name` — one definition.
-//! - `POST /api/agentiflow-defs` — create one in the global layer.
+//! - `POST /api/agentiflow-defs` — create one globally or in an explicit project.
 //! - `POST /api/agentiflow-defs/validate` — what `agentiflow run` checks
 //!   before it starts: parse, engagement profiles, validation.
 //!
@@ -35,7 +35,11 @@ use rupu_workspace::{RepoRegistryStore, WorkspaceStore};
 use serde::{Deserialize, Serialize};
 use std::path::{Path as FsPath, PathBuf};
 
+#[cfg(unix)]
+mod project_create;
 mod validation_echo;
+#[cfg(unix)]
+pub(crate) const PROJECT_CREATE_FEATURE: &str = "agentiflow.project_create.v1";
 pub(crate) use validation_echo::FEATURE as VALIDATION_DEFINITION_FEATURE;
 
 pub fn routes() -> Router<AppState> {
@@ -319,6 +323,10 @@ async fn list_defs(
 /// with `error` saying why), the raw YAML and where it resolved.
 fn detail(name: &str, r: &Resolved) -> ApiResult<Json<serde_json::Value>> {
     let yaml = std::fs::read_to_string(&r.path).map_err(|e| ApiError::internal(e.to_string()))?;
+    detail_from_yaml(name, r, yaml)
+}
+
+fn detail_from_yaml(name: &str, r: &Resolved, yaml: String) -> ApiResult<Json<serde_json::Value>> {
     let (def, error) = match AgentiflowDef::parse_str(&yaml) {
         Ok(d) => (Some(d), None),
         Err(e) => (None, Some(e.to_string())),
@@ -409,33 +417,45 @@ async fn write_def(
     detail(&name, &r)
 }
 
-/// `POST /api/agentiflow-defs` — create a definition in the global layer,
-/// named by its `name:`. 409 when that name already resolves in any layer,
-/// so a create never shadows (or is shadowed by) an existing definition.
+/// Create a new definition. Explicit project scope writes only to the
+/// registered project's layer and may shadow a global definition. Legacy
+/// unscoped creation keeps the no-shadowing global behavior.
 async fn create_def(
     State(s): State<AppState>,
-    Query(q): Query<LocalHostQuery>,
+    Query(q): Query<DefQuery>,
     Json(body): Json<DefWriteBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    q.require_local("creating an agentiflow definition")?;
+    require_local(q.host.as_deref(), "creating an agentiflow definition")?;
     crate::api::config::require_writable_to(&s, "creating an agentiflow definition")?;
     let name = parse(&body.raw)?.name;
     writable_name(&name)?;
-    if resolve(&s, &name).is_some() {
-        return Err(ApiError::conflict(format!(
-            "agentiflow definition {name} already exists"
-        )));
+    #[cfg(unix)]
+    {
+        let r = project_create::create(&s, &q, &name, body.raw.as_bytes())?;
+        // Return the bytes we actually created, not a subsequently replaced path.
+        detail_from_yaml(&name, &r, body.raw)
     }
-    let dir = global_dir(&s);
-    let r = Resolved {
-        path: dir.join(format!("{name}.yaml")),
-        dir,
-        scope: "global".into(),
-        scope_kind: ScopeKind::Global,
-        scope_id: None,
-    };
-    write(&r.path, &r.dir, &body.raw)?;
-    detail(&name, &r)
+    #[cfg(not(unix))]
+    {
+        if q.scope_kind == Some(ScopeKind::Project) || q.scope_id.is_some() {
+            return Err(ApiError::bad_request(
+                "project definition creation is unavailable on this host",
+            ));
+        }
+        if resolve(&s, &name).is_some() {
+            return Err(ApiError::conflict("agentiflow definition already exists"));
+        }
+        let dir = global_dir(&s);
+        let r = Resolved {
+            path: dir.join(format!("{name}.yaml")),
+            dir,
+            scope: "global".into(),
+            scope_kind: ScopeKind::Global,
+            scope_id: None,
+        };
+        write(&r.path, &r.dir, &body.raw)?;
+        detail(&name, &r)
+    }
 }
 
 /// `DELETE /api/agentiflow-defs/:name` — remove the definition file the
