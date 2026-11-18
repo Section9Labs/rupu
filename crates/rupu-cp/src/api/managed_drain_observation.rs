@@ -64,6 +64,7 @@ struct Scan<'a> {
     deferred_metadata: BTreeSet<String>,
     incremental: bool,
     terminal_owners: Vec<OwnerStamp>,
+    parked_owners: Vec<OwnerStamp>,
 }
 
 pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
@@ -86,6 +87,7 @@ pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
         deferred_metadata: BTreeSet::new(),
         incremental: false,
         terminal_owners: Vec::new(),
+        parked_owners: Vec::new(),
     };
     if !snapshot.complete || snapshot.truncated {
         scan.block("journal", None, "incomplete_journal");
@@ -531,7 +533,30 @@ impl Scan<'_> {
                     }
                 }
             }
-            if self.ownership(collection, id, current, kinds) {
+            let parked = if self.incremental
+                && collection == "executions"
+                && parked_workflow_record(current, id)
+            {
+                current
+                    .get("managed_owner")
+                    .cloned()
+                    .and_then(|raw| serde_json::from_value::<OwnerStamp>(raw).ok())
+                    .filter(|owner| owner.kind == "workflow_run" && owner.target == id)
+            } else {
+                None
+            };
+            if let Some(owner) = parked {
+                // This is only a candidate. The incremental scanner must prove
+                // the exact archived receipt and storage binding before exposing
+                // an action. A returned execution is not a cancelled workflow.
+                self.parked_owners.push(owner);
+                self.block(
+                    "parked_workflows",
+                    Some(id),
+                    "parked_workflow_requires_cancellation",
+                );
+                self.covered_runs.insert(id.to_owned());
+            } else if self.ownership(collection, id, current, kinds) {
                 self.covered_runs.insert(id.to_owned());
             }
         }
@@ -842,6 +867,22 @@ pub(super) fn safe_target(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
 }
 
+pub(super) fn parked_workflow_record(record: &Value, id: &str) -> bool {
+    record.get("id").and_then(Value::as_str) == Some(id)
+        && matches!(
+            record.get("status").and_then(Value::as_str),
+            Some("paused" | "awaiting_approval")
+        )
+        && match record.get("runner_pid") {
+            None | Some(Value::Null) => true,
+            Some(value) => value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v != 0)
+                .is_some_and(|pid| !rupu_launch::proc::pid_is_running(pid)),
+        }
+}
+
 pub(super) fn terminal_session_run(record: &Value) -> bool {
     valid_timestamp(record.get("completed_at"))
         && matches!(
@@ -974,6 +1015,7 @@ pub(super) struct Leaf {
     pub covered_runs: BTreeSet<String>,
     pub deferred_metadata: BTreeSet<String>,
     pub terminal_owners: Vec<OwnerStamp>,
+    pub parked_owners: Vec<OwnerStamp>,
     pub next_offset: Option<usize>,
 }
 
@@ -1002,6 +1044,7 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
         deferred_metadata: BTreeSet::new(),
         incremental: true,
         terminal_owners: Vec::new(),
+        parked_owners: Vec::new(),
     };
     let mut next_offset = None;
     if let Ok(dir) = open_absolute(path) {
@@ -1126,6 +1169,7 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
         covered_runs: scan.covered_runs,
         deferred_metadata: scan.deferred_metadata,
         terminal_owners: scan.terminal_owners,
+        parked_owners: scan.parked_owners,
         next_offset,
     }
 }
@@ -1153,6 +1197,7 @@ mod tests {
                     state: IntentState::Running,
                     pid: None,
                     supervisor_pid: None,
+                    observation_blocker: None,
                     outcome: None,
                     cancel_requested: false,
                     storage_roots: Vec::new(),

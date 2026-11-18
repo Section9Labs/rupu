@@ -299,6 +299,7 @@ struct Scan {
     phase: Phase,
     jobs: VecDeque<Job>,
     proof_jobs: VecDeque<OwnerStamp>,
+    parked: BTreeMap<String, Option<PathBuf>>,
     cursor: Option<Cursor>,
     visited: BTreeSet<(PathBuf, String)>,
     proofs: Vec<(PathBuf, Fingerprint)>,
@@ -321,6 +322,7 @@ impl Scan {
             phase: Phase::Scanning,
             jobs: VecDeque::new(),
             proof_jobs: VecDeque::new(),
+            parked: BTreeMap::new(),
             cursor: None,
             visited: BTreeSet::new(),
             proofs: Vec::new(),
@@ -444,7 +446,7 @@ impl Scan {
     }
     fn merge_leaf(&mut self, _context: &Context, leaf: observe::Leaf) -> usize {
         let work = leaf.observation.scanned_entries + leaf.observation.inspected_records + 1;
-        for owner in leaf.terminal_owners {
+        for owner in leaf.terminal_owners.into_iter().chain(leaf.parked_owners) {
             self.proof_jobs.push_back(owner);
         }
         self.observation.complete &= leaf.observation.complete;
@@ -573,7 +575,12 @@ impl Scan {
             }
         }
         let pending_bytes = self.jobs.iter().map(Job::path_bytes).sum::<usize>()
-            + self.proof_jobs.iter().map(owner_bytes).sum::<usize>();
+            + self.proof_jobs.iter().map(owner_bytes).sum::<usize>()
+            + self
+                .parked
+                .iter()
+                .map(|(id, path)| id.len() + path.as_ref().map_or(0, |p| p.as_os_str().len()))
+                .sum::<usize>();
         if pending_bytes > MAX_PATH_BYTES {
             self.block("inventory", None, "qualification_capacity");
             self.phase = Phase::Blocked;
@@ -610,6 +617,29 @@ impl Scan {
                             Some(&owner.target),
                             "terminal_managed_proof_unavailable",
                         );
+                    } else if let Some(directory) = self.parked.get(&owner.intent_id).cloned() {
+                        let valid = directory.as_ref().is_some_and(|directory| {
+                            record
+                                .storage_roots
+                                .iter()
+                                .any(|root| root.kind == "execution" && &root.path == directory)
+                                && parked_candidate_current(directory, owner)
+                        });
+                        if valid {
+                            if self.observation.owned.len() < MAX_OUTPUT {
+                                self.observation.owned.push(observe::ObservedWork {
+                                    collection: "parked_workflows",
+                                    target: owner.target.clone(),
+                                    owner: owner.clone(),
+                                });
+                            }
+                        } else {
+                            self.block(
+                                "parked_workflows",
+                                Some(&owner.target),
+                                "parked_execution_changed",
+                            );
+                        }
                     }
                 }
             }
@@ -731,6 +761,19 @@ impl Scan {
                     },
                     snapshot,
                 );
+                for owner in &leaf.parked_owners {
+                    match self.parked.entry(owner.intent_id.clone()) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(Some(path.clone()));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry)
+                            if entry.get().as_ref() != Some(&path) =>
+                        {
+                            entry.insert(None);
+                        }
+                        _ => (),
+                    }
+                }
                 let work = self.merge_leaf(context, leaf);
                 self.remember(&record);
                 self.remember(&sidecar);
@@ -855,6 +898,37 @@ impl Scan {
             observation,
         }
     }
+}
+
+fn parked_candidate_current(directory: &Path, owner: &OwnerStamp) -> bool {
+    if owner.kind != "workflow_run" {
+        return false;
+    }
+    if rupu_orchestrator::runs::local_runner_dirs()
+        .iter()
+        .any(|path| path == directory || path.canonicalize().ok().as_deref() == Some(directory))
+    {
+        return false;
+    }
+    let Ok(dir) = observe::open_absolute(directory) else {
+        return false;
+    };
+    let record = observe::read_file(&dir, "run.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let sidecar = observe::read_file(&dir, "managed-execution.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    record
+        .as_ref()
+        .is_some_and(|record| observe::parked_workflow_record(record, &owner.target))
+        && sidecar.is_some_and(|sidecar| {
+            sidecar["schema"] == "rupu.managed_execution.v1"
+                && serde_json::from_value::<OwnerStamp>(sidecar["owner"].clone())
+                    .ok()
+                    .as_ref()
+                    == Some(owner)
+        })
 }
 
 #[cfg(test)]
@@ -1072,5 +1146,92 @@ mod tests {
         );
         assert!(advances >= 20);
         assert_eq!(result.observation.scanned_entries, 5000);
+    }
+    fn parked_fixture(
+        context: &Context,
+        status: &str,
+        runner: Option<u32>,
+        correct_root: bool,
+    ) -> OwnerStamp {
+        let directory = context.global_dir.join("runs/run_parked");
+        fs::create_dir_all(&directory).unwrap();
+        let binding = if correct_root {
+            directory.clone()
+        } else {
+            let other = context.global_dir.join("unrelated");
+            fs::create_dir_all(&other).unwrap();
+            other
+        };
+        let mut guard = context.begin("workflow_run", "run_parked").unwrap();
+        guard.record_storage_root("execution", &binding).unwrap();
+        let owner = guard.stamp().clone();
+        write(
+            &directory.join("managed-execution.json"),
+            json!({"schema":"rupu.managed_execution.v1","owner":owner}),
+        );
+        write(
+            &directory.join("run.json"),
+            json!({"id":"run_parked","status":status,"runner_pid":runner}),
+        );
+        guard.terminal("execution_returned").unwrap();
+        drop(guard);
+        context.compact_settled().unwrap();
+        owner
+    }
+
+    #[test]
+    fn parked_archived_workflows_expose_exact_actions_but_still_block_stop() {
+        for status in ["paused", "awaiting_approval"] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            let owner = parked_fixture(&context, status, None, true);
+            let snapshot = context.fence().unwrap();
+            assert!(snapshot.entries.is_empty());
+            let (result, _) = drive(&Cache::default(), &context, &snapshot);
+            assert_eq!(result.phase, Phase::Blocked);
+            assert!(result.receipt.is_none());
+            assert_eq!(
+                result.observation.owned.len(),
+                1,
+                "{:?}",
+                result.observation.blockers
+            );
+            assert_eq!(result.observation.owned[0].collection, "parked_workflows");
+            assert_eq!(result.observation.owned[0].owner, owner);
+            assert!(result
+                .observation
+                .blockers
+                .iter()
+                .any(|b| b.reason == "parked_workflow_requires_cancellation"));
+        }
+    }
+
+    #[test]
+    fn stale_running_or_live_parked_runner_never_becomes_a_parked_action() {
+        for (status, pid) in [("running", None), ("paused", Some(std::process::id()))] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            parked_fixture(&context, status, pid, true);
+            let snapshot = context.fence().unwrap();
+            let (result, _) = drive(&Cache::default(), &context, &snapshot);
+            assert_eq!(result.phase, Phase::Blocked);
+            assert!(result.observation.owned.is_empty());
+        }
+    }
+
+    #[test]
+    fn parked_receipt_from_a_different_storage_root_is_not_actionable() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        parked_fixture(&context, "paused", None, false);
+        let snapshot = context.fence().unwrap();
+        let (result, _) = drive(&Cache::default(), &context, &snapshot);
+        assert_eq!(result.phase, Phase::Blocked);
+        assert!(result.observation.owned.is_empty());
+        assert!(result
+            .observation
+            .blockers
+            .iter()
+            .any(|b| b.reason == "parked_execution_changed"));
     }
 }
