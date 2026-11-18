@@ -29,6 +29,11 @@ const MAX_GENERATIONS: usize = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 8192;
 const MAX_STORAGE_ROOTS: usize = 16;
+const ARCHIVE_THRESHOLD: usize = 1024;
+const ARCHIVE_BATCH: usize = 64;
+#[cfg(unix)]
+#[path = "managed_work_archive.rs"]
+mod archive;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +125,8 @@ struct Journal {
     revision: u64,
     entries: BTreeMap<String, IntentRecord>,
     generations: BTreeMap<u64, Generation>,
+    #[serde(default)]
+    retained_storage_roots: Vec<StorageRoot>,
 }
 
 static PROCESS_CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
@@ -211,6 +218,7 @@ impl Context {
         let mut journal = match store.read()? {
             Some(mut journal) => {
                 if journal.launch_id != launch_id {
+                    journal.prune_generations();
                     if journal.generations.len() >= MAX_GENERATIONS {
                         return Err(invalid("managed generation journal is full"));
                     }
@@ -227,6 +235,7 @@ impl Context {
                             fenced: false,
                         },
                     );
+                    journal.prune_generations();
                     journal.bump()?;
                     store.write(&journal)?;
                 }
@@ -241,6 +250,7 @@ impl Context {
                     fenced: false,
                     revision: 1,
                     entries: BTreeMap::new(),
+                    retained_storage_roots: Vec::new(),
                     generations: BTreeMap::from([(
                         1,
                         Generation {
@@ -308,11 +318,16 @@ impl Context {
     fn journal(&self) -> io::Result<(Store, Journal)> {
         self.validate_shape()?;
         let store = Store::open(&self.global_dir, false)?;
-        let journal = store
+        let mut journal = store
             .read()?
             .ok_or_else(|| denied("managed instance is missing"))?;
         if journal.instance_id != self.instance_id {
             return Err(denied("managed instance changed"));
+        }
+        if let Some(parent) = &self.parent_intent {
+            if !journal.entries.contains_key(parent) {
+                store.hydrate_parent(&mut journal, parent)?;
+            }
         }
         Ok((store, journal))
     }
@@ -382,6 +397,12 @@ impl Context {
             .read()?
             .ok_or_else(|| denied("managed instance is missing"))?;
         journal.ensure_open(self)?;
+        if journal.needs_compaction() {
+            store.compact_settled(&mut journal, ARCHIVE_BATCH)?;
+        }
+        if let Some(original) = continuation {
+            store.hydrate_owner(&mut journal, original)?;
+        }
         if journal.entries.len() >= MAX_ENTRIES {
             return Err(invalid("managed journal is full; admission refused"));
         }
@@ -458,10 +479,10 @@ impl Context {
         }
         let store = Store::open(&self.global_dir, false)?;
         let lock = store.lock()?;
-        let journal = store
+        let mut journal = store
             .read()?
             .ok_or_else(|| denied("managed instance is missing"))?;
-        journal.exact_owner(stamp)?;
+        store.hydrate_owner(&mut journal, stamp)?;
         Ok(OwnerGuard {
             store,
             _lock: lock,
@@ -508,8 +529,27 @@ impl Context {
         Ok(Some(record.owner.clone()))
     }
 
-    /// Resolve only an unambiguous, already recorded target. This never adopts
-    /// legacy work or turns a same-name match into a new ownership claim.
+    /// Exact bounded receipt lookup for reconciliation. A missing snapshot
+    /// row is not completion evidence; the operator can read this immutable
+    /// owner/outcome record even after settled rows have been archived.
+    pub fn intent_record(&self, intent_id: &str) -> io::Result<IntentRecord> {
+        if !valid_id(intent_id) {
+            return Err(invalid("invalid managed intent ID"));
+        }
+        let (store, mut journal) = self.journal()?;
+        if !journal.entries.contains_key(intent_id) {
+            store.hydrate_parent(&mut journal, intent_id)?;
+        }
+        journal
+            .entries
+            .get(intent_id)
+            .cloned()
+            .ok_or_else(|| denied("managed ownership proof is missing"))
+    }
+
+    /// Resolve an unambiguous active-journal target only. Historical resumes
+    /// must supply their exact recorded sidecar stamp; archive directories are
+    /// never enumerated to guess an old owner from a same-name target.
     pub fn find_owner(&self, kind: &str, target: &str) -> io::Result<OwnerStamp> {
         let (_, journal) = self.journal()?;
         let mut matches = journal
@@ -531,8 +571,8 @@ impl Context {
 
     /// Lock-free bounded observation of an exact persistent cancellation signal.
     pub fn cancel_requested(&self, stamp: &OwnerStamp) -> io::Result<bool> {
-        let (_, journal) = self.journal()?;
-        journal.exact_owner(stamp)?;
+        let (store, mut journal) = self.journal()?;
+        store.hydrate_owner(&mut journal, stamp)?;
         let mut next = Some(stamp.intent_id.as_str());
         for _ in 0..MAX_ENTRIES {
             let Some(id) = next else {
@@ -593,8 +633,8 @@ impl Context {
     /// Validate ownership and ancestry once; subsequent polling reads only tiny
     /// private per-intent markers, not the whole potentially large journal.
     pub fn cancellation_watch(&self, stamp: &OwnerStamp) -> io::Result<CancellationWatch> {
-        let (store, journal) = self.journal()?;
-        journal.exact_owner(stamp)?;
+        let (store, mut journal) = self.journal()?;
+        store.hydrate_owner(&mut journal, stamp)?;
         let mut ancestors = Vec::new();
         let mut requested = false;
         let mut next = Some(stamp.intent_id.as_str());
@@ -612,6 +652,19 @@ impl Context {
             ancestors,
             requested,
         })
+    }
+
+    /// Archive one bounded batch of provably settled leaves. This does not
+    /// discard unknown outcomes or retire historical ownership evidence.
+    pub fn compact_settled(&self) -> io::Result<Snapshot> {
+        let store = Store::open(&self.global_dir, false)?;
+        let _lock = store.lock()?;
+        let mut journal = store
+            .read()?
+            .ok_or_else(|| denied("managed instance is missing"))?;
+        journal.exact_context(self)?;
+        store.compact_settled(&mut journal, ARCHIVE_BATCH)?;
+        Ok(journal.snapshot(1000))
     }
 
     pub fn snapshot(&self, limit: usize) -> io::Result<Snapshot> {
@@ -728,6 +781,9 @@ impl OwnerGuard {
         if record.storage_roots.contains(&root) {
             return self.flush();
         }
+        if record.state == IntentState::Terminal {
+            return Err(denied("terminal managed storage provenance is immutable"));
+        }
         if record.storage_roots.len() >= MAX_STORAGE_ROOTS {
             return Err(invalid("managed storage root limit exceeded"));
         }
@@ -822,6 +878,19 @@ fn admission_lock(store: &Store) -> io::Result<StoreLock> {
     unreachable!("bounded admission lock loop returns on its last attempt")
 }
 
+fn valid_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        "completed"
+            | "failed"
+            | "cancelled"
+            | "spawn_failed"
+            | "process_exited"
+            | "execution_returned"
+            | "cancelled_before_execution"
+    )
+}
+
 fn valid_storage_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -855,6 +924,46 @@ impl CancellationWatch {
 }
 
 impl Journal {
+    fn needs_compaction(&self) -> bool {
+        // A conservative byte estimate also triggers maintenance before long
+        // custom paths reach the serialized bound below the row threshold.
+        let roots_bytes = |roots: &[StorageRoot]| {
+            roots
+                .iter()
+                .map(|root| 128 + 2 * (root.kind.len() + root.path.as_os_str().len()))
+                .sum::<usize>()
+        };
+        let estimated = self
+            .entries
+            .values()
+            .map(|record| {
+                1024 + 2 * (record.owner.kind.len() + record.owner.target.len())
+                    + roots_bytes(&record.storage_roots)
+            })
+            .sum::<usize>()
+            + roots_bytes(&self.retained_storage_roots);
+        self.entries.len() >= ARCHIVE_THRESHOLD || estimated as u64 >= MAX_BYTES / 2
+    }
+    fn prune_generations(&mut self) {
+        let needed: BTreeSet<_> = self
+            .entries
+            .values()
+            .map(|record| record.owner.generation)
+            .collect();
+        for (generation, record) in &mut self.generations {
+            if *generation != self.generation && !needed.contains(generation) {
+                // Superseded CP roots cannot admit: ensure_open requires the
+                // current generation whenever parent_intent is None. There is
+                // also no surviving parent intent through which a descendant
+                // could enter. Close this proven-empty generation before its
+                // identity moves exclusively into immutable historical proofs.
+                record.fenced = true;
+            }
+        }
+        self.generations.retain(|generation, record| {
+            *generation == self.generation || needed.contains(generation) || !record.fenced
+        });
+    }
     fn bump(&mut self) -> io::Result<()> {
         self.revision = self
             .revision
@@ -937,11 +1046,15 @@ impl Journal {
             .take(limit)
             .cloned()
             .collect();
-        let roots: BTreeSet<_> = self
+        let roots = self
             .entries
             .values()
             .flat_map(|record| record.storage_roots.iter().cloned())
-            .collect();
+            .chain(self.retained_storage_roots.iter().cloned());
+        #[cfg(unix)]
+        let roots = archive::consolidated_roots(roots);
+        #[cfg(not(unix))]
+        let roots: BTreeSet<_> = roots.collect();
         let total_storage_roots = roots.len();
         Snapshot {
             schema: SCHEMA.to_owned(),
@@ -970,6 +1083,13 @@ impl Journal {
             || self.generations.len() > MAX_GENERATIONS
         {
             return Err(invalid("invalid managed journal"));
+        }
+        if self.retained_storage_roots.iter().any(|root| {
+            !valid_storage_kind(&root.kind)
+                || !root.path.is_absolute()
+                || root.path.as_os_str().len() > 4096
+        }) {
+            return Err(invalid("invalid retained managed storage root"));
         }
         let current = self
             .generations
@@ -1049,22 +1169,38 @@ impl Journal {
                 }
             }
         }
-        // Each intent is traversed at most once. Cyclic or excessively deep
-        // parent chains cannot be treated as complete ownership evidence.
+        // Validate both execution ancestry and historical continuation links.
+        // An iterative DFS bounds stack memory even for a corrupt long chain.
         let mut checked = BTreeSet::new();
+        let mut visiting = BTreeSet::new();
         for id in self.entries.keys() {
-            let mut path = BTreeSet::new();
-            let mut next = Some(id.as_str());
-            while let Some(id) = next {
+            let mut pending = vec![(id.as_str(), false)];
+            while let Some((id, exit)) = pending.pop() {
                 if checked.contains(id) {
-                    break;
+                    continue;
                 }
-                if !path.insert(id) {
-                    return Err(invalid("managed parent cycle"));
+                if exit {
+                    visiting.remove(id);
+                    checked.insert(id);
+                    continue;
                 }
-                next = self.entries[id].owner.parent_intent.as_deref();
+                if !visiting.insert(id) {
+                    return Err(invalid("managed ownership ancestry cycle"));
+                }
+                pending.push((id, true));
+                let owner = &self.entries[id].owner;
+                for reference in [
+                    owner.parent_intent.as_deref(),
+                    owner.continuation_of.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !checked.contains(reference) {
+                        pending.push((reference, false));
+                    }
+                }
             }
-            checked.extend(path);
         }
         Ok(())
     }
@@ -1084,12 +1220,12 @@ mod private_store {
     const DIRECTORY: &str = ".managed-work";
     const LOCK: &str = "admission.lock";
     const DATA: &str = "journal.json";
-    const READ: OFlags = OFlags::RDONLY
+    pub(super) const READ: OFlags = OFlags::RDONLY
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC)
         .union(OFlags::NONBLOCK);
     pub(super) struct Store {
-        directory: File,
+        pub(super) directory: File,
     }
     pub(super) struct StoreLock(File);
     impl Drop for StoreLock {
@@ -1097,7 +1233,7 @@ mod private_store {
             let _ = fs::flock(&self.0, FlockOperation::Unlock);
         }
     }
-    fn private(file: &File, directory: bool) -> io::Result<()> {
+    pub(super) fn private(file: &File, directory: bool) -> io::Result<()> {
         let metadata = file.metadata()?;
         if metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.mode() & 0o077 != 0
@@ -1130,6 +1266,11 @@ mod private_store {
                 Mode::empty(),
             )?);
             private(&directory, true)?;
+            // A previous mkdir may be visible after its parent fsync failed.
+            // Managed activation must re-establish that publication barrier.
+            if create {
+                root.sync_all()?;
+            }
             Ok(Self { directory })
         }
         pub(super) fn lock(&self) -> io::Result<StoreLock> {
@@ -1213,6 +1354,18 @@ mod private_store {
                 return Err(invalid("invalid managed cancellation intent"));
             }
             if self.read_cancel(intent)? {
+                // A prior atomic rename may be visible after its directory
+                // sync failed. Repeat durability before acknowledging a retry.
+                let name = format!("cancel-{intent}");
+                let file = File::from(fs::openat(
+                    &self.directory,
+                    name.as_str(),
+                    READ,
+                    Mode::empty(),
+                )?);
+                private(&file, false)?;
+                file.sync_all()?;
+                self.directory.sync_all()?;
                 return Ok(());
             }
             let name = format!("cancel-{intent}");
@@ -1285,6 +1438,24 @@ impl Store {
         ))
     }
     fn read(&self) -> io::Result<Option<Journal>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "managed work admission requires Unix",
+        ))
+    }
+    fn hydrate_owner(&self, _: &mut Journal, _: &OwnerStamp) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "managed work admission requires Unix",
+        ))
+    }
+    fn hydrate_parent(&self, _: &mut Journal, _: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "managed work admission requires Unix",
+        ))
+    }
+    fn compact_settled(&self, _: &mut Journal, _: usize) -> io::Result<usize> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "managed work admission requires Unix",
