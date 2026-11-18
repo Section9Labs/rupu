@@ -935,6 +935,9 @@ impl FleetUnitDispatcher {
 
 #[async_trait]
 impl UnitDispatcher for FleetUnitDispatcher {
+    fn records_managed_dispatch(&self) -> bool {
+        true
+    }
     /// Pack the coordinator workspace once for a whole step.
     ///
     /// Two things are load-bearing here and neither was true when this pack
@@ -975,16 +978,81 @@ impl UnitDispatcher for FleetUnitDispatcher {
         let mut warnings = Vec::new();
         let mut unit = unit;
         let result = match self.resolver.resolve(host) {
-            Ok(conn) => match self.ship_unit_skills(&conn, &unit, &mut warnings).await {
-                Ok(Some(shipped)) => {
-                    unit.skills = shipped.skills;
-                    unit.preload_skills = shipped.preload_skills;
-                    self.launch_and_wait(&conn, unit, host, Some(shipped.manifest))
-                        .await
+            Ok(conn) => {
+                // Bind the ownership decision to this exact resolved Arc.
+                // A host name can alias Local, so names never establish the
+                // external-service exclusion from managed local shutdown.
+                let external = conn.managed_execution_is_external();
+                let managed =
+                    match rupu_runtime::managed_work::Context::current().map_err(|error| {
+                        RunError::Preflight(format!("managed dispatch admission: {error}"))
+                    })? {
+                        Some(context) => {
+                            let mut guard = context
+                                .begin(
+                                    if external {
+                                        "remote_unit"
+                                    } else {
+                                        "placed_unit"
+                                    },
+                                    &format!("{host}/{}", unit.run_id),
+                                )
+                                .map_err(|error| {
+                                    RunError::Preflight(format!(
+                                        "managed dispatch admission: {error}"
+                                    ))
+                                })?;
+                            guard.set_running(None).map_err(|error| {
+                                RunError::Preflight(format!("managed dispatch admission: {error}"))
+                            })?;
+                            let owner = guard.stamp().clone();
+                            let child = guard.context();
+                            drop(guard);
+                            Some((context, owner, child))
+                        }
+                        None => None,
+                    };
+                let local_context = if external {
+                    None
+                } else {
+                    managed.as_ref().map(|(_, _, child)| child.clone())
+                };
+                let result = rupu_runtime::managed_work::scope(local_context, async {
+                    match self.ship_unit_skills(&conn, &unit, &mut warnings).await {
+                        Ok(Some(shipped)) => {
+                            unit.skills = shipped.skills;
+                            unit.preload_skills = shipped.preload_skills;
+                            self.launch_and_wait(&conn, unit, host, Some(shipped.manifest))
+                                .await
+                        }
+                        Ok(None) => self.launch_and_wait(&conn, unit, host, None).await,
+                        Err(error) => Err(error.into()),
+                    }
+                })
+                .await;
+                if let Some((context, owner, _)) = managed {
+                    let (coverage, outcome) = match &result {
+                        Ok(result) => (
+                            &result.coverage,
+                            if result.success {
+                                "completed"
+                            } else {
+                                "failed"
+                            },
+                        ),
+                        Err(error) => (&error.coverage, "failed"),
+                    };
+                    if matches!(
+                        coverage,
+                        UnitCoverage::Stream(_) | UnitCoverage::NotLaunched
+                    ) {
+                        if let Err(error) = context.finish(&owner, outcome) {
+                            tracing::warn!(%error, "managed placed-unit terminal observation could not be persisted");
+                        }
+                    }
                 }
-                Ok(None) => self.launch_and_wait(&conn, unit, host, None).await,
-                Err(e) => Err(e.into()),
-            },
+                result
+            }
             Err(e) => Err(e.into()),
         };
         // A unit that never ran on its host (`NotLaunched`: an unknown host,
@@ -1205,6 +1273,8 @@ mod tests {
     // ── Fake connector — success path ─────────────────────────────────────────
 
     struct FakeConnector {
+        external: bool,
+        launch_context: std::sync::Mutex<Option<rupu_runtime::managed_work::OwnerStamp>>,
         run_id: &'static str,
         get_run_response: serde_json::Value,
         /// How many `get_run` calls fail with `Unsupported` before the run
@@ -1272,6 +1342,8 @@ mod tests {
     impl FakeConnector {
         fn completed() -> Self {
             Self {
+                external: false,
+                launch_context: Default::default(),
                 run_id: "run_x",
                 // Real envelope shape: {"run": <RunRecord>, "steps": [...], "usage": {...}}
                 get_run_response: serde_json::json!({
@@ -1319,6 +1391,8 @@ mod tests {
 
         fn failed() -> Self {
             Self {
+                external: false,
+                launch_context: Default::default(),
                 run_id: "run_y",
                 get_run_response: serde_json::json!({
                     "run": {
@@ -1368,6 +1442,9 @@ mod tests {
 
     #[async_trait]
     impl HostConnector for FakeConnector {
+        fn managed_execution_is_external(&self) -> bool {
+            self.external
+        }
         async fn ship_skills(
             &self,
             bundle: &rupu_cp::host::skill_ship::SkillBundle,
@@ -1397,6 +1474,9 @@ mod tests {
             &self,
             req: AgentLaunchRequest,
         ) -> Result<String, HostConnectorError> {
+            *self.launch_context.lock().unwrap() = rupu_runtime::managed_work::Context::current()
+                .unwrap()
+                .and_then(|context| context.owner_stamp().unwrap());
             self.calls.lock().unwrap().push("launch_agent");
             *self.launched.lock().unwrap() = Some(req);
             match self.launch_error {
@@ -1745,6 +1825,50 @@ mod tests {
     }
 
     // ── Tests ─────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn managed_dispatch_classifies_actual_transport_and_preserves_local_lineage() {
+        use rupu_runtime::managed_work::{self, Context};
+        for external in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let context =
+                Context::activate(temp.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+            let mut fake = FakeConnector::completed();
+            fake.external = external;
+            // Keep the receipt unresolved: terminal status without complete
+            // coverage is not evidence that the launched unit fully drained.
+            fake.coverage_incomplete = true;
+            let conn = Arc::new(fake);
+            let dispatcher =
+                FleetUnitDispatcher::from_connector(conn.clone(), context.global_dir.clone(), None);
+            let result = managed_work::scope(
+                Some(context.clone()),
+                dispatcher.dispatch_unit(make_unit(), "alias_that_may_be_local"),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result.coverage, UnitCoverage::Partial { .. }));
+            let kind = if external {
+                "remote_unit"
+            } else {
+                "placed_unit"
+            };
+            let owner = context
+                .find_owner(kind, "alias_that_may_be_local/r")
+                .unwrap();
+            let snapshot = context.snapshot(20).unwrap();
+            if external {
+                assert_eq!(snapshot.total_remote_unresolved, 1);
+                assert!(snapshot.entries.is_empty());
+                assert!(conn.launch_context.lock().unwrap().is_none());
+            } else {
+                assert_eq!(snapshot.total_remote_unresolved, 0);
+                assert_eq!(snapshot.entries[0].owner, owner);
+                assert_eq!(conn.launch_context.lock().unwrap().as_ref(), Some(&owner));
+            }
+            assert!(conn.calls.lock().unwrap().contains(&"launch_agent"));
+        }
+    }
 
     /// `from_connector` with a fake that returns the real envelope
     /// `{"run":{"status":"completed","final_output":"fake-out"}}` on the

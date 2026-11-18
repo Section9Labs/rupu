@@ -306,6 +306,12 @@ impl std::fmt::Display for UnitFailure {
 /// existing `dispatch_one` + `read_final_assistant_text` path unchanged.
 #[async_trait]
 pub trait UnitDispatcher: Send + Sync {
+    /// A production dispatcher can journal the exact resolved transport itself.
+    /// Generic implementations receive a conservative possibly-local intent.
+    fn records_managed_dispatch(&self) -> bool {
+        false
+    }
+
     /// Run one unit (an agent invocation) on `host` and return its output.
     async fn dispatch_unit(
         &self,
@@ -2390,9 +2396,9 @@ async fn dispatch_placed_unit(
     let managed_remote = match rupu_runtime::managed_work::Context::current()
         .map_err(|error| RunError::Preflight(format!("managed remote admission: {error}")))?
     {
-        Some(context) => {
+        Some(context) if !dispatcher.records_managed_dispatch() => {
             let target = format!("{host}/{}", unit.run_id);
-            let mut guard = context.begin("remote_unit", &target).map_err(|error| {
+            let mut guard = context.begin("placed_unit", &target).map_err(|error| {
                 RunError::Preflight(format!("managed remote admission: {error}"))
             })?;
             guard.set_running(None).map_err(|error| {
@@ -2402,7 +2408,7 @@ async fn dispatch_placed_unit(
             drop(guard);
             Some((context, owner))
         }
-        None => None,
+        _ => None,
     };
     record_netflow_roster(
         store,
@@ -12270,7 +12276,7 @@ steps:
             let snapshot = context.snapshot(100).unwrap();
             assert_eq!(snapshot.total_unresolved, usize::from(!terminal));
             if !terminal {
-                assert_eq!(snapshot.entries[0].owner.kind, "remote_unit");
+                assert_eq!(snapshot.entries[0].owner.kind, "placed_unit");
                 assert!(snapshot.entries[0]
                     .owner
                     .target

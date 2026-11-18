@@ -108,6 +108,8 @@ fn cancellation_mode(kind: &str) -> &'static str {
         | "agent_process"
         | "workflow_process"
         | "agentiflow_process"
+        | "definition_generation"
+        | "command_supervisor"
         | "session_compaction_process" => "cooperative",
         _ => "wait_only",
     }
@@ -394,12 +396,63 @@ fn cancel_exact(context: &Context, owner: OwnerStamp) -> ApiResult<CancelRespons
                 terminal_observed,
             })
         }
+        "workflow_run"
+            if context
+                .intent_record(&owner.intent_id)
+                .map_err(io_error)?
+                .state
+                == rupu_runtime::managed_work::IntentState::Terminal =>
+        {
+            // A parked workflow has no active execution monitor. Cancel its
+            // exact current business record under the run store's strict
+            // claim/resume lock; never fall through to PID-based cancellation.
+            let record = context.intent_record(&owner.intent_id).map_err(io_error)?;
+            let mut roots = record.storage_roots.iter().filter(|root| {
+                root.kind == "execution"
+                    && root.path.file_name().and_then(|name| name.to_str())
+                        == Some(owner.target.as_str())
+            });
+            let directory = roots.next().ok_or_else(|| {
+                ApiError::conflict("parked workflow execution storage is missing")
+            })?;
+            if roots.next().is_some() {
+                return Err(ApiError::conflict(
+                    "parked workflow execution storage is ambiguous",
+                ));
+            }
+            let collection = directory.path.parent().ok_or_else(|| {
+                ApiError::conflict("parked workflow execution storage is invalid")
+            })?;
+            let store = rupu_orchestrator::runs::RunStore::new(collection.to_path_buf());
+            let outcome = store
+                .cancel_managed_parked(
+                    &context.global_dir,
+                    &owner.target,
+                    &owner,
+                    chrono::Utc::now(),
+                )
+                .map_err(|error| ApiError::conflict(error.to_string()))?;
+            Ok(CancelResponse {
+                intent_id: owner.intent_id,
+                outcome: match outcome {
+                    rupu_orchestrator::runs::ManagedParkedCancelOutcome::Cancelled => {
+                        "parked_workflow_cancelled"
+                    }
+                    rupu_orchestrator::runs::ManagedParkedCancelOutcome::AlreadyCancelled => {
+                        "parked_workflow_already_cancelled"
+                    }
+                },
+                terminal_observed: true,
+            })
+        }
         "agent_run"
         | "workflow_run"
         | "agentiflow_run"
         | "agent_process"
         | "workflow_process"
         | "agentiflow_process"
+        | "definition_generation"
+        | "command_supervisor"
         | "session_compaction_process" => {
             // Actual execution monitors this exact durable intent (and its
             // validated ancestor chain). A process or model may still be
@@ -455,6 +508,70 @@ mod tests {
             expected_generation: context.generation,
             expected_launch_id: context.launch_id.clone(),
         }
+    }
+
+    #[tokio::test]
+    async fn exact_parked_workflow_cancel_uses_archived_owner_and_refuses_replaced_sidecar() {
+        let (_temp, state, context) = fixture();
+        let id = "run_parked_api";
+        let dir = context.global_dir.join("runs").join(id);
+        let record: rupu_orchestrator::runs::RunRecord =
+            serde_json::from_value(serde_json::json!({
+                "id":id, "workflow_name":"parked-fixture", "status":"paused", "inputs":{},
+                "workspace_id":"fixture", "workspace_path":context.global_dir,
+                "transcript_dir":dir, "started_at":chrono::Utc::now(), "customer":null
+            }))
+            .unwrap();
+        state
+            .run_store
+            .create(record, "name: parked-fixture\nsteps: []\n")
+            .unwrap();
+        let owner = {
+            let mut guard = context.begin("workflow_run", id).unwrap();
+            guard.record_storage_root("execution", &dir).unwrap();
+            let owner = guard.stamp().clone();
+            guard.terminal("completed").unwrap();
+            owner
+        };
+        context.fence().unwrap();
+        rupu_runtime::managed_execution::write_owner(&dir, None).unwrap();
+        let stale = cancel(
+            State(state.clone()),
+            Query(StatusQuery::default()),
+            Json(CancelBody {
+                binding: binding(&context),
+                owner: owner.clone(),
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        assert_eq!(
+            state.run_store.load(id).unwrap().status,
+            rupu_orchestrator::runs::RunStatus::Paused
+        );
+        rupu_runtime::managed_execution::write_owner(&dir, Some(&owner)).unwrap();
+        let result = cancel(
+            State(state.clone()),
+            Query(StatusQuery::default()),
+            Json(CancelBody {
+                binding: binding(&context),
+                owner: owner.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(result.outcome, "parked_workflow_cancelled");
+        assert!(result.terminal_observed);
+        assert_eq!(
+            state.run_store.load(id).unwrap().status,
+            rupu_orchestrator::runs::RunStatus::Cancelled
+        );
+        let repeated = cancel_exact(&context, owner).unwrap();
+        assert_eq!(repeated.outcome, "parked_workflow_already_cancelled");
+        assert!(repeated.terminal_observed);
     }
 
     #[test]

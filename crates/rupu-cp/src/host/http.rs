@@ -467,6 +467,10 @@ impl HttpHostConnector {
 
 #[async_trait::async_trait]
 impl HostConnector for HttpHostConnector {
+    fn managed_execution_is_external(&self) -> bool {
+        true
+    }
+
     /// Fetch health + version info.
     ///
     /// Unlike every other method, an unreachable host is **not** an error here:
