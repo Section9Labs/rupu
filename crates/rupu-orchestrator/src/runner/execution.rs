@@ -89,7 +89,15 @@ pub(super) async fn observe_run<T>(
 /// locals are otherwise not inherited by spawned futures.
 pub(super) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
     let context = CURRENT.try_with(Clone::clone).ok().flatten();
-    CURRENT.scope(context, future)
+    // The scheduler's task boundary must also carry the durable admission
+    // owner; otherwise a descendant would silently fall back to CP identity.
+    let managed = rupu_runtime::managed_work::Context::current()
+        .expect("the entered runner must retain its managed context");
+    let cancel = super::MANAGED_CANCEL.try_with(Clone::clone).ok().flatten();
+    rupu_runtime::managed_work::scope(
+        managed,
+        super::MANAGED_CANCEL.scope(cancel, CURRENT.scope(context, future)),
+    )
 }
 
 /// Only the actual bounded-loop driver adds ancestry. Template context also
