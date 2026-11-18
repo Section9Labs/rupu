@@ -151,3 +151,10 @@ A completed qualification receipt may remain valid for its exact closed managed
 epoch; expiration by time would not strengthen its ownership proof. Journal or
 root-catalog changes invalidate it. Parked-workflow business mutations also
 explicitly invalidate cached qualification before the next review.
+
+If a crash loses the sole child reaper or the original process-group anchor,
+the corresponding receipt stays unresolved. A persisted PID, a completed run
+record, or the later absence of the leader cannot reconstruct whole-group
+termination. The review reports that uncertainty and refuses automatic service
+stop until authoritative evidence is available; it never guesses ownership or
+uses a saved PID to kill another process.
