@@ -139,3 +139,15 @@ Remote execution stays outside local shutdown. Routing names alone are not
 remote proof: a named host can resolve to a local transport. Only an exact
 resolved remote connector may classify an intent as remote. Local dispatch
 coordinators must still terminate, and unknown routing remains unresolved.
+
+The final stop boundary covers the listed managed work, original captured
+command groups, independently journaled Rupu descendants, and this service.
+Other instances, remote work, and untracked background work may continue. A
+command that deliberately escapes its captured process group is not claimed
+stopped merely because the original group ended. An observed unknown local
+record that may belong to this instance still prevents all-clear.
+
+A completed qualification receipt may remain valid for its exact closed managed
+epoch; expiration by time would not strengthen its ownership proof. Journal or
+root-catalog changes invalidate it. Parked-workflow business mutations also
+explicitly invalidate cached qualification before the next review.

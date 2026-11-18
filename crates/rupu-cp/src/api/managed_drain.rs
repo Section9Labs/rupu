@@ -74,6 +74,7 @@ struct CancelBody {
 struct DrainView {
     schema: &'static str,
     scope: &'static str,
+    excluded_scopes: &'static [&'static str],
     inventory: Snapshot,
     observation: Observation,
     qualification: QualificationProgress,
@@ -114,6 +115,12 @@ fn cancellation_mode(kind: &str) -> &'static str {
         _ => "wait_only",
     }
 }
+
+const EXCLUDED_SCOPES: &[&str] = &[
+    "remote_execution",
+    "other_instances",
+    "untracked_escaped_background_work",
+];
 
 // Keep these limitations explicit until each producer and its cancellation
 // boundary has independent acceptance evidence. No full-drain host capability
@@ -197,6 +204,7 @@ fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
     DrainView {
         schema: "rupu.managed_drain.v1",
         scope: "recorded_local_managed_work",
+        excluded_scopes: EXCLUDED_SCOPES,
         inventory,
         observation,
         qualification,
@@ -342,6 +350,8 @@ async fn fence(
 #[derive(Serialize)]
 struct StopResponse {
     shutdown_requested: bool,
+    scope: &'static str,
+    excluded_scopes: &'static [&'static str],
     launch_id: String,
     generation: u64,
 }
@@ -377,6 +387,8 @@ async fn stop(
         }).map_err(io_error)?;
         Ok(Json(StopResponse {
             shutdown_requested: true,
+            scope: "recorded_local_managed_work",
+            excluded_scopes: EXCLUDED_SCOPES,
             launch_id: context.launch_id,
             generation: context.generation,
         }))
