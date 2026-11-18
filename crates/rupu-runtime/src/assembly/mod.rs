@@ -347,6 +347,27 @@ fn managed_transcript_directory(path: &std::path::Path) -> std::io::Result<PathB
     Ok(directory)
 }
 
+/// A session Stop is authority for its exact top-level turn only. Managed
+/// children have their own receipt/watch and must not inherit this token merely
+/// because a launch site reused its parent's service bundle.
+fn session_stop_source<'a>(
+    origin: &Origin,
+    linked: bool,
+    source: Option<&'a tokio_util::sync::CancellationToken>,
+) -> Option<&'a tokio_util::sync::CancellationToken> {
+    source.filter(|_| matches!(origin, Origin::SessionTurn { .. }) && !linked)
+}
+
+fn owned_agent_stop_token(
+    origin: &Origin,
+    linked: bool,
+    source: Option<&tokio_util::sync::CancellationToken>,
+) -> tokio_util::sync::CancellationToken {
+    session_stop_source(origin, linked, source)
+        .map(tokio_util::sync::CancellationToken::child_token)
+        .unwrap_or_default()
+}
+
 /// The agent's durable lifecycle, independent from its process or parent turn.
 /// While ready but not started, dropping it proves only cancellation before
 /// execution. During assembly/provider work, the bounded future wrapper owns
@@ -955,12 +976,11 @@ impl RunAssembler {
         let stamp = admitted.stamp().clone();
         let context = admitted.context();
         drop(admitted);
-        let cancel = spec
-            .services
-            .active_run_cancel
-            .as_ref()
-            .map(tokio_util::sync::CancellationToken::child_token)
-            .unwrap_or_default();
+        let cancel = owned_agent_stop_token(
+            &spec.origin,
+            spec.link.is_some(),
+            spec.services.active_run_cancel.as_ref(),
+        );
         let mut owned = match ManagedAgentRun::new(context.clone(), stamp.clone(), cancel.clone()) {
             Ok(owned) => owned,
             Err(error) => {
@@ -1299,9 +1319,12 @@ impl RunAssembler {
                 read_roots: skills.as_ref().map(|s| s.read_roots()).unwrap_or_default(),
             },
             services: ToolServices {
-                active_run_cancel: spec.services.active_run_cancel.clone().filter(|_| {
-                    matches!(&spec.origin, Origin::SessionTurn { .. }) && spec.link.is_none()
-                }),
+                active_run_cancel: session_stop_source(
+                    &spec.origin,
+                    spec.link.is_some(),
+                    spec.services.active_run_cancel.as_ref(),
+                )
+                .cloned(),
                 tool_catalog: spec.services.tool_catalog.clone(),
                 session_reads: spec.services.session_reads.clone().filter(|_| {
                     matches!(&spec.origin, Origin::SessionTurn { .. }) && spec.link.is_none()
@@ -2023,6 +2046,30 @@ mod cyber_config_tests {
 #[cfg(all(test, unix))]
 mod managed_agent_tests {
     use super::*;
+
+    #[test]
+    fn inherited_session_stop_only_reaches_the_exact_unlinked_session_turn() {
+        let session = Origin::SessionTurn {
+            session_id: "session_one".into(),
+            session_dir: PathBuf::from("/session_one"),
+        };
+        let upstream = tokio_util::sync::CancellationToken::new();
+        let exact = owned_agent_stop_token(&session, false, Some(&upstream));
+        let linked = owned_agent_stop_token(&session, true, Some(&upstream));
+        let non_session = owned_agent_stop_token(&Origin::Standalone, false, Some(&upstream));
+        upstream.cancel();
+        assert!(exact.is_cancelled());
+        assert!(!linked.is_cancelled());
+        assert!(!non_session.is_cancelled());
+        // Independent exact managed cancellation still applies to its own token.
+        linked.cancel();
+        assert!(linked.is_cancelled());
+        assert!(!non_session.is_cancelled());
+        let upstream = tokio_util::sync::CancellationToken::new();
+        let exact = owned_agent_stop_token(&session, false, Some(&upstream));
+        exact.cancel();
+        assert!(!upstream.is_cancelled());
+    }
 
     #[tokio::test]
     async fn agent_abort_and_cooperative_cancel_end_only_coordinator_after_inner_drop() {
