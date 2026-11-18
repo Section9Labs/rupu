@@ -21,12 +21,13 @@ No new dependency, raw PID-file reader, server-wide action, or cross-process dra
 
 ## Validation
 
-Five additional real-process regressions cover:
+Six additional real-process regressions cover:
 
 1. A running sleep command stops and later command admission is refused.
 2. A descendant retaining inherited output pipes stops after its shell leader exits.
 3. Timeout stops that descendant without fencing subsequent unrelated commands.
 4. Dropping/aborting the execution future stops its owned descendants.
 5. Stopping one registry does not stop a command owned by another registry.
+6. A direct child that moves to the test parent's existing group is stopped while its descendant remains in the original group. Cleanup signals the original group and the still-unreaped direct child separately; it never signals the child's new group.
 
 The existing command argv, stdout/stderr, status, timeout and parsing tests remain intact. Scoped formatting and whitespace checks pass. The source tests and CLI binary build are pending the central Cargo slot; the parent runtime lane owns repeating the actual CP/workflow cancellation against the integrated binary. This file does not claim those pending checks passed.

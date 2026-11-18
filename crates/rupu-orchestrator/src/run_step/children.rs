@@ -172,11 +172,12 @@ fn signal(child: &mut Child, force: bool) {
         } else {
             rustix::process::Signal::TERM
         };
-        if rustix::process::kill_process_group(pid, signal).is_err() {
-            // A command may have deliberately changed its group. Its direct
-            // unreaped child is still ours; do not abandon that child either.
-            let _ = rustix::process::kill_process(pid, signal);
-        }
+        let _ = rustix::process::kill_process_group(pid, signal);
+        // The original group may still contain descendants after the command
+        // moves elsewhere, so successful group signalling does not prove the
+        // direct child received it. Signal that unreaped child as well, never
+        // its new group (which may contain unrelated processes).
+        let _ = rustix::process::kill_process(pid, signal);
     }
     #[cfg(not(unix))]
     {
@@ -289,6 +290,89 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        stopped(leader).await;
+        stopped(descendant).await;
+    }
+
+    #[test]
+    fn moved_group_child_fixture() {
+        let Some(marker) = std::env::var_os("RUPU_TEST_MOVED_GROUP_MARKER") else {
+            return;
+        };
+        let parent_group = std::env::var("RUPU_TEST_MOVED_GROUP_TARGET")
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        // This descendant retains the original dedicated group. The direct
+        // child joins the test parent's existing group, which must never be
+        // signalled by production cleanup.
+        let mut descendant = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        rustix::process::setpgid(None, rustix::process::Pid::from_raw(parent_group)).unwrap();
+        std::fs::write(
+            marker,
+            format!(
+                "{} {}",
+                descendant.id(),
+                rustix::process::getpgrp().as_raw_pid()
+            ),
+        )
+        .unwrap();
+        // Do not exit when the descendant does: that would hide a failure to
+        // signal this direct child after successful original-group cleanup.
+        std::thread::sleep(Duration::from_secs(30));
+        let _ = descendant.kill();
+        let _ = descendant.wait();
+    }
+
+    #[tokio::test]
+    async fn stop_reaches_moved_direct_child_and_original_group_descendant() {
+        let registry = Arc::new(Registry::default());
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("moved-group");
+        let parent_group = rustix::process::getpgrp().as_raw_pid();
+        let executable = std::env::current_exe().unwrap();
+        let mut cmd = command(
+            executable.to_str().unwrap(),
+            &[
+                "--exact",
+                "run_step::children::tests::moved_group_child_fixture",
+                "--nocapture",
+            ],
+        );
+        cmd.env("RUPU_TEST_MOVED_GROUP_MARKER", &marker)
+            .env("RUPU_TEST_MOVED_GROUP_TARGET", parent_group.to_string());
+        let child = registry.spawn(&mut cmd).unwrap();
+        let leader = lock(&child.child).child.id().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let descendant = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                let fields: Vec<_> = text.split_whitespace().collect();
+                if fields.len() == 2 {
+                    if let (Ok(pid), Ok(group)) =
+                        (fields[0].parse::<u32>(), fields[1].parse::<i32>())
+                    {
+                        assert_eq!(group, parent_group);
+                        assert_ne!(group, leader as i32);
+                        break pid;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "child did not move its group");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let closing = Arc::clone(&registry);
+        tokio::task::spawn_blocking(move || closing.stop(Duration::from_millis(30)))
+            .await
+            .unwrap();
+        // Keep the guard in this future so a failing timeout also cleans up.
+        let output = tokio::time::timeout(Duration::from_secs(3), child.output())
+            .await
+            .expect("moved direct child survived original-group termination")
+            .unwrap();
+        assert!(!output.status.success());
         stopped(leader).await;
         stopped(descendant).await;
     }
