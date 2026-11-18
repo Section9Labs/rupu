@@ -11,6 +11,7 @@ A real isolated workflow running `/bin/sleep` returned `cancelled` from the CP c
 ## Change
 
 - Every command is spawned into its own process group and immediately enrolled in a process-local registry holding the actual unreaped `Child`, not a PID supplied by storage or a caller.
+- The registry lives in `rupu-tools::command_process` and is shared with Bash tools, so signal-exit cleanup reaches both execution paths. See `bash-owned-command-cancellation.md` for the Bash regression and crash-containment limits.
 - The spawn/admission lock prevents a command from slipping between the shutdown snapshot and fence. Once signal shutdown starts, new command admission fails.
 - Concurrent stdout/stderr reads retain the unreaped group leader until inherited output pipes close. This protects group identity even if the leader exits while a descendant retains its pipes.
 - The signal-exit thread sends TERM to owned groups, waits 250 ms, and sends KILL. Reaping is suspended during that grace period under the same per-child lock used to signal, so a recycled numeric PID is not used as authority. If a command changes its group, the directly owned child is still signalled.

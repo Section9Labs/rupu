@@ -358,9 +358,9 @@ fn stop_children_detached() -> Option<std::thread::JoinHandle<()>> {
     let spawned = std::thread::Builder::new()
         .name("rupu-stop-children".into())
         .spawn(|| {
-            // Command steps are not members of the agent launch ledger. Fence
-            // their process-local admission and stop their owned groups too.
-            rupu_orchestrator::run_step::stop_command_children(Duration::from_millis(250));
+            // Workflow commands and bash tools share process-local ownership;
+            // neither is in the agent launch ledger. Fence and stop both.
+            rupu_tools::command_process::stop(Duration::from_millis(250));
             rupu_launch::reaper::stop_live_children(
                 CHILD_STOP_GRACE,
                 "its parent process was stopped by a signal",
@@ -370,7 +370,7 @@ fn stop_children_detached() -> Option<std::thread::JoinHandle<()>> {
         // This function runs on an ordinary signal-management thread, not in
         // the async signal handler. Even if another thread cannot be created,
         // process-local command handles can still be stopped before re-raise.
-        rupu_orchestrator::run_step::stop_command_children(Duration::ZERO);
+        rupu_tools::command_process::stop(Duration::ZERO);
     }
     spawned.ok()
 }
