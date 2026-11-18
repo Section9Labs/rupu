@@ -5,6 +5,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--runtime', required=True)
 ap.add_argument('--name', required=True)
 ap.add_argument('--pilot-only', action='store_true')
+ap.add_argument('--normal-command-only', action='store_true')
 args = ap.parse_args()
 validate_name(args.name)
 root = pathlib.Path('/private/tmp/rupu-c18-controlled-' + args.name)
@@ -64,7 +65,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             event({'role': 'assistant'})
             if kind == 'tool':
                 command = '/bin/sleep 20 & printf "%s %s" "$$" "$!" > fixture-command-pids; ' + ('exit 0' if 'C18_TOOL_EXIT' in user else 'wait')
-                event({'tool_calls': [{'index': 0, 'id': 'call_c18_wait', 'type': 'function', 'function': {'name': 'bash', 'arguments': json.dumps({'command': command})}}, {'index': 1, 'id': 'call_c18_later', 'type': 'function', 'function': {'name': 'bash', 'arguments': json.dumps({'command': 'printf unexpected > fixture-later-must-not-exist'})}}]})
+                calls = [{'index': 0, 'id': 'call_c18_wait', 'type': 'function', 'function': {'name': 'bash', 'arguments': json.dumps({'command': command})}}]
+                if 'C18_TOOL_REDIRECT' in user:
+                    command = '/bin/sleep 20 >/dev/null 2>&1 & printf "%s %s" "$$" "$!" > fixture-command-pids; exit 0'
+                    calls[0]['function']['arguments'] = json.dumps({'command': command})
+                else:
+                    calls.append({'index': 1, 'id': 'call_c18_later', 'type': 'function', 'function': {'name': 'bash', 'arguments': json.dumps({'command': 'printf unexpected > fixture-later-must-not-exist'})}})
+                event({'tool_calls': calls})
                 event({}, 'tool_calls')
             elif kind == 'delay':
                 event({'content': 'Controlled response is waiting.'})
@@ -213,6 +220,18 @@ try:
     assert ids and min(ids) > last and (ids == sorted(set(ids)))
     cases.append({'name': 'stream_disconnect_reconnect', 'session_id': sid, 'run_id': rid, 'initial_id': last, 'resumed_events': len(ids), 'run': done['run'], 'events': rest})
     if not args.pilot_only:
+        sid, r = start_session('C18_TOOL_REDIRECT: Run a bounded shell that exits with a redirected background child.', ['bash'])
+        rid = r['active_run_id']
+        marker = project / 'fixture-command-pids'
+        wait_for(marker.exists)
+        pids = [int(x) for x in marker.read_text().split()]
+        done = wait_for(lambda: terminal(sid, rid))
+        assert done['run']['status'] == 'ok', done['run']
+        cases.append({'name': 'normal_completion_redirected_background_child', 'session_id': sid, 'run_id': rid, 'pids': pids, 'after_completion': [process(p) for p in pids], 'run': done['run']})
+        wait_for(lambda: all(stopped(p) for p in pids), 5)
+        cases[-1]['after_cleanup_wait'] = [process(p) for p in pids]
+        marker.unlink()
+    if not args.pilot_only and not args.normal_command_only:
         before = len(requests)
         sid, r = start_session('C18_DELAY: Keep the controlled response open until operator cancellation.')
         rid = r['active_run_id']
@@ -308,7 +327,7 @@ try:
     time.sleep(0.5)
     assert len(requests) == before_restart, 'CP restart unexpectedly invoked provider'
     cases.append({'name': 'cp_relaunch_preserves_sessions_without_provider_replay', 'sessions': restored, 'provider_requests_before': before_restart, 'provider_requests_after': len(requests)})
-    if not args.pilot_only:
+    if not args.pilot_only and not args.normal_command_only:
         crashed = next((x for x in cases if x['name'] == 'worker_crash_observation'))
         sid = crashed['session_id']
         status, value = api('/api/sessions/' + sid + '/send?host=local', {'prompt': 'C18_NORMAL: Recover this disposable session with one short response.', 'skills': []})
