@@ -228,6 +228,21 @@ impl PreparedProvider {
     }
 }
 
+/// Without an exact ownership handoff, assembly cannot reuse a managed run's
+/// identity. An entrypoint may explicitly publish an unowned entry only after
+/// acquiring that run's exclusive execution claim. Never clear evidence here.
+fn validate_unowned_run_entry(directory: &std::path::Path) -> std::io::Result<()> {
+    match crate::managed_execution::read_owner(directory) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "run identity is managed; an exact handoff or an exclusive unowned execution claim is required",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Resolve intentional existing aliases once, then create only the missing
 /// normal components without following links. The journal records the actual
 /// transcript directory, including project roots outside RUPU_HOME.
@@ -747,17 +762,11 @@ impl RunAssembler {
         let current =
             crate::managed_work::Context::current().map_err(AssembleError::ManagedAdmission)?;
         let Some(parent) = current else {
-            // A later external entry must not inherit an earlier managed
-            // sidecar merely because it reuses the same run identity.
+            // Assembly is not an exclusive execution claim. An external
+            // duplicate must not erase the incumbent's recorded provenance
+            // before a later run-store claim can reject that duplicate.
             let prior = self.ctx.global.join("runs").join(&spec.run_id);
-            if prior
-                .join(crate::managed_execution::FILE_NAME)
-                .try_exists()
-                .map_err(AssembleError::ManagedAdmission)?
-            {
-                crate::managed_execution::write_owner(&prior, None)
-                    .map_err(AssembleError::ManagedAdmission)?;
-            }
+            validate_unowned_run_entry(&prior).map_err(AssembleError::ManagedAdmission)?;
             return crate::managed_work::scope(None, self.assemble_inner(spec)).await;
         };
         let actual_global = self
@@ -1836,6 +1845,31 @@ mod cyber_config_tests {
 #[cfg(all(test, unix))]
 mod managed_agent_tests {
     use super::*;
+
+    #[test]
+    fn rejected_unowned_duplicate_preserves_incumbent_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = crate::managed_work::Context::activate(
+            temp.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        let mut admitted = context.begin("agent_run", "run_incumbent").unwrap();
+        let owner = admitted.stamp().clone();
+        admitted.set_running(Some(std::process::id())).unwrap();
+        drop(admitted);
+        let directory = temp.path().join("runs/run_incumbent");
+        crate::managed_execution::write_owner_within(temp.path(), &directory, Some(&owner))
+            .unwrap();
+        let sidecar = directory.join(crate::managed_execution::FILE_NAME);
+        let before = std::fs::read(&sidecar).unwrap();
+        assert_eq!(
+            validate_unowned_run_entry(&directory).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(sidecar).unwrap(), before);
+        assert_eq!(context.snapshot(100).unwrap().total_unresolved, 1);
+    }
 
     #[tokio::test]
     async fn exact_managed_cancel_pauses_only_the_target_and_drop_is_not_completion() {
