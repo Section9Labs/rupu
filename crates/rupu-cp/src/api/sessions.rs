@@ -3032,7 +3032,7 @@ mod settings_tests {
         )
         .unwrap();
         let project_config = project.join(".rupu/config.toml");
-        std::fs::write(&project_config, "[providers.review]\nkind='openai-codex'\n").unwrap();
+        std::fs::write(&project_config, "[providers.review]\nkind='openai_codex'\n").unwrap();
         let dir = tmp.path().join("sessions/ses_account");
         std::fs::create_dir_all(&dir).unwrap();
         let record = serde_json::json!({"session_id":"ses_account","provider_name":"review","model":"gpt-6.1-sol","status":"idle","workspace_path":project,"project_root":project,"launch_dir":project,"message_history":[{"text":"retained"}]});
