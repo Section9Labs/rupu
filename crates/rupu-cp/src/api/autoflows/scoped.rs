@@ -26,6 +26,7 @@ pub(super) struct Selected {
     raw: String,
     slug: String,
     scope_id: Option<String>,
+    registered_project_root: Option<PathBuf>,
 }
 
 fn selected(s: &AppState, slug: &str, q: &QueryParams) -> ApiResult<Selected> {
@@ -53,6 +54,9 @@ fn selected(s: &AppState, slug: &str, q: &QueryParams) -> ApiResult<Selected> {
     } else {
         "global"
     };
+    let registered_project_root = (kind == ScopeKind::Project)
+        .then(|| dir.parent().and_then(|p| p.parent()).map(PathBuf::from))
+        .flatten();
     let project = if kind == ScopeKind::Project {
         let root = dir
             .parent()
@@ -144,11 +148,12 @@ fn selected(s: &AppState, slug: &str, q: &QueryParams) -> ApiResult<Selected> {
         raw,
         slug: slug.into(),
         scope_id: q.scope_id.clone(),
+        registered_project_root,
     })
 }
 
 fn identity(sel: &Selected) -> serde_json::Value {
-    serde_json::json!({"slug":sel.slug,"name":sel.item.name,"scope_kind":sel.pin.scope,"scope_id":sel.scope_id,"revision":sel.pin.revision,"source_path":sel.pin.path})
+    serde_json::json!({"slug":sel.slug,"name":sel.item.name,"scope_kind":sel.pin.scope,"scope_id":sel.scope_id,"revision":sel.pin.revision,"source_path":sel.pin.path,"registered_project_root":sel.registered_project_root})
 }
 
 pub(super) fn show(s: &AppState, slug: &str, q: &QueryParams) -> ApiResult<serde_json::Value> {
