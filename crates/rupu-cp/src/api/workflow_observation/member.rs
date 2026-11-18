@@ -17,6 +17,7 @@ pub(super) struct Selector {
     pub step_id: Option<String>,
     pub position: usize,
     pub record_id: String,
+    pub expected_child_run_id: Option<String>,
 }
 /// Only deserialize after the bridge's MAC/instance/expiry checks. Never a public
 /// request body or a caller-supplied source of filesystem authority.
@@ -55,10 +56,11 @@ impl Authority {
     pub(super) fn leaf_path(&self) -> &str {
         self.ancestry.last().map_or(&self.path, |h| &h.path)
     }
-
 }
 #[path = "member_descendants.rs"]
 mod descendant_proof;
+#[path = "member_legacy.rs"]
+mod legacy;
 pub(super) fn descendant(
     s: &AppState,
     root: &Authority,
@@ -107,6 +109,9 @@ pub(super) fn initial_with_cancel(
         || q.position > 100_000
         || q.snapshot.len() > 64
         || q.record_id.len() > 128
+        || q.expected_child_run_id
+            .as_ref()
+            .is_some_and(|v| v.len() > 128 || v.is_empty())
         || q.parent.as_ref().is_some_and(|p| p.len() > 40)
     {
         return Err(ApiError::bad_request("invalid captured member selector"));
@@ -163,6 +168,11 @@ pub(super) fn initial_with_cancel(
         .get("sub_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
+    let legacy_child = if q.expected_child_run_id.is_some() {
+        Some(legacy::child(&c, id, q, value, cancel)?)
+    } else {
+        None
+    };
     let run_key = match q.section.as_str() {
         "results" | "checkpoints" => "run_id",
         "attempts" => "agent_run_id",
@@ -188,6 +198,7 @@ pub(super) fn initial_with_cancel(
             step = Some(string(&parent["value"], "step_id", 1024)?);
             "run_id"
         }
+        "events" if legacy_child.is_some() => "",
         "events" if value["type"] == "agent_started" && value["run_id"] == id => "agent_run_id",
         _ => {
             return Err(ApiError::not_available(
@@ -200,7 +211,10 @@ pub(super) fn initial_with_cancel(
             "remote member proof requires its owning host",
         ));
     }
-    let child = string(value, run_key, 128)?;
+    let child = match legacy_child {
+        Some(child) => child,
+        None => string(value, run_key, 128)?,
+    };
     if child == id {
         return Err(ApiError::conflict(
             "member child cannot equal workflow root",
@@ -218,7 +232,7 @@ pub(super) fn initial_with_cancel(
         &step,
         unit,
         sub_id,
-        matches!(q.section.as_str(), "items" | "events"),
+        matches!(q.section.as_str(), "items" | "events") && q.expected_child_run_id.is_none(),
         cancel,
     )?;
     let run = &c.header["run"];

@@ -153,6 +153,8 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             #[cfg(unix)]
             features.push(super::workflow_observation::LATEST_PAGE_FEATURE.to_string());
             #[cfg(unix)]
+            features.push(super::workflow_observation::LEGACY_TRANSCRIPT_FEATURE.to_string());
+            #[cfg(unix)]
             features.push(super::workflow_observation::DESCENDANT_FEATURE.to_string());
             #[cfg(unix)]
             features.push(super::agents::source::FEATURE.to_string());

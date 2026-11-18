@@ -15,6 +15,7 @@ pub(super) struct TranscriptQuery {
     step_id: Option<String>,
     position: Option<usize>,
     record_id: Option<String>,
+    expected_child_run_id: Option<String>,
 }
 pub(super) async fn get(
     State(s): State<AppState>,
@@ -35,6 +36,7 @@ pub(super) async fn get(
             || q.step_id.is_some()
             || q.position.is_some()
             || q.record_id.is_some()
+            || q.expected_child_run_id.is_some()
         {
             return Err(ApiError::bad_request(
                 "cursor and initial member selectors are mutually exclusive",
@@ -53,6 +55,7 @@ pub(super) async fn get(
             step_id: q.step_id,
             position: q.position.ok_or_else(required)?,
             record_id: q.record_id.ok_or_else(required)?,
+            expected_child_run_id: q.expected_child_run_id,
         })
     };
     let permit = s
