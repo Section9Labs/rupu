@@ -3,7 +3,10 @@
 //! entry, so a later external resume cannot borrow an earlier managed stamp.
 use crate::managed_work::OwnerStamp;
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 pub const FILE_NAME: &str = "managed-execution.json";
 const SCHEMA: &str = "rupu.managed_execution.v1";
@@ -258,12 +261,28 @@ pub fn prepare_storage_directory(dir: &Path) -> io::Result<()> {
 struct Record {
     schema: String,
     owner: Option<OwnerStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript_path: Option<PathBuf>,
+}
+
+/// Exact execution provenance. A legacy sidecar can carry an owner without a
+/// transcript binding; consumers must not infer one from inherited roots or IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionBinding {
+    pub owner: Option<OwnerStamp>,
+    pub transcript_path: Option<PathBuf>,
 }
 
 /// Read only a bounded, ordinary, single-link sidecar without following links.
 /// This returns provenance; callers must compare it with the private journal.
 #[cfg(unix)]
 pub fn read_owner(dir: &Path) -> io::Result<Option<OwnerStamp>> {
+    read_binding(dir).map(|binding| binding.owner)
+}
+
+/// Read the owner and its optional exact transcript as one atomic sidecar.
+#[cfg(unix)]
+pub fn read_binding(dir: &Path) -> io::Result<ExecutionBinding> {
     use rustix::fs::{openat, Mode, OFlags};
     use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
     let root = crate::retention_lease::open_directory(dir)?;
@@ -296,23 +315,110 @@ pub fn read_owner(dir: &Path) -> io::Result<Option<OwnerStamp>> {
             "unsupported managed execution schema",
         ));
     }
-    Ok(record.owner)
+    if let Some(path) = &record.transcript_path {
+        validate_transcript_path(path)?;
+        if record
+            .owner
+            .as_ref()
+            .is_none_or(|owner| owner.kind != "agent_run")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "transcript binding requires an exact agent owner",
+            ));
+        }
+    }
+    Ok(ExecutionBinding {
+        owner: record.owner,
+        transcript_path: record.transcript_path,
+    })
+}
+
+fn validate_transcript_path(path: &Path) -> io::Result<()> {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path.as_os_str().len() > 4096
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid exact agent transcript path",
+        ));
+    }
+    Ok(())
+}
+
+/// Publish the actual transcript selected by assembly, using the locked private
+/// admission receipt as authority. No filename or location is inferred from IDs.
+#[cfg(unix)]
+pub fn write_agent_owner(
+    dir: &Path,
+    admission: &mut crate::managed_work::OwnerGuard,
+    transcript_path: &Path,
+) -> io::Result<()> {
+    let context = admission.context();
+    if admission.stamp().kind != "agent_run"
+        || dir.file_name().and_then(|name| name.to_str()) != Some(admission.stamp().target.as_str())
+        || dir
+            != context
+                .global_dir
+                .join("runs")
+                .join(&admission.stamp().target)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "agent sidecar does not match its admitted execution",
+        ));
+    }
+    validate_transcript_path(transcript_path)?;
+    let parent = transcript_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "transcript parent missing"))?;
+    let canonical_parent = parent.canonicalize()?;
+    // Require the already resolved location; don't bind an alias that can later
+    // redirect lookup into a different project with the same run ID.
+    if parent != canonical_parent {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "agent transcript parent must be canonical",
+        ));
+    }
+    admission.record_storage_root("transcripts", &canonical_parent)?;
+    write_record(
+        dir,
+        &Record {
+            schema: SCHEMA.to_owned(),
+            owner: Some(admission.stamp().clone()),
+            transcript_path: Some(transcript_path.to_path_buf()),
+        },
+    )
 }
 
 /// Persist the stamp returned by a successful managed admission before publishing
 /// the execution's running record. The caller must not supply an inferred owner.
 #[cfg(unix)]
 pub fn write_owner(dir: &Path, owner: Option<&OwnerStamp>) -> io::Result<()> {
+    write_record(
+        dir,
+        &Record {
+            schema: SCHEMA.to_owned(),
+            owner: owner.cloned(),
+            transcript_path: None,
+        },
+    )
+}
+
+#[cfg(unix)]
+fn write_record(dir: &Path, record: &Record) -> io::Result<()> {
     use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
     use std::{fs::File, io::Write};
     // Executions already create their normal run directory. Refuse a missing
     // or symlinked directory rather than creating an ambiguous ownership root.
     let root = crate::retention_lease::open_directory(dir)?;
-    let record = Record {
-        schema: SCHEMA.to_owned(),
-        owner: owner.cloned(),
-    };
-    let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -340,6 +446,25 @@ pub fn write_owner(dir: &Path, owner: Option<&OwnerStamp>) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
+pub fn read_binding(_: &Path) -> io::Result<ExecutionBinding> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "managed execution ownership requires Unix",
+    ))
+}
+#[cfg(not(unix))]
+pub fn write_agent_owner(
+    _: &Path,
+    _: &mut crate::managed_work::OwnerGuard,
+    _: &Path,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "managed execution ownership requires Unix",
+    ))
+}
+
+#[cfg(not(unix))]
 pub fn read_owner(_: &Path) -> io::Result<Option<OwnerStamp>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -361,6 +486,96 @@ pub fn write_owner(_: &Path, owner: Option<&OwnerStamp>) -> io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_agent_binding_does_not_infer_an_inherited_transcript_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = crate::managed_work::Context::activate(
+            temp.path(),
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap();
+        let first = context.global_dir.join("project-a/transcripts");
+        let second = context.global_dir.join("project-b/transcripts");
+        ensure_directory(&context.global_dir, &first).unwrap();
+        ensure_directory(&context.global_dir, &second).unwrap();
+        let mut parent = context.begin("workflow_run", "workflow_one").unwrap();
+        parent.record_storage_root("transcripts", &second).unwrap();
+        parent.set_running(Some(std::process::id())).unwrap();
+        let parent_context = parent.context();
+        drop(parent);
+        let mut agent = parent_context.begin("agent_run", "run_shared").unwrap();
+        let owner = agent.stamp().clone();
+        let directory = context.global_dir.join("runs/run_shared");
+        ensure_directory(&context.global_dir, &directory).unwrap();
+        let actual = first.join("lead-round-3.jsonl");
+        write_agent_owner(&directory, &mut agent, &actual).unwrap();
+        drop(agent);
+        let binding = read_binding(&directory).unwrap();
+        assert_eq!(binding.owner, Some(owner.clone()));
+        assert_eq!(binding.transcript_path.as_deref(), Some(actual.as_path()));
+        assert_ne!(
+            binding.transcript_path,
+            Some(second.join("run_shared.jsonl"))
+        );
+        assert_eq!(read_owner(&directory).unwrap(), Some(owner.clone()));
+        let record = context.intent_record(&owner.intent_id).unwrap();
+        assert!(record
+            .storage_roots
+            .iter()
+            .any(|root| root.kind == "transcripts" && root.path == first));
+        assert!(record
+            .storage_roots
+            .iter()
+            .any(|root| root.kind == "transcripts" && root.path == second));
+    }
+
+    #[test]
+    fn mismatched_agent_execution_cannot_replace_a_sidecar() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = crate::managed_work::Context::activate(
+            temp.path(),
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap();
+        let mut agent = context.begin("agent_run", "run_one").unwrap();
+        let other = context.global_dir.join("runs/run_other");
+        ensure_directory(&context.global_dir, &other).unwrap();
+        write_owner(&other, None).unwrap();
+        let before = std::fs::read(other.join(FILE_NAME)).unwrap();
+        let transcript = context.global_dir.join("run_one.jsonl");
+        assert_eq!(
+            write_agent_owner(&other, &mut agent, &transcript)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(other.join(FILE_NAME)).unwrap(), before);
+        assert!(read_binding(&other).unwrap().transcript_path.is_none());
+    }
+
+    #[test]
+    fn transcript_binding_requires_agent_owner_and_absolute_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let invalid = serde_json::json!({"schema": SCHEMA, "owner": null, "transcript_path": canonical.join("run.jsonl")});
+        std::fs::write(
+            canonical.join(FILE_NAME),
+            serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+        assert!(read_binding(&canonical).is_err());
+        assert!(validate_transcript_path(Path::new("relative/run.jsonl")).is_err());
+        assert!(validate_transcript_path(&canonical.join("../run.jsonl")).is_err());
+        write_owner(&canonical, None).unwrap();
+        assert_eq!(
+            read_binding(&canonical).unwrap(),
+            ExecutionBinding {
+                owner: None,
+                transcript_path: None
+            }
+        );
+    }
     #[test]
     fn explicit_unowned_entry_is_distinct_from_missing_legacy_record() {
         let dir = tempfile::tempdir().unwrap();

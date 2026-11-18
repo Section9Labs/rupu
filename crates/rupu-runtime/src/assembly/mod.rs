@@ -926,7 +926,18 @@ impl RunAssembler {
                 admitted.record_storage_root("transcripts", &transcript_root)?;
                 admitted.record_storage_root("execution", &owner_path)?;
                 admitted.record_storage_root("runs", &parent.global_dir.join("runs"))?;
-                crate::managed_execution::write_owner(&owner_path, Some(admitted.stamp()))?;
+                let transcript_name = spec.transcript_path.file_name().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "transcript filename missing",
+                    )
+                })?;
+                let bound_transcript = transcript_root.join(transcript_name);
+                crate::managed_execution::write_agent_owner(
+                    &owner_path,
+                    &mut admitted,
+                    &bound_transcript,
+                )?;
                 admitted.set_running(Some(std::process::id()))?;
                 Ok(lease)
             })();
