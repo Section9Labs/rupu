@@ -15,7 +15,8 @@ use axum::{
 use rupu_runtime::managed_work::{Context, OwnerStamp, Snapshot};
 use serde::{Deserialize, Serialize};
 
-use super::managed_drain_observation::{self as observation, Observation};
+use super::managed_drain_observation::Observation;
+use super::managed_drain_scan::{Cache, Phase};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -75,11 +76,21 @@ struct DrainView {
     scope: &'static str,
     inventory: Snapshot,
     observation: Observation,
+    qualification: QualificationProgress,
     actions: Vec<IntentAction>,
     /// No client may turn an empty *journal page* into permission to stop.
     safe_to_stop: bool,
     producer_coverage_complete: bool,
     uncovered_producers: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct QualificationProgress {
+    phase: Phase,
+    processed_items: usize,
+    pending_items: usize,
+    validated_items: usize,
+    receipt: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -105,7 +116,11 @@ fn cancellation_mode(kind: &str) -> &'static str {
 // Keep these limitations explicit until each producer and its cancellation
 // boundary has independent acceptance evidence. No full-drain host capability
 // is published while this list is nonempty.
-const UNCOVERED_PRODUCERS: &[&str] = &["tool_subprocess_context", "managed_remote_dispatch"];
+const UNCOVERED_PRODUCERS: &[&str] = &[
+    "supervised_command_lifetime",
+    "exclusive_agent_execution",
+    "local_scope_inventory",
+];
 
 fn context(state: &AppState, host: Option<&str>) -> ApiResult<Context> {
     if !matches!(host, None | Some("local")) {
@@ -139,8 +154,21 @@ fn io_error(error: std::io::Error) -> ApiError {
     }
 }
 
-fn view(context: &Context, inventory: Snapshot) -> DrainView {
-    let observation = observation::observe(&context.global_dir, &inventory);
+fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
+    let qualified = cache.advance(context, &inventory);
+    let qualification = QualificationProgress {
+        phase: qualified.phase,
+        processed_items: qualified.processed_items,
+        pending_items: qualified.pending_items,
+        validated_items: qualified.validated_items,
+        receipt: qualified.receipt.clone(),
+    };
+    let observation = qualified.observation;
+    let safe_to_stop = stop_inventory_ready(&inventory)
+        && qualified.phase == Phase::Complete
+        && observation.complete
+        && observation.blockers.is_empty()
+        && qualified.receipt.is_some();
     let actions = inventory
         .entries
         .iter()
@@ -151,14 +179,24 @@ fn view(context: &Context, inventory: Snapshot) -> DrainView {
         .collect();
     DrainView {
         schema: "rupu.managed_drain.v1",
-        scope: "recorded_managed_work",
+        scope: "recorded_local_managed_work",
         inventory,
         observation,
+        qualification,
         actions,
-        safe_to_stop: false,
+        safe_to_stop,
         producer_coverage_complete: UNCOVERED_PRODUCERS.is_empty(),
         uncovered_producers: UNCOVERED_PRODUCERS,
     }
+}
+
+fn stop_inventory_ready(inventory: &Snapshot) -> bool {
+    UNCOVERED_PRODUCERS.is_empty()
+        && inventory.fenced
+        && inventory.complete
+        && !inventory.truncated
+        && inventory.total_unresolved == 0
+        && inventory.entries.is_empty()
 }
 
 fn current_snapshot(context: &Context, limit: usize) -> ApiResult<Snapshot> {
@@ -183,9 +221,10 @@ async fn status(
     if !(1..=1000).contains(&limit) {
         return Err(ApiError::bad_request("limit must be between 1 and 1000"));
     }
+    let cache = state.managed_drain_scan.clone();
     crate::api::runs::blocking(move || {
         let inventory = current_snapshot(&context, limit)?;
-        Ok(Json(view(&context, inventory)))
+        Ok(Json(view(&context, inventory, &cache)))
     })
     .await
 }
@@ -236,11 +275,12 @@ async fn fence(
     super::config::require_writable_to(&state, "fencing managed work")?;
     let context = context(&state, query.host.as_deref())?;
     body.binding.check(&context)?;
+    let cache = state.managed_drain_scan.clone();
     crate::api::runs::blocking(move || {
         let inventory = context
             .fence_if_revision(body.expected_revision)
             .map_err(io_error)?;
-        Ok(Json(view(&context, inventory)))
+        Ok(Json(view(&context, inventory, &cache)))
     })
     .await
 }
@@ -266,10 +306,15 @@ async fn stop(
     let shutdown = state.managed_shutdown.clone().ok_or_else(|| {
         ApiError::not_available("this runtime has no process-local shutdown authority")
     })?;
+    let cache = state.managed_drain_scan.clone();
     super::runs::blocking(move || {
         context.with_fenced_revision(body.expected_revision, |snapshot| {
-            let reviewed = view(&context, snapshot.clone());
-            if !reviewed.safe_to_stop {
+            // The cross-process journal lock is held here. Only inspect the
+            // already-qualified cache; advancing it would reopen the journal
+            // while holding its lease and could deadlock or lose the proof.
+            if !stop_inventory_ready(snapshot)
+                || cache.completed_receipt(&context, snapshot).is_none()
+            {
                 return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
                     "managed work has not been completely and authoritatively observed as drained"));
             }

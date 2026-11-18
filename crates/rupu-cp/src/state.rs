@@ -16,6 +16,8 @@ pub struct AppState {
     /// authenticated managed bootstrap. Never a saved PID or remote signal.
     pub(crate) managed_shutdown: Option<tokio_util::sync::CancellationToken>,
     #[cfg(unix)]
+    pub(crate) managed_drain_scan: Arc<crate::api::managed_drain_scan::Cache>,
+    #[cfg(unix)]
     pub workflow_observations: Arc<crate::api::workflow_observation::Cache>,
     pub review_pages: Arc<crate::api::review_pages::Cache>,
     /// Bounded immutable, read-time Agentiflow observations.
@@ -180,6 +182,8 @@ impl AppState {
             managed_runtime: None,
             managed_work: None,
             managed_shutdown: None,
+            #[cfg(unix)]
+            managed_drain_scan: Arc::new(Default::default()),
             global_dir,
             workspace_dir,
             run_store,
