@@ -393,7 +393,7 @@ mod tests {
             assert!(spawn_detached(sh("exit 0", control.clone())).is_err());
             let mut original = context.begin("workflow_run", "run_owned").unwrap();
             let original_id = original.stamp().intent_id.clone();
-            let run_dir = dir.path().join("runs").join("run_owned");
+            let run_dir = context.global_dir.join("runs").join("run_owned");
             std::fs::create_dir_all(&run_dir).unwrap();
             crate::managed_execution::write_owner(&run_dir, Some(original.stamp())).unwrap();
             original.terminal("process_exited").unwrap();
