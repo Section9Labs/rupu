@@ -21,6 +21,7 @@ pub mod issue_reader;
 pub mod forge_writer;
 pub mod forge_write_store;
 pub mod launcher;
+pub mod managed_runtime;
 pub mod mcp;
 pub mod model_catalog;
 pub mod netflow_index;
@@ -410,7 +411,15 @@ async fn serve_on_with_presentation(
     }
     let open_browser = opts.open_browser;
     let show_links = launch_id.is_none();
-    let app_state = build_state(&opts);
+    let mut app_state = build_state(&opts);
+    if let Some(value) = &launch_id {
+        app_state.managed_runtime = Some(
+            managed_runtime::ManagedProcessIdentity::from_launch_id(
+                value.to_str().context("invalid managed launch identity")?,
+            )
+            .map_err(anyhow::Error::msg)?,
+        );
+    }
     spawn_prewarm(&app_state);
 
     let token = opts.token.clone();
