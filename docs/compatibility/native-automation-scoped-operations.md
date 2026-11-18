@@ -20,3 +20,16 @@ Capability: `agentiflow.project_create.v1` on Unix hosts. `POST /api/agentiflow-
 ## Verification scope
 
 Scoped unit/router regressions cover exact selected reads, distinct slug/name, disabled-source reading, no layer fallback, revision refusal, escaping source paths, read-only preview, one pinned launch request, source edits, project creation and no-clobber behavior. CLI argv checks cover source-pin propagation. These tests do not fetch a real issue, execute a provider turn, prove real cycle completion, or qualify native UI rendering. Parent integration owns native build and current-binary capture acceptance.
+
+
+### Recorded validation — 2026-11-18
+
+At implementation commit `320950b822ad0100af121fe0ad2daee0be61faff` (tree `f5007451af63b9df4483784b0f5ff6e0835f7920`), all 41 focused tests passed:
+
+- `cargo test -p rupu-cp --no-default-features --lib api::autoflows --offline -j 2` — 31 passed. Includes the real Axum route contract with disposable local definitions and a recording launch adapter; it does not spawn a cycle.
+- `cargo test -p rupu-cp --no-default-features --lib api::agentiflow_defs::project_create --offline -j 2` — 8 passed, including exact-owner HTTP creation, read-only/remote refusal, concurrent publication and symlink guards.
+- `cargo test -p rupu-cp -p rupu-autoflow --no-default-features --lib scoped::tests::pin_ --offline -j 2` — 2 source-pin tests passed. Including CP keeps dependency feature unification identical to the preceding build.
+
+Evidence is retained locally at `/private/tmp/rupu-c18-automation-focused.log`, `/private/tmp/rupu-c18-project-create-tests.log`, and `/private/tmp/rupu-c18-sourcepin-tests.log`. The cache is `/private/tmp/rupu-c18-automation-cached-target`. An earlier overly broad API test run was interrupted and is not an all-suite pass. The final focused rerun includes a correction to a macOS path-alias test expectation. The linker warned that the large CP test binary's unwind section exceeded its compact-offset limit; compilation and focused tests completed successfully.
+
+Combined CLI parser/spawn-adapter checks, combined-backend validation, and native UI/runtime acceptance remain with the integration lane. No external issue was fetched, no provider run was started, and no installed service or application was changed by this lane.
