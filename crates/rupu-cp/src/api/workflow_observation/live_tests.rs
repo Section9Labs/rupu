@@ -669,3 +669,68 @@ async fn public_descendant_routes_share_admission_and_reject_unknown_inputs() {
     assert_eq!(request(&s, &base).await.0, StatusCode::TOO_MANY_REQUESTS);
     drop(permit);
 }
+
+#[test]
+fn typed_event_access_requires_exact_persisted_unit_attempt_and_refuses_remote() {
+    let (_tmp, s, transcript, mut q) = member_fixture();
+    let dir = s.run_store.root.join(ID);
+    fs::write(
+        dir.join("events.jsonl"),
+        lines(&[json!({
+            "type":"agent_started", "run_id":ID, "step_id":"same-step",
+            "unit_index":1, "agent":"reader", "agent_run_id":"run_agent",
+            "transcript_path":transcript
+        })]),
+    )
+    .unwrap();
+    q.section = "events".into();
+    q.step_id = None;
+    q.record_id = "event:0".into();
+    for (host, unit, child, path, accepted) in [
+        (None, 1, "run_agent", transcript.clone(), true),
+        (Some("remote-1"), 1, "run_agent", transcript.clone(), false),
+        (None, 0, "run_agent", transcript.clone(), false),
+        (None, 1, "run_other", transcript.clone(), false),
+        (
+            None,
+            1,
+            "run_agent",
+            transcript.with_file_name("other.jsonl"),
+            false,
+        ),
+    ] {
+        let attempts = dir.join("attempts.jsonl");
+        if attempts.exists() {
+            fs::remove_file(&attempts).unwrap();
+        }
+        s.run_store
+            .append_attempt(
+                ID,
+                &rupu_orchestrator::runs::AttemptRecord {
+                    v: 1,
+                    step_id: "same-step".into(),
+                    unit_index: Some(unit),
+                    sub_id: Some("listener".into()),
+                    agent_run_id: child.into(),
+                    transcript_path: path,
+                    host: host.map(str::to_string),
+                    continued_from: None,
+                    started_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let c = capture::capture_window(&s, ID, WS, Window::Latest).unwrap();
+        q.snapshot = c.token.clone();
+        s.workflow_observations.snapshots.lock().unwrap().clear();
+        s.workflow_observations
+            .snapshots
+            .lock()
+            .unwrap()
+            .push(Arc::new(c));
+        assert_eq!(
+            member::initial(&s, ID, WS, &q).is_ok(),
+            accepted,
+            "host={host:?} unit={unit} child={child}"
+        );
+    }
+}
