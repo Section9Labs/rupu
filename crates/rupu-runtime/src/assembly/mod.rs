@@ -928,9 +928,11 @@ impl RunAssembler {
         match result {
             Ok(mut assembled) => {
                 assembled.execution_lease = lease;
-                // This exact admitted run owns its cancellation token. Parent
-                // Stop reaches the child; cancelling the child never stops its
-                // parent. Workflow pause remains a separate boundary request.
+                // This exact admitted run owns its cancellation token. An
+                // existing session Stop reaches this run; cancelling this run
+                // never cancels that source token. Descendant drain uses each
+                // admitted run's durable ancestry watch, not implicit token
+                // propagation. Workflow pause remains a separate request.
                 let cancel = assembled
                     .opts
                     .tool_context
