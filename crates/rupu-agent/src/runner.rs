@@ -555,6 +555,12 @@ async fn compact_context(
     writer: &mut JsonlWriter,
     last_input_tokens: u32,
 ) -> bool {
+    // A summarizer only produces a proposed replacement. Dropping its
+    // request is safe: history is committed only after a complete response.
+    let cancel = opts.tool_context.services.active_run_cancel.clone();
+    if is_paused(&cancel) {
+        return false;
+    }
     // The same threshold that triggers proactive compaction (headroom rule
     // included); `None` = input limit unknown, so nothing to size against.
     let Some(threshold) = opts.limits.compact_threshold() else {
@@ -585,15 +591,13 @@ async fn compact_context(
         "(no backup path)".to_string()
     };
 
-    match compact_messages(
-        messages,
-        opts.provider.as_mut(),
-        &opts.model,
-        threshold,
-        last_input_tokens,
-    )
-    .await
-    {
+    let proposed = tokio::select! {
+        biased;
+        _ = wait_pause(&cancel) => return false,
+        result = compact_messages(messages, opts.provider.as_mut(), &opts.model,
+            threshold, last_input_tokens) => result,
+    };
+    match proposed {
         Ok(Some(outcome)) => {
             let middle_len = outcome.summarized_messages;
             record_compaction_usage(opts, writer, &outcome.usage);

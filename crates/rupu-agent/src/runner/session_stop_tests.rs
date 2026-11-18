@@ -212,3 +212,64 @@ async fn session_stop_awaiting_approval_pairs_call_without_dispatch() {
     assert!(result.final_messages.iter().flat_map(|message| &message.content).any(|block|
         matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == "waiting_call")));
 }
+
+#[tokio::test]
+async fn session_stop_during_compaction_preserves_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join("run.jsonl");
+    let cancel = CancellationToken::new();
+    let mut opts = super::pause_tests::opts_for(
+        Box::new(MockProvider::new(vec![ScriptedTurn::Slow {
+            ms: 20_000,
+            turn: Box::new(ScriptedTurn::Panic(
+                "cancelled summary must not finish".into(),
+            )),
+        }])),
+        None,
+        tmp.path(),
+        transcript.clone(),
+        Vec::new(),
+        "compaction fixture",
+    );
+    opts.limits = rupu_providers::model_limits::ModelLimits::unknown()
+        .with_input(1_000_000)
+        .with_percent(75);
+    opts.tool_context.services.active_run_cancel = Some(cancel.clone());
+    let mut run = Run::new(opts);
+    let mut messages = vec![
+        Message::user("task"),
+        Message::assistant("step one"),
+        Message::user("result one"),
+        Message::assistant("step two"),
+    ];
+    let before = serde_json::to_value(&messages).unwrap();
+    let mut writer = JsonlWriter::create(&transcript).unwrap();
+    let request = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let compacted = tokio::time::timeout(
+        Duration::from_secs(2),
+        compact_context(
+            &mut messages,
+            &mut run,
+            "run_fixture",
+            1,
+            &mut writer,
+            800_000,
+        ),
+    )
+    .await
+    .unwrap();
+    request.await.unwrap();
+    writer.flush().unwrap();
+    assert!(!compacted);
+    assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+    assert!(!std::fs::read_to_string(transcript)
+        .unwrap()
+        .lines()
+        .any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::Compaction { .. }
+        )));
+}
