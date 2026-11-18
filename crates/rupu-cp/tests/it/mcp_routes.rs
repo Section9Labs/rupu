@@ -280,6 +280,10 @@ fn every_route_is_a_tool_or_listed() {
 #[test]
 fn excluded_is_exactly_the_spec_list() {
     let spec: BTreeSet<(&str, &str)> = [
+        ("GET", "/api/autoflows/:name/preview"),
+        ("PUT", "/api/autoflows/:name"),
+        ("GET", "/api/coverage/:target/observation"),
+        ("GET", "/api/sessions/:id/context"),
         ("GET", "/api/scm/rules/snapshot"),
         ("PUT", "/api/scm/rules/snapshot"),
         ("GET", "/api/runs/:id/board/operator"),
