@@ -198,7 +198,7 @@ async fn http_create_preserves_exact_scope_and_rejects_remote_and_readonly() {
         .oneshot(request("?scope_kind=project&scope_id=ws_project"))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     assert!(!project.join(".rupu").exists());
     let s = s.with_launcher(Some(std::sync::Arc::new(NoopLauncher)));
     let response = routes()
