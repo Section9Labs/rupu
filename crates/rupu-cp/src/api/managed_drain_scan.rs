@@ -1782,11 +1782,13 @@ mod tests {
                 &directory.join("managed-execution.json"),
                 json!({"schema":"rupu.managed_execution.v1","owner":agent.stamp()}),
             );
-            let child = agent.context().begin(child_kind, "run_child").unwrap();
+            let agent_owner = agent.stamp().clone();
+            let child_context = agent.context();
+            drop(agent);
+            let child = child_context.begin(child_kind, "run_child").unwrap();
             let child_owner = child.stamp().clone();
             drop(child);
-            agent.terminal("cancelled").unwrap();
-            drop(agent);
+            context.finish(&agent_owner, "cancelled").unwrap();
             let snapshot = context.fence().unwrap();
             assert!(snapshot
                 .entries
@@ -1867,9 +1869,11 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let mut parent = context.begin("workflow_run", "run_parent").unwrap();
         parent.record_storage_root("transcripts", &other).unwrap();
-        sidecar_agent_fixture(&parent.context(), "agent_run", "execution_returned", true);
-        parent.terminal("execution_returned").unwrap();
+        let parent_owner = parent.stamp().clone();
+        let child_context = parent.context();
         drop(parent);
+        sidecar_agent_fixture(&child_context, "agent_run", "execution_returned", true);
+        context.finish(&parent_owner, "execution_returned").unwrap();
         write(
             &other.join("run_assembled.meta.json"),
             json!({"run_id":"run_assembled"}),
