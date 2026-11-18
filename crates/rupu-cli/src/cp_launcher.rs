@@ -32,6 +32,10 @@ fn spawn_spec(
 
 #[async_trait::async_trait]
 impl RunLauncher for SubprocessLauncher {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     async fn launch(&self, req: LaunchRequest) -> Result<String, LaunchError> {
         let run_id = format!("run_{}", ulid::Ulid::new());
         spawn_detached(spawn_spec(&self.exe, &req, &run_id)?)

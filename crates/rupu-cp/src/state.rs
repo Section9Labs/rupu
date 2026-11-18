@@ -138,6 +138,70 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Installed work producers that cannot attest to durable managed
+    /// admission. Optional absent ports cannot launch work and are omitted;
+    /// the writable workflow launcher is required for a drain-ready runtime.
+    pub(crate) fn uncovered_managed_producers(&self) -> Vec<&'static str> {
+        let mut uncovered = Vec::new();
+        match &self.launcher {
+            None => uncovered.push("writable_launch_runtime"),
+            Some(port) if !port.supports_managed_admission() => uncovered.push("workflow_launcher"),
+            Some(_) => (),
+        }
+        if self
+            .session_sender
+            .as_ref()
+            .is_some_and(|p| !p.supports_managed_admission())
+        {
+            uncovered.push("session_sender");
+        }
+        if self
+            .session_starter
+            .as_ref()
+            .is_some_and(|p| !p.supports_managed_admission())
+        {
+            uncovered.push("session_starter");
+        }
+        if self
+            .agent_launcher
+            .as_ref()
+            .is_some_and(|p| !p.independently_admits_managed_execution())
+        {
+            uncovered.push("agent_launcher");
+        }
+        if self
+            .agentiflow_launcher
+            .as_ref()
+            .is_some_and(|p| !p.supports_managed_admission())
+        {
+            uncovered.push("agentiflow_launcher");
+        }
+        if self
+            .generator
+            .as_ref()
+            .is_some_and(|p| !p.supports_managed_admission())
+        {
+            uncovered.push("definition_generator");
+        }
+        if self
+            .session_mutator
+            .as_ref()
+            .is_some_and(|p| !p.supports_managed_admission())
+        {
+            uncovered.push("session_compaction");
+        }
+        if self
+            .admin_ops
+            .as_ref()
+            .is_some_and(|p| !p.supports_managed_admission())
+        {
+            uncovered.push("automation_producers");
+        }
+        // TranscriptMutator only archives/deletes already-recorded artifacts.
+        // Metadata/configuration ports likewise create no inference work.
+        uncovered
+    }
+
     pub fn new(global_dir: PathBuf, pricing: rupu_config::PricingConfig) -> Self {
         let run_store = Arc::new(RunStore::new(global_dir.join("runs")));
         let workspace_dir = std::env::current_dir().unwrap_or_else(|_| global_dir.clone());
@@ -381,5 +445,64 @@ impl AppState {
         if let Ok(mut w) = self.config.write() {
             *w = resolved;
         }
+    }
+}
+
+#[cfg(test)]
+mod managed_producer_contract_tests {
+    use super::*;
+    use crate::{
+        launcher::{LaunchError, LaunchRequest, RunLauncher},
+        session_sender::{SendError, SendMessageRequest, SessionSender},
+    };
+
+    struct LegacyLauncher;
+    #[async_trait::async_trait]
+    impl RunLauncher for LegacyLauncher {
+        async fn launch(&self, _: LaunchRequest) -> Result<String, LaunchError> {
+            unreachable!("contract test never starts work")
+        }
+    }
+    struct AdmittingLauncher;
+    #[async_trait::async_trait]
+    impl RunLauncher for AdmittingLauncher {
+        fn supports_managed_admission(&self) -> bool {
+            true
+        }
+        async fn launch(&self, _: LaunchRequest) -> Result<String, LaunchError> {
+            unreachable!("contract test never starts work")
+        }
+    }
+    struct LegacySender;
+    #[async_trait::async_trait]
+    impl SessionSender for LegacySender {
+        async fn send(&self, _: SendMessageRequest) -> Result<String, SendError> {
+            unreachable!("contract test never starts work")
+        }
+    }
+
+    #[test]
+    fn presence_of_a_writable_adapter_does_not_prove_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(tmp.path().to_owned(), Default::default());
+        assert_eq!(
+            state.uncovered_managed_producers(),
+            ["writable_launch_runtime"]
+        );
+        state.launcher = Some(Arc::new(LegacyLauncher));
+        assert_eq!(state.uncovered_managed_producers(), ["workflow_launcher"]);
+        state.launcher = Some(Arc::new(AdmittingLauncher));
+        assert!(state.uncovered_managed_producers().is_empty());
+    }
+
+    #[test]
+    fn installed_legacy_optional_producer_blocks_but_absent_port_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(tmp.path().to_owned(), Default::default());
+        state.launcher = Some(Arc::new(AdmittingLauncher));
+        state.session_sender = Some(Arc::new(LegacySender));
+        assert_eq!(state.uncovered_managed_producers(), ["session_sender"]);
+        state.session_sender = None;
+        assert!(state.uncovered_managed_producers().is_empty());
     }
 }

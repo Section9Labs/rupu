@@ -50,6 +50,10 @@ pub(crate) fn autoflow_run_spec(
 
 #[async_trait::async_trait]
 impl AdminOps for CliAdminOps {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     fn supports_scoped_autoflow(&self) -> bool {
         true
     }

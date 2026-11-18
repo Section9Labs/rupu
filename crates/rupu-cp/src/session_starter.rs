@@ -46,6 +46,13 @@ pub enum SessionStartError {
 /// provides the subprocess-spawning adapter. Returns the new session id.
 #[async_trait::async_trait]
 pub trait SessionStarter: Send + Sync {
+    /// Explicit contract for managed-local drain: every work-producing path
+    /// durably admits before acceptance and preserves ownership in descendants.
+    /// Merely installing an adapter does not establish this guarantee.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
     fn supports_session_tool_ceiling(&self) -> bool {
         false
     }

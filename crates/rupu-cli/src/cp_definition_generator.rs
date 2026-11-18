@@ -45,6 +45,10 @@ impl RuntimeDefinitionGenerator {
 
 #[async_trait::async_trait]
 impl DefinitionGenerator for RuntimeDefinitionGenerator {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     async fn generate(&self, req: GenerateDefRequest) -> Result<GeneratedDef, GenDefError> {
         // Admission precedes credential resolution and provider setup. Keep
         // typed generation errors while the journal records execution return.

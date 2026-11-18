@@ -95,6 +95,10 @@ pub(crate) fn parse_session_id(stdout: &str) -> Option<String> {
 
 #[async_trait::async_trait]
 impl SessionStarter for SubprocessSessionStarter {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     #[cfg(unix)]
     fn approval_broker(
         &self,

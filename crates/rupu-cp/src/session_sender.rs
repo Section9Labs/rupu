@@ -22,5 +22,12 @@ pub enum SendError {
 /// `cp serve` provides the subprocess-spawning adapter. Returns the new run id.
 #[async_trait::async_trait]
 pub trait SessionSender: Send + Sync {
+    /// Explicit contract for managed-local drain: every work-producing path
+    /// durably admits before acceptance and preserves ownership in descendants.
+    /// Merely installing an adapter does not establish this guarantee.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
     async fn send(&self, req: SendMessageRequest) -> Result<String, SendError>;
 }

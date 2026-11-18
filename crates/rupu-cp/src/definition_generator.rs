@@ -48,6 +48,13 @@ pub enum GenDefError {
 
 #[async_trait]
 pub trait DefinitionGenerator: Send + Sync {
+    /// Explicit contract for managed-local drain: every work-producing path
+    /// durably admits before acceptance and preserves ownership in descendants.
+    /// Merely installing an adapter does not establish this guarantee.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
     async fn generate(&self, req: GenerateDefRequest) -> Result<GeneratedDef, GenDefError>;
     async fn available_models(&self) -> Vec<ProviderModels>;
 }

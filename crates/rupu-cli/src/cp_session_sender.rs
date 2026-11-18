@@ -59,6 +59,10 @@ pub(crate) fn cli_failure(stderr: &[u8], fallback: &str) -> String {
 
 #[async_trait::async_trait]
 impl SessionSender for SubprocessSessionSender {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     async fn send(&self, req: SendMessageRequest) -> Result<String, SendError> {
         if req.prompt.as_deref().is_none_or(|p| p.trim().is_empty()) && req.skills.is_empty() {
             return Err(SendError::Invalid(
