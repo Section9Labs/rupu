@@ -23,7 +23,7 @@ pub(crate) const FEATURE: &str = "runtime.managed_drain.v1";
 /// Negotiate only the complete local contract, never process identity alone.
 /// The coverage gate stays closed while combined acceptance is pending.
 pub(crate) fn enabled(state: &AppState) -> bool {
-    UNCOVERED_PRODUCERS.is_empty()
+    uncovered_producers(state).is_empty()
         && state.launcher.is_some()
         && state.managed_shutdown.is_some()
         && context(state, None).is_ok()
@@ -93,7 +93,7 @@ struct DrainView {
     /// No client may turn an empty *journal page* into permission to stop.
     safe_to_stop: bool,
     producer_coverage_complete: bool,
-    uncovered_producers: &'static [&'static str],
+    uncovered_producers: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -142,6 +142,21 @@ const UNCOVERED_PRODUCERS: &[&str] = &[
     "local_scope_inventory",
 ];
 
+fn uncovered_producers(state: &AppState) -> Vec<&'static str> {
+    let mut uncovered = UNCOVERED_PRODUCERS.to_vec();
+    uncovered.extend(state.uncovered_managed_producers());
+    uncovered
+}
+
+fn require_managed_producers(state: &AppState) -> ApiResult<()> {
+    if !state.uncovered_managed_producers().is_empty() {
+        return Err(ApiError::not_available(
+            "an installed work launcher does not support managed admission",
+        ));
+    }
+    Ok(())
+}
+
 fn context(state: &AppState, host: Option<&str>) -> ApiResult<Context> {
     if !matches!(host, None | Some("local")) {
         return Err(ApiError::not_available("managed drain is local-only"));
@@ -185,7 +200,12 @@ fn io_error(error: std::io::Error) -> ApiError {
     }
 }
 
-fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
+fn view(
+    context: &Context,
+    inventory: Snapshot,
+    cache: &Cache,
+    uncovered: Vec<&'static str>,
+) -> DrainView {
     let qualified = cache.advance(context, &inventory);
     let qualification = QualificationProgress {
         phase: qualified.phase,
@@ -195,7 +215,7 @@ fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
         receipt: qualified.receipt.clone(),
     };
     let observation = qualified.observation;
-    let safe_to_stop = stop_inventory_ready(&inventory)
+    let safe_to_stop = stop_inventory_ready(&inventory, uncovered.is_empty())
         && qualified.phase == Phase::Complete
         && observation.complete
         && observation.blockers.is_empty()
@@ -233,13 +253,13 @@ fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
         qualification,
         actions,
         safe_to_stop,
-        producer_coverage_complete: UNCOVERED_PRODUCERS.is_empty(),
-        uncovered_producers: UNCOVERED_PRODUCERS,
+        producer_coverage_complete: uncovered.is_empty(),
+        uncovered_producers: uncovered,
     }
 }
 
-fn stop_inventory_ready(inventory: &Snapshot) -> bool {
-    UNCOVERED_PRODUCERS.is_empty()
+fn stop_inventory_ready(inventory: &Snapshot, producer_coverage_complete: bool) -> bool {
+    producer_coverage_complete
         && inventory.fenced
         && inventory.complete
         && !inventory.truncated
@@ -270,9 +290,10 @@ async fn status(
         return Err(ApiError::bad_request("limit must be between 1 and 1000"));
     }
     let cache = state.managed_drain_scan.clone();
+    let uncovered = uncovered_producers(&state);
     crate::api::runs::blocking(move || {
         let inventory = current_snapshot(&context, limit)?;
-        Ok(Json(view(&context, inventory, &cache)))
+        Ok(Json(view(&context, inventory, &cache, uncovered)))
     })
     .await
 }
@@ -358,14 +379,16 @@ async fn fence(
     Json(body): Json<FenceBody>,
 ) -> ApiResult<Json<DrainView>> {
     super::config::require_writable_to(&state, "fencing managed work")?;
+    require_managed_producers(&state)?;
     let context = context(&state, query.host.as_deref())?;
     body.binding.check(&context)?;
     let cache = state.managed_drain_scan.clone();
+    let uncovered = uncovered_producers(&state);
     crate::api::runs::blocking(move || {
         let inventory = context
             .fence_if_revision(body.expected_revision)
             .map_err(io_error)?;
-        Ok(Json(view(&context, inventory, &cache)))
+        Ok(Json(view(&context, inventory, &cache, uncovered)))
     })
     .await
 }
@@ -388,18 +411,20 @@ async fn stop(
     Json(body): Json<FenceBody>,
 ) -> ApiResult<Json<StopResponse>> {
     super::config::require_writable_to(&state, "stopping this managed runtime")?;
+    require_managed_producers(&state)?;
     let context = context(&state, query.host.as_deref())?;
     body.binding.check(&context)?;
     let shutdown = state.managed_shutdown.clone().ok_or_else(|| {
         ApiError::not_available("this runtime has no process-local shutdown authority")
     })?;
     let cache = state.managed_drain_scan.clone();
+    let complete_producers = uncovered_producers(&state).is_empty();
     super::runs::blocking(move || {
         context.with_fenced_revision(body.expected_revision, |snapshot| {
             // The cross-process journal lock is held here. Only inspect the
             // already-qualified cache; advancing it would reopen the journal
             // while holding its lease and could deadlock or lose the proof.
-            if !stop_inventory_ready(snapshot)
+            if !stop_inventory_ready(snapshot, complete_producers)
                 || cache.completed_receipt(&context, snapshot).is_none()
             {
                 return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
@@ -431,6 +456,7 @@ async fn cancel(
     Json(body): Json<CancelBody>,
 ) -> ApiResult<Json<CancelResponse>> {
     super::config::require_writable_to(&state, "cancelling managed work")?;
+    require_managed_producers(&state)?;
     let context = context(&state, query.host.as_deref())?;
     body.binding.check(&context)?;
     let cache = state.managed_drain_scan.clone();
@@ -585,6 +611,9 @@ mod tests {
     struct NoLaunch;
     #[async_trait::async_trait]
     impl crate::launcher::RunLauncher for NoLaunch {
+        fn supports_managed_admission(&self) -> bool {
+            true
+        }
         async fn launch(
             &self,
             _: crate::launcher::LaunchRequest,
@@ -723,6 +752,43 @@ mod tests {
         assert!(context(&state, Some("remote")).is_err());
         state.managed_work = None;
         assert!(context(&state, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn installed_untracked_launcher_is_visible_but_cannot_fence() {
+        struct LegacyLauncher;
+        #[async_trait::async_trait]
+        impl crate::launcher::RunLauncher for LegacyLauncher {
+            async fn launch(
+                &self,
+                _: crate::launcher::LaunchRequest,
+            ) -> Result<String, crate::launcher::LaunchError> {
+                unreachable!()
+            }
+        }
+        let (_temp, mut state, context) = fixture();
+        state.launcher = Some(std::sync::Arc::new(LegacyLauncher));
+        let before = context.snapshot(10).unwrap();
+        let Json(review) = status(State(state.clone()), Query(StatusQuery::default()))
+            .await
+            .unwrap();
+        assert!(review.uncovered_producers.contains(&"workflow_launcher"));
+        assert!(!review.producer_coverage_complete);
+        assert!(!review.safe_to_stop);
+        assert!(!enabled(&state));
+        let error = fence(
+            State(state),
+            Query(StatusQuery::default()),
+            Json(FenceBody {
+                binding: binding(&context),
+                expected_revision: before.revision,
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.0, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(context.snapshot(10).unwrap().revision, before.revision);
     }
 
     #[test]
