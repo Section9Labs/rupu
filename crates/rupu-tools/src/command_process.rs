@@ -6,9 +6,12 @@ use std::path::PathBuf;
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+
+mod group_observation;
+pub use group_observation::{GroupObservation, GroupObservationFailure};
 
 /// Private CLI entry point, handled before normal command parsing.
 pub const SUPERVISOR_MODE: &str = "__rupu-command-supervisor-v1";
@@ -238,6 +241,8 @@ struct RegistryState {
 struct OwnedChild {
     child: Child,
     supervised: bool,
+    group_observation: Option<GroupObservation>,
+    group_observation_deadline: Option<Instant>,
     terminating: bool,
     waiter: Option<Waker>,
 }
@@ -308,6 +313,8 @@ impl Registry {
         let child = Arc::new(Mutex::new(OwnedChild {
             child: spawned,
             supervised,
+            group_observation: None,
+            group_observation_deadline: None,
             terminating: false,
             waiter: None,
         }));
@@ -350,6 +357,17 @@ impl Registry {
 }
 
 impl CommandGuard {
+    /// Snapshot of stronger group proof, independent from the direct exit
+    /// status. Unconfirmed state remains unconfirmed after retries/reaping.
+    pub fn group_observation(&self) -> GroupObservation {
+        lock(&self.child)
+            .group_observation
+            .clone()
+            .unwrap_or(GroupObservation::Unknown(
+                GroupObservationFailure::AnchorLost,
+            ))
+    }
+
     async fn kill_and_reap(&self) -> io::Result<ExitStatus> {
         signal(&mut lock(&self.child), true);
         tokio::time::timeout(Duration::from_secs(3), self.wait())
@@ -438,16 +456,14 @@ impl CommandGuard {
     async fn finish_group_after_exit(&self) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         loop {
-            {
+            let observed = {
                 let mut owner = lock(&self.child);
-                // A wrapper delegates ownership cleanup to its supervisor.
-                // Never signal that helper merely because its pipes closed.
-                if owner.supervised {
+                if owner.supervised || owner.group_observation.is_some() {
+                    // Cached uncertainty must survive retries after Child::wait
+                    // has cached a status and released the original anchor.
                     return Ok(());
                 }
                 if owner.terminating {
-                    // The stop thread owns the grace interval and performs
-                    // final group cleanup before it permits wait/reap again.
                     return Ok(());
                 }
                 let Some(pid) = owner
@@ -456,28 +472,48 @@ impl CommandGuard {
                     .and_then(|pid| i32::try_from(pid).ok())
                     .and_then(rustix::process::Pid::from_raw)
                 else {
+                    owner.group_observation = Some(GroupObservation::Unknown(
+                        GroupObservationFailure::AnchorLost,
+                    ));
                     return Ok(());
                 };
-                // Pipe EOF is not process completion: a command may close
-                // stdout/stderr and continue computing. Observe its exit
-                // without reaping, keeping the original group reserved until
-                // redirected background children have also been signalled.
                 let options = rustix::process::WaitIdOptions::EXITED
                     | rustix::process::WaitIdOptions::NOHANG
                     | rustix::process::WaitIdOptions::NOWAIT;
                 match rustix::process::waitid(rustix::process::WaitId::Pid(pid), options) {
                     Ok(Some(_)) => {
                         signal(&mut owner, true);
-                        return Ok(());
+                        let deadline = *owner
+                            .group_observation_deadline
+                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                        Some((pid.as_raw_pid() as u32, deadline))
                     }
-                    Ok(None) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(None) | Err(rustix::io::Errno::INTR) => None,
                     Err(error) => return Err(error.into()),
                 }
+            };
+            if let Some((pgid, deadline)) = observed {
+                // No wait/reap occurs while this await holds the ownership
+                // anchor. A cancelled observation resumes against the SAME
+                // deadline when kill_and_reap retries it.
+                let receipt = group_observation::observe(pgid, deadline).await;
+                let mut owner = lock(&self.child);
+                owner.group_observation = Some(if owner.child.id() == Some(pgid) {
+                    receipt
+                } else {
+                    GroupObservation::Unknown(GroupObservationFailure::AnchorLost)
+                });
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        Ok(())
+        {
+            lock(&self.child).group_observation = Some(GroupObservation::Unknown(
+                GroupObservationFailure::Unsupported,
+            ));
+            Ok(())
+        }
     }
 }
 
@@ -862,5 +898,48 @@ mod tests {
         stopped_registry.stop(Duration::ZERO);
         assert!(lock(&retained.child).child.try_wait().unwrap().is_none());
         drop(retained);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn cached_uncertainty_survives_reaping_and_cleanup_retry() {
+        let registry = Arc::new(Registry::default());
+        let child = registry.spawn(&mut command("true", &[])).unwrap();
+        lock(&child.child).group_observation_deadline = Some(Instant::now());
+        assert!(child.wait().await.unwrap().success());
+        let receipt = child.group_observation();
+        assert_eq!(
+            receipt,
+            GroupObservation::Unknown(GroupObservationFailure::DeadlineExceeded)
+        );
+        assert!(child.kill_and_reap().await.unwrap().success());
+        assert_eq!(child.group_observation(), receipt);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn exact_owned_group_observes_redirected_child_terminal() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Registry::default());
+        let mut cmd = command(
+            "sh",
+            &[
+                "-c",
+                "sleep 10 >/dev/null 2>&1 & echo $! > descendant; exit 7",
+            ],
+        );
+        cmd.current_dir(directory.path());
+        let child = registry.spawn(&mut cmd).unwrap();
+        let pgid = child.id().unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(7));
+        assert!(
+            matches!(child.group_observation(), GroupObservation::Terminal { pgid: observed, .. } if observed == pgid)
+        );
+        let descendant: u32 = std::fs::read_to_string(directory.path().join("descendant"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        stopped(descendant).await;
     }
 }
