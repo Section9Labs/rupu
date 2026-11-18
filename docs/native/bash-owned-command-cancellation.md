@@ -8,6 +8,10 @@ The isolated controlled-provider acceptance exposed a second cancellation defect
 
 Each command gets a dedicated process group. Output drains before the direct child is reaped, preserving the actual `Child` and original group identity while descendants hold inherited output pipes. Timeout, output-read failure and dropped futures stop the original group and the still-unreaped direct child. If the direct child changes groups, cleanup does not signal its new group.
 
+Normal completion on macOS and Linux also observes direct-child exit with `waitid(WNOWAIT)` before reaping. Once the child has actually exited, cleanup stops remaining members of the original group while its identity is still reserved, then obtains the original exit status through the owned `Child`. This closes the redirected-background-child gap: pipe EOF alone cannot prove the group is empty. A command that closes its pipes but continues computing is allowed to finish; it is not killed merely because output ended.
+
+The Bash schema exposes a captured `command`, with no detached-job option. Shell `&` syntax does not create a persistent managed job: same-group background children stop with the captured call, including when they redirect output. The tool descriptor states this policy. Explicit managed background-job APIs remain unchanged, and deliberately escaped groups remain outside this guarantee.
+
 The CLI SIGINT/SIGTERM exit hook stops the shared registry before stopping launch-ledger children. Its admission fence covers Bash tools and workflow commands, including when they run in the same worker. Shell environment handling, capture attribution and completion, command events, timeout output, and runner safe-boundary cancellation policy are unchanged. Managed background-job APIs are separate and unchanged.
 
 ## Worker-death supervision

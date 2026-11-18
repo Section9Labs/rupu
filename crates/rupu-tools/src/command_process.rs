@@ -410,6 +410,7 @@ impl CommandGuard {
     }
 
     async fn wait(&self) -> io::Result<ExitStatus> {
+        self.finish_group_after_exit().await?;
         poll_fn(|cx| {
             let mut owner = lock(&self.child);
             if owner.terminating {
@@ -422,6 +423,51 @@ impl CommandGuard {
             wait.as_mut().poll(cx)
         })
         .await
+    }
+
+    async fn finish_group_after_exit(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        loop {
+            {
+                let mut owner = lock(&self.child);
+                // A wrapper delegates ownership cleanup to its supervisor.
+                // Never signal that helper merely because its pipes closed.
+                if owner.supervised {
+                    return Ok(());
+                }
+                if owner.terminating {
+                    // The stop thread owns the grace interval and performs
+                    // final group cleanup before it permits wait/reap again.
+                    return Ok(());
+                }
+                let Some(pid) = owner
+                    .child
+                    .id()
+                    .and_then(|pid| i32::try_from(pid).ok())
+                    .and_then(rustix::process::Pid::from_raw)
+                else {
+                    return Ok(());
+                };
+                // Pipe EOF is not process completion: a command may close
+                // stdout/stderr and continue computing. Observe its exit
+                // without reaping, keeping the original group reserved until
+                // redirected background children have also been signalled.
+                let options = rustix::process::WaitIdOptions::EXITED
+                    | rustix::process::WaitIdOptions::NOHANG
+                    | rustix::process::WaitIdOptions::NOWAIT;
+                match rustix::process::waitid(rustix::process::WaitId::Pid(pid), options) {
+                    Ok(Some(_)) => {
+                        signal(&mut owner, true);
+                        return Ok(());
+                    }
+                    Ok(None) | Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Ok(())
     }
 }
 

@@ -17,6 +17,9 @@
 //!   that deliberately escape the group are outside this guarantee.
 //!   A timeout's `tool_result` carries
 //!   `error: Some("timeout after Ns")`.
+//! - This is a captured command, not a detached-job API. Before completion,
+//!   remaining processes in its original group are stopped, even if they
+//!   redirected stdout/stderr. Explicit managed background APIs are separate.
 //!
 //! Exit codes: a non-zero exit is NOT a tool error. The tool succeeds
 //! (Ok(ToolOutput { error: None, ... })) and the agent sees the exit
@@ -170,7 +173,7 @@ pub static DESCRIPTOR: ToolDescriptor = ToolDescriptor {
     needs: &[],
     uses: &[Service::Netflow],
     wildcard: true,
-    description: "Execute a shell command with `/bin/sh -c`, starting in the workspace directory. The command runs with a controlled environment (PATH, HOME, USER, TERM, LANG plus a per-workspace allowlist). A command that runs past the run's timeout (120 seconds unless configured) is killed and returns an error. Use this for compilation, tests, git operations, and anything else that needs a shell.",
+    description: "Execute a shell command with `/bin/sh -c`, starting in the workspace directory. The command runs with a controlled environment (PATH, HOME, USER, TERM, LANG plus a per-workspace allowlist). A command that runs past the run's timeout (120 seconds unless configured) is killed and returns an error. This captured call does not detach background work: remaining processes in its original group are stopped before this call completes. Use explicit managed background APIs for persistent work. Use this for compilation, tests, git operations, and anything else that needs a shell.",
     input_schema: descriptor_schema,
 };
 

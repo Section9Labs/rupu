@@ -241,6 +241,34 @@ fn closing_one_control_leaves_another_command_running() {
     assert_stopped(second_target);
 }
 
+#[test]
+fn normal_exit_stops_redirected_background_child_and_preserves_status() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut supervisor = Supervisor::spawn(
+        directory.path(),
+        "sleep 10 >/dev/null 2>&1 & echo $! > descendant; printf out; printf err >&2; exit 7",
+    );
+    assert_eq!(supervisor.wait().code(), Some(7));
+    assert_eq!(supervisor.output(), (b"out".to_vec(), b"err".to_vec()));
+    let descendant = wait_pid(&directory.path().join("descendant"));
+    assert_stopped(descendant);
+}
+
+#[test]
+fn closed_output_does_not_kill_a_command_still_computing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut supervisor = Supervisor::spawn(
+        directory.path(),
+        "exec >/dev/null 2>&1; sleep 0.2; printf finished > completed; exit 9",
+    );
+    assert_eq!(supervisor.wait().code(), Some(9));
+    assert_eq!(supervisor.output(), (Vec::new(), Vec::new()));
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("completed")).unwrap(),
+        "finished"
+    );
+}
+
 /// Invoked only as a subprocess by the worker-death test below. The test
 /// executable is the worker, so the test owns its Child handle when killing it.
 #[test]
