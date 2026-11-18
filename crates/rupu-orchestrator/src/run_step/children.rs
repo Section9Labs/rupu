@@ -1,0 +1,340 @@
+//! Process-local command ownership. Never accepts a PID from a record or caller.
+use std::future::{poll_fn, Future};
+use std::io;
+use std::process::{ExitStatus, Output};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::task::{Poll, Waker};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
+
+#[derive(Default)]
+pub(super) struct Registry {
+    state: Mutex<RegistryState>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    stopping: bool,
+    children: Vec<Weak<Mutex<OwnedChild>>>,
+}
+
+struct OwnedChild {
+    child: Child,
+    terminating: bool,
+    waiter: Option<Waker>,
+}
+
+pub(super) struct CommandGuard {
+    registry: Arc<Registry>,
+    child: Arc<Mutex<OwnedChild>>,
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn registry() -> &'static Arc<Registry> {
+    static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Arc::new(Registry::default()))
+}
+
+impl Registry {
+    pub(super) fn spawn(self: &Arc<Self>, command: &mut Command) -> io::Result<CommandGuard> {
+        // The admission decision, spawn and enrollment share this lock. A stop
+        // cannot miss a command spawned between taking its snapshot and fencing.
+        let mut state = lock(&self.state);
+        if state.stopping {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "workflow process is stopping; command was not started",
+            ));
+        }
+        #[cfg(unix)]
+        command.process_group(0);
+        command.kill_on_drop(true);
+        let child = Arc::new(Mutex::new(OwnedChild {
+            child: command.spawn()?,
+            terminating: false,
+            waiter: None,
+        }));
+        state.children.retain(|value| value.strong_count() != 0);
+        state.children.push(Arc::downgrade(&child));
+        Ok(CommandGuard {
+            registry: Arc::clone(self),
+            child,
+        })
+    }
+
+    pub(super) fn stop(&self, grace: Duration) {
+        let children = {
+            let mut state = lock(&self.state);
+            state.stopping = true;
+            let children: Vec<_> = state.children.iter().filter_map(Weak::upgrade).collect();
+            for child in &children {
+                let mut owner = lock(child);
+                // Prevent wait/reap until the final group signal. The unreaped
+                // leader keeps its PID/PGID reserved even if TERM ends it first.
+                owner.terminating = true;
+                signal(&mut owner.child, false);
+            }
+            children
+        };
+        if !children.is_empty() {
+            std::thread::sleep(grace);
+        }
+        for child in children {
+            let mut owner = lock(&child);
+            signal(&mut owner.child, true);
+            owner.terminating = false;
+            let waiter = owner.waiter.take();
+            drop(owner);
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
+    }
+}
+
+impl CommandGuard {
+    pub(super) async fn output(self) -> io::Result<Output> {
+        let (stdout, stderr) = {
+            let mut owner = lock(&self.child);
+            (owner.child.stdout.take(), owner.child.stderr.take())
+        };
+        // Drain concurrently, but do not reap the leader while descendants keep
+        // inherited pipes open. Cancellation still owns the original process
+        // group even when its leader has exited.
+        let read_stdout = async {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = stdout {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok::<_, io::Error>(bytes)
+        };
+        let read_stderr = async {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = stderr {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok::<_, io::Error>(bytes)
+        };
+        let (stdout, stderr) = tokio::try_join!(read_stdout, read_stderr)?;
+        let status = self.wait().await?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    async fn wait(&self) -> io::Result<ExitStatus> {
+        poll_fn(|cx| {
+            let mut owner = lock(&self.child);
+            if owner.terminating {
+                owner.waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            // Child::wait is cancellation-safe. Recreating its future retains
+            // Tokio's child/waker state; no mutex is held across an await.
+            let mut wait = std::pin::pin!(owner.child.wait());
+            wait.as_mut().poll(cx)
+        })
+        .await
+    }
+}
+
+impl Drop for CommandGuard {
+    fn drop(&mut self) {
+        // Timeout, task cancellation and read errors stop the entire owned
+        // group. Normal completion has already reaped the child, so id is None.
+        signal(&mut lock(&self.child).child, true);
+        let mut state = lock(&self.registry.state);
+        state.children.retain(|value| {
+            !value.ptr_eq(&Arc::downgrade(&self.child)) && value.strong_count() != 0
+        });
+    }
+}
+
+fn signal(child: &mut Child, force: bool) {
+    #[cfg(unix)]
+    if let Some(pid) = child
+        .id()
+        .and_then(|value| i32::try_from(value).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        // This ID comes only from this unreaped Child and the group was created
+        // in spawn. Wait/reap is serialized with every signal by the same lock.
+        let signal = if force {
+            rustix::process::Signal::KILL
+        } else {
+            rustix::process::Signal::TERM
+        };
+        if rustix::process::kill_process_group(pid, signal).is_err() {
+            // A command may have deliberately changed its group. Its direct
+            // unreaped child is still ours; do not abandon that child either.
+            let _ = rustix::process::kill_process(pid, signal);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = force;
+        let _ = child.start_kill();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    fn command(program: &str, args: &[&str]) -> Command {
+        let mut value = Command::new(program);
+        value
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        value
+    }
+
+    async fn stopped(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // A reparented descendant may briefly remain a zombie until init
+            // reaps it; it has stopped executing and cannot retain open pipes.
+            let state = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "stat="])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            if state.trim().is_empty() || state.trim().starts_with('Z') {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "owned process {pid} still executing: {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn descendant(registry: &Arc<Registry>) -> (CommandGuard, u32, u32) {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("child-pid");
+        // The shell exits before its descendant. Keeping the Child unreaped
+        // while output is still inherited is essential to safe group cleanup.
+        let mut cmd = command(
+            "sh",
+            &[
+                "-c",
+                "sleep 30 & printf '%s' \"$!\" > \"$1\"; exit 0",
+                "sh",
+                marker.to_str().unwrap(),
+            ],
+        );
+        let child = registry.spawn(&mut cmd).unwrap();
+        let leader = lock(&child.child).child.id().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = text.parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child did not publish its own pid"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        (child, leader, pid)
+    }
+
+    #[tokio::test]
+    async fn stop_kills_the_owned_command_and_fences_later_spawns() {
+        let registry = Arc::new(Registry::default());
+        let child = registry.spawn(&mut command("sleep", &["30"])).unwrap();
+        let pid = lock(&child.child).child.id().unwrap();
+        let output = tokio::spawn(child.output());
+        let closing = Arc::clone(&registry);
+        tokio::task::spawn_blocking(move || closing.stop(Duration::from_millis(30)))
+            .await
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(3), output)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!output.status.success());
+        stopped(pid).await;
+        let result = registry.spawn(&mut command("true", &[]));
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn stop_reaches_descendant_after_group_leader_exits() {
+        let registry = Arc::new(Registry::default());
+        let (child, leader, descendant) = descendant(&registry).await;
+        let output = tokio::spawn(child.output());
+        let closing = Arc::clone(&registry);
+        tokio::task::spawn_blocking(move || closing.stop(Duration::from_millis(30)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), output)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stopped(leader).await;
+        stopped(descendant).await;
+    }
+
+    #[tokio::test]
+    async fn timing_out_output_stops_descendants_without_fencing_next_command() {
+        let registry = Arc::new(Registry::default());
+        let (child, leader, descendant) = descendant(&registry).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), child.output())
+                .await
+                .is_err()
+        );
+        stopped(leader).await;
+        stopped(descendant).await;
+        assert!(registry
+            .spawn(&mut command("true", &[]))
+            .unwrap()
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success());
+    }
+
+    #[tokio::test]
+    async fn dropping_execution_future_stops_owned_descendants() {
+        let registry = Arc::new(Registry::default());
+        let (child, leader, descendant) = descendant(&registry).await;
+        let output = tokio::spawn(child.output());
+        output.abort();
+        assert!(output.await.unwrap_err().is_cancelled());
+        stopped(leader).await;
+        stopped(descendant).await;
+        assert!(lock(&registry.state).children.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopping_one_registry_does_not_stop_another_owned_command() {
+        let stopped_registry = Arc::new(Registry::default());
+        let retained_registry = Arc::new(Registry::default());
+        let retained = retained_registry
+            .spawn(&mut command("sleep", &["30"]))
+            .unwrap();
+        stopped_registry.stop(Duration::ZERO);
+        assert!(lock(&retained.child).child.try_wait().unwrap().is_none());
+        drop(retained);
+    }
+}
