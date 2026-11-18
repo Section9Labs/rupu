@@ -79,7 +79,11 @@ pub fn build_autoflow_show_report(
     entry: &VisibleAutoflowWorkflow,
     body: String,
 ) -> anyhow::Result<AutoflowShowReport> {
-    let autoflow = entry.autoflow()?;
+    let autoflow = entry
+        .workflow
+        .autoflow
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("workflow has no autoflow definition"))?;
     let selector_states = autoflow
         .selector
         .states

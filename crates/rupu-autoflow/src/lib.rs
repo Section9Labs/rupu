@@ -27,6 +27,7 @@ pub mod refs;
 mod refusal;
 pub mod reports;
 pub mod run_summary;
+pub mod scoped;
 pub mod visible;
 pub mod wakes;
 

@@ -37,23 +37,31 @@ pub(crate) fn autoflow_run_spec(
         exe,
         RunArgv::AutoflowRun(AutoflowRun {
             name: req.name.clone(),
+            source_pin: req.source_pin.clone(),
             target: req.issue.clone(),
             repo: req.repo.clone(),
             mode,
         }),
     );
+    spec.cwd = req.working_directory.clone();
     spec.stdio = SpawnStdio::Log(log);
     Ok(spec)
 }
 
 #[async_trait::async_trait]
 impl AdminOps for CliAdminOps {
+    fn supports_scoped_autoflow(&self) -> bool {
+        true
+    }
     async fn autoflow_run(&self, req: AutoflowRunRequest) -> Result<Value, AdminOpError> {
         let logs = self.global.join("autoflows").join("launches");
         std::fs::create_dir_all(&logs)
             .map_err(|e| AdminOpError::Failed(format!("creating {}: {e}", logs.display())))?;
         let log = logs.join(format!("{}.log", ulid::Ulid::new()));
-        let spawned = spawn_detached(autoflow_run_spec(&self.exe, &req, log.clone())?)
+        let mut spec = autoflow_run_spec(&self.exe, &req, log.clone())?;
+        spec.env
+            .push(("RUPU_HOME".into(), self.global.as_os_str().to_owned()));
+        let spawned = spawn_detached(spec)
             .map_err(|e| AdminOpError::Failed(format!("starting `rupu autoflow run`: {e}")))?;
         Ok(json!({
             "started": true,
@@ -104,6 +112,8 @@ mod tests {
 
     fn req(mode: Option<&str>) -> AutoflowRunRequest {
         AutoflowRunRequest {
+            source_pin: None,
+            working_directory: None,
             name: "fix-issues".into(),
             issue: "github:acme/widgets/issues/42".into(),
             repo: Some("github:acme/widgets".into()),
@@ -176,5 +186,22 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AdminOpError::Conflict(_)), "{err:?}");
         drop(held);
+    }
+    #[test]
+    fn scoped_cycle_passes_exact_pin_and_working_directory() {
+        let mut request = req(Some("readonly"));
+        request.source_pin = Some("{\"scope\":\"project\"}".into());
+        request.working_directory = Some("/selected/project".into());
+        let spec = autoflow_run_spec(
+            std::path::Path::new("/bin/rupu"),
+            &request,
+            "/tmp/test.log".into(),
+        )
+        .unwrap();
+        assert_eq!(spec.cwd, request.working_directory);
+        let args = spec.argv.to_args();
+        assert!(args.windows(2).any(
+            |pair| pair[0] == "--source-pin" && pair[1] == request.source_pin.clone().unwrap()
+        ));
     }
 }

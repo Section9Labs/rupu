@@ -492,6 +492,7 @@ fn autoflow_runs() -> Vec<RunArgv> {
                 Some(PermissionMode::Readonly),
             ] {
                 out.push(RunArgv::AutoflowRun(AutoflowRun {
+                    source_pin: None,
                     name: name.into(),
                     target: "github:acme/widgets/issues/42".into(),
                     repo: repo.clone(),
@@ -499,6 +500,10 @@ fn autoflow_runs() -> Vec<RunArgv> {
                 }));
             }
         }
+    }
+    if let Some(RunArgv::AutoflowRun(mut pinned)) = out.first().cloned() {
+        pinned.source_pin = Some(r#"{"path":"/selected/source.yaml","scope":"project"}"#.into());
+        out.push(RunArgv::AutoflowRun(pinned));
     }
     out
 }
@@ -705,8 +710,10 @@ fn back(cli: Cli) -> RunArgv {
                     target,
                     repo,
                     mode: m,
+                    source_pin,
                 },
         } => RunArgv::AutoflowRun(AutoflowRun {
+            source_pin,
             name,
             target,
             repo,
