@@ -205,6 +205,15 @@ impl BoundTool {
             Body::Owned(_) => self.definition.input_schema(),
         }
     }
+    /// Remote/owned tools retain the conservative boundary until their
+    /// transport explicitly supports confirmed invocation cancellation.
+    pub fn cancellation_safety(&self) -> crate::ToolCancellationSafety {
+        match &self.body {
+            Body::Builtin(tool) => tool.cancellation_safety(),
+            Body::Owned(_) => crate::ToolCancellationSafety::FinishBeforeStop,
+        }
+    }
+
     pub async fn invoke(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         match &self.body {
             Body::Builtin(t) => t.invoke(input, ctx).await,

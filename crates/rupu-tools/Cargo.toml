@@ -25,6 +25,7 @@ thiserror.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true }
+tokio-util.workspace = true
 rustix = { workspace = true }
 
 # Tool implementations (crate-local; not in workspace deps)

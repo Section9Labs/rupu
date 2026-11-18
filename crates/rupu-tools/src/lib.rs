@@ -97,7 +97,7 @@ pub use ports::{
 pub use read_file::ReadFileTool;
 pub use tool::{
     BashConfig, CallContext, DerivedEvent, LaunchPool, LaunchScope, ParentLink, RunIdentity,
-    SpawnPermission, Surface, Tool, ToolContext, ToolError, ToolOutput, ToolServices,
-    WorkspaceScope,
+    SpawnPermission, Surface, Tool, ToolCancellationSafety, ToolContext, ToolError, ToolOutput,
+    ToolServices, WorkspaceScope,
 };
 pub use write_file::WriteFileTool;
