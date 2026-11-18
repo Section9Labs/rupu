@@ -18,6 +18,9 @@
 pub mod dispatch;
 pub mod generate;
 pub mod join;
+mod stop;
+#[cfg(test)]
+mod stop_tests;
 
 use std::collections::BTreeMap;
 use std::time::Duration;

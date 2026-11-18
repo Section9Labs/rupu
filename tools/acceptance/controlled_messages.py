@@ -18,6 +18,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--runtime', required=True)
 ap.add_argument('--name', required=True)
 ap.add_argument('--hold', action='store_true')
+ap.add_argument('--native-gate', action='store_true', help='Wait up to180s for an operator message sent by the native app')
 a = ap.parse_args()
 validate_name(a.name)
 root = Path('/private/tmp/rupu-c18-messages-' + a.name)
@@ -55,9 +56,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         role = 'listener' if 'C18_RECEIVER' in text else 'sender'
         with lock:
             turn = sum(r['role'] == role for r in requests) + 1
-            receipt = {'role': role, 'turn': turn, 'body': payload, 'path': self.path}
+            receipt = {'role': role, 'turn': turn, 'body': payload, 'path': self.path, 'began': time.monotonic()}
             requests.append(receipt)
-        if turn == 1 and not gates[role].wait(20):
+        if turn == 1 and not gates[role].wait(180 if a.native_gate else 20):
             self.send_error(504, 'Bounded acceptance gate timed out')
             return
         self.send_response(200)
@@ -86,7 +87,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
-(home / 'config.toml').write_text(f'default_provider = "fixture"\ndefault_model = "c18-model"\n[providers.fixture]\nkind = "openai-compatible"\nbase_url = "http://127.0.0.1:{server.server_port}/v1"\ndefault_model = "c18-model"\nstream = true\ntimeout_ms = 30000\nmax_retries = 0\n[[providers.fixture.models]]\nid = "c18-model"\ncontext_window = 32768\nmax_output = 1024\n')
+(home / 'config.toml').write_text(f'default_provider = "fixture"\ndefault_model = "c18-model"\n[providers.fixture]\nkind = "openai-compatible"\nbase_url = "http://127.0.0.1:{server.server_port}/v1"\ndefault_model = "c18-model"\nstream = true\ntimeout_ms = {210000 if a.native_gate else 30000}\nmax_retries = 0\n[[providers.fixture.models]]\nid = "c18-model"\ncontext_window = 32768\nmax_output = 1024\n')
 (root / 'auth.json').write_text('{}')
 (root / 'auth.json').chmod(0o600)
 token = secrets.token_urlsafe(32)
@@ -143,11 +144,29 @@ try:
     recipient = next(p for p in view['participants'] if p['agent'] == 'c18-listener')
     sender = next(p for p in view['participants'] if p['agent'] == 'c18-sender')
     report.update(run_id=run['id'], workspace_id=run['workspace_id'], initial_view=view)
-    stale_status, stale = api(path, {'to': recipient['address'], 'expected_run_id': 'run_wrong_active_owner', 'body': 'This stale message must not be recorded.'})
-    assert stale_status == 409, (stale_status, stale)
-    status, sent = api(path, {'to': recipient['address'], 'expected_run_id': recipient['run_id'], 'body': operator_body})
-    assert status == 202 and sent['delivery']['resolved'] == [recipient['address']], (status, sent)
-    report.update(stale_refusal=stale, operator_receipt=sent)
+    if a.native_gate:
+        status, created = api('/api/projects/' + run['workspace_id'] + '/sessions?host=local', {'idle': True, 'provider': 'fixture', 'model': 'c18-model', 'mode': 'readonly', 'tools': [], 'tool_ceiling': [], 'mcp_tools': [], 'skill_preset': 'none', 'skills': [], 'preload_skills': []})
+        assert status == 200, created
+        sid = created['session_id']
+        status, association = api('/api/sessions/' + sid + '/workflows?host=local', {'run_id': run['id']})
+        assert status == 200 and association['association']['origin'] == 'attached', association
+        window = max(1, min(170, min(request['began'] for request in requests) + 175 - time.monotonic()))
+        native_ready = {'endpoint': endpoint, 'credential_file': str(root / 'token'), 'session_id': sid, 'run_id': run['id'], 'workspace_id': run['workspace_id'], 'recipient': recipient, 'fixed_message': operator_body, 'deadline_epoch': time.time() + window, 'qualification': 'New idle-session association while actual workflow is active; harness does not send the operator message'}
+        (root / 'native-ready.json').write_text(json.dumps(native_ready, indent=2))
+        print('Native message barrier ready:', str(root / 'native-ready.json'), flush=True)
+        def native_message():
+            status, current = api(path)
+            assert status == 200
+            return next((message for message in current['messages'] if message.get('kind') == 'operator' and message.get('body') == operator_body and message.get('to') == recipient['address']), None)
+        sent = wait_for(native_message, window)
+        assert sent['delivery']['resolved'] == [recipient['address']], sent
+        report.update(native_gate=True, native_session_id=sid, native_association=association, operator_receipt=sent, operator_send_origin='external operator send observed; native origin requires capture-driver evidence; harness performed no message POST')
+    else:
+        stale_status, stale = api(path, {'to': recipient['address'], 'expected_run_id': 'run_wrong_active_owner', 'body': 'This stale message must not be recorded.'})
+        assert stale_status == 409, (stale_status, stale)
+        status, sent = api(path, {'to': recipient['address'], 'expected_run_id': recipient['run_id'], 'body': operator_body})
+        assert status == 202 and sent['delivery']['resolved'] == [recipient['address']], (status, sent)
+        report.update(stale_refusal=stale, operator_receipt=sent)
     gates['sender'].set()
     def agent_message():
         status, value = api(path)

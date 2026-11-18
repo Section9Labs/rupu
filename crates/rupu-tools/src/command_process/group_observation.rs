@@ -30,7 +30,9 @@ struct Member {
     terminal: bool,
 }
 
-pub(super) async fn observe(pgid: u32, deadline: Instant) -> GroupObservation {
+/// Caller has observed this exact retained Child exit via waitid(WNOWAIT).
+/// It must retain the unreaped anchor until this observation returns.
+pub(super) async fn observe_exited_anchor(pgid: u32, deadline: Instant) -> GroupObservation {
     observe_with(pgid, deadline, snapshot).await
 }
 
@@ -114,26 +116,47 @@ fn snapshot(pgid: u32, deadline: Instant) -> Result<Vec<Member>, GroupObservatio
         if raw_pid <= 1 {
             return Err(GroupObservationFailure::Malformed);
         }
-        let info = libproc::proc_pid::pidinfo::<BSDInfo>(raw_pid, 0)
-            .map_err(|_| GroupObservationFailure::Unavailable)?;
-        if info.pbi_pid != pid || info.pbi_pgid != pgid || !(1..=5).contains(&info.pbi_status) {
-            return Err(GroupObservationFailure::Malformed);
-        }
-        let started = info
-            .pbi_start_tvsec
-            .checked_mul(1_000_000)
-            .and_then(|seconds| seconds.checked_add(info.pbi_start_tvusec))
-            .filter(|value| *value != 0)
-            .ok_or(GroupObservationFailure::Malformed)?;
-        members.push(Member {
-            pid,
-            started,
-            // Darwin sys/proc.h SZOMB = 5. Stopped/sleeping processes are NOT
-            // terminal: they can resume, so status 3/4 must remain unresolved.
-            terminal: info.pbi_status == 5,
-        });
+        members.push(member_with_anchor(pid, pgid, || {
+            let info = libproc::proc_pid::pidinfo::<BSDInfo>(raw_pid, 0)
+                .map_err(|_| GroupObservationFailure::Unavailable)?;
+            if info.pbi_pid != pid || info.pbi_pgid != pgid || !(1..=5).contains(&info.pbi_status) {
+                return Err(GroupObservationFailure::Malformed);
+            }
+            let started = info
+                .pbi_start_tvsec
+                .checked_mul(1_000_000)
+                .and_then(|seconds| seconds.checked_add(info.pbi_start_tvusec))
+                .filter(|value| *value != 0)
+                .ok_or(GroupObservationFailure::Malformed)?;
+            Ok(Member {
+                pid,
+                started,
+                // Darwin SZOMB = 5. Sleeping/stopped processes can resume.
+                terminal: info.pbi_status == 5,
+            })
+        })?);
     }
     Ok(members)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn member_with_anchor(
+    pid: u32,
+    anchor: u32,
+    read: impl FnOnce() -> Result<Member, GroupObservationFailure>,
+) -> Result<Member, GroupObservationFailure> {
+    if pid == anchor {
+        // Darwin lists the retained zombie anchor but BSDInfo returns ESRCH.
+        // The actual Child and preceding waitid(EXITED|WNOWAIT) already prove
+        // identity and exit. This exception applies to no other member.
+        Ok(Member {
+            pid,
+            started: 0,
+            terminal: true,
+        })
+    } else {
+        read()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -162,6 +185,29 @@ mod tests {
             started: 123,
             terminal,
         }
+    }
+
+    #[test]
+    fn unavailable_bsd_info_is_bypassed_only_for_the_retained_exited_anchor() {
+        let mut queried = false;
+        let anchor = member_with_anchor(42, 42, || {
+            queried = true;
+            Err(GroupObservationFailure::Unavailable)
+        })
+        .unwrap();
+        assert!(!queried, "known zombie BSDInfo must not be required");
+        assert_eq!(
+            anchor,
+            Member {
+                pid: 42,
+                started: 0,
+                terminal: true
+            }
+        );
+        assert_eq!(
+            member_with_anchor(43, 42, || Err(GroupObservationFailure::Unavailable)),
+            Err(GroupObservationFailure::Unavailable)
+        );
     }
 
     #[tokio::test]
