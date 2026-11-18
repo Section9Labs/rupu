@@ -15,6 +15,27 @@ async fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let args = std::env::args().collect::<Vec<_>>();
+    let warm_worker = args.get(1).is_some_and(|arg| arg == "session")
+        && args.get(2).is_some_and(|arg| arg == "_worker");
+    // A managed child carries an exact persisted owner handoff. Reject stale
+    // or malformed handoffs before a command can admit more work. Missing
+    // ownership preserves ordinary standalone CLI behavior.
+    match rupu_runtime::managed_work::Context::from_environment() {
+        Ok(Some(context)) => {
+            if let Err(error) =
+                rupu_runtime::managed_work::set_process_context((!warm_worker).then_some(context))
+            {
+                eprintln!("error: managed execution context: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        Ok(None) => (),
+        Err(error) => {
+            eprintln!("error: managed execution handoff: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let code = rupu_cli::run(args).await;
     // Last, before the runtime shuts down and cancels what it still owns:
     // let an OAuth token refresh in flight finish persisting its rotated

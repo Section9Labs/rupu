@@ -1423,6 +1423,11 @@ impl RunLauncher {
     /// means it exists; a refused spawn is the caller's error, and leaves no
     /// record. Any other child is recorded at once, queued or not.
     fn start(&self, child: Arc<Child>, work: Work, from: Caller) -> Result<(), LaunchError> {
+        // The queued child's task can run on a different runtime after this
+        // caller returns. Preserve both owned and explicitly unowned scopes.
+        let managed = rupu_runtime::managed_work::Context::current().map_err(|error| {
+            LaunchError::new("managed_ownership_unavailable", error.to_string())
+        })?;
         // The private broker channel is inherited only by in-process agents.
         // Refuse unsupported process dispatch explicitly; never silently turn
         // an operator's Ask selection into readonly or unattended execution.
@@ -1452,67 +1457,74 @@ impl RunLauncher {
             self.record_launch(&child);
         }
         lock(&self.children).push(Arc::clone(&child));
-        let task = self.env.runtime.spawn(async move {
-            let queued = Instant::now();
-            // One slot per running child, per parent (`[dispatch].max_concurrent_children`).
-            let (_permit, process) = match early {
-                Some((permit, process)) => (Some(permit), Some(process)),
-                None => tokio::select! {
-                    biased;
-                    () = task_child.stop.cancelled() => {
-                        return me.settle(
-                            &task_child,
-                            End::stopped(&task_child, "its parent ended before it started"),
-                            queued,
-                        );
+        let task = self
+            .env
+            .runtime
+            .spawn(rupu_runtime::managed_work::scope(managed, async move {
+                let queued = Instant::now();
+                // One slot per running child, per parent (`[dispatch].max_concurrent_children`).
+                let (_permit, process) = match early {
+                    Some((permit, process)) => (Some(permit), Some(process)),
+                    None => tokio::select! {
+                        biased;
+                        () = task_child.stop.cancelled() => {
+                            return me.settle(
+                                &task_child,
+                                End::stopped(&task_child, "its parent ended before it started"),
+                                queued,
+                            );
+                        }
+                        () = stopping.cancelled() => {
+                            return me.settle(&task_child, End::interrupted(STOPPING), queued);
+                        }
+                        p = slot.acquire_owned() => (p.ok(), None),
+                    },
+                };
+                match work {
+                    Work::Subagent {
+                        spec,
+                        prompt,
+                        ceiling,
+                        continues,
+                    } => {
+                        Arc::clone(&me)
+                            .run_subagent(
+                                Arc::clone(&task_child),
+                                *spec,
+                                *prompt,
+                                ceiling,
+                                from,
+                                continues,
+                            )
+                            .await
                     }
-                    () = stopping.cancelled() => {
-                        return me.settle(&task_child, End::interrupted(STOPPING), queued);
+                    Work::Process(launch) => {
+                        let process = match process {
+                            Some(process) => process,
+                            None => match me.spawn_process(&task_child, &launch, true) {
+                                Ok(process) => process,
+                                Err(Refused::Stopping) => {
+                                    return me.settle(
+                                        &task_child,
+                                        End::interrupted(STOPPING),
+                                        queued,
+                                    )
+                                }
+                                Err(Refused::Spawn(e)) => {
+                                    return me.settle(
+                                        &task_child,
+                                        End::failed(format!("spawn failed: {e}")),
+                                        queued,
+                                    )
+                                }
+                            },
+                        };
+                        Arc::clone(&me)
+                            .watch_process(Arc::clone(&task_child), process)
+                            .await
                     }
-                    p = slot.acquire_owned() => (p.ok(), None),
-                },
-            };
-            match work {
-                Work::Subagent {
-                    spec,
-                    prompt,
-                    ceiling,
-                    continues,
-                } => {
-                    Arc::clone(&me)
-                        .run_subagent(
-                            Arc::clone(&task_child),
-                            *spec,
-                            *prompt,
-                            ceiling,
-                            from,
-                            continues,
-                        )
-                        .await
                 }
-                Work::Process(launch) => {
-                    let process = match process {
-                        Some(process) => process,
-                        None => match me.spawn_process(&task_child, &launch, true) {
-                            Ok(process) => process,
-                            Err(Refused::Stopping) => {
-                                return me.settle(&task_child, End::interrupted(STOPPING), queued)
-                            }
-                            Err(Refused::Spawn(e)) => {
-                                return me.settle(
-                                    &task_child,
-                                    End::failed(format!("spawn failed: {e}")),
-                                    queued,
-                                )
-                            }
-                        },
-                    };
-                    Arc::clone(&me)
-                        .watch_process(Arc::clone(&task_child), process)
-                        .await
-                }
-            }
-        });
+            }));
         self.supervise(&child, task);
         Ok(())
     }

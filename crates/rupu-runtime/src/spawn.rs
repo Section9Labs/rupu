@@ -14,7 +14,8 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-use crate::argv::RunArgv;
+use crate::argv::{RunArgv, WorkflowControl};
+use crate::managed_work::{Context, OwnerStamp, MANAGED_CONTEXT_ENV};
 
 /// What to start and how.
 #[derive(Debug, Clone)]
@@ -61,6 +62,21 @@ pub struct Spawned {
     pub pgid: u32,
     /// Present iff [`SpawnSpec::keep_child`].
     pub child: Option<Child>,
+    /// A process observation only; it never asserts that a workflow or all
+    /// descendants completed. Kept-child callers can report their exact wait.
+    pub managed: Option<ManagedChild>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedChild {
+    context: Context,
+    stamp: OwnerStamp,
+}
+
+impl ManagedChild {
+    pub fn observe_exit(&self) -> io::Result<()> {
+        self.context.finish(&self.stamp, "process_exited")
+    }
 }
 
 impl SpawnSpec {
@@ -84,9 +100,38 @@ impl SpawnSpec {
     /// tokio's `Child` (`tokio::process::Command::from`). [`spawn_detached`]
     /// is the same command, started.
     pub fn command(&self) -> io::Result<Command> {
+        let context = Context::current()?;
+        if context.is_some() && !matches!(self.argv, RunArgv::SessionWorker(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "managed execution requires the guarded detached spawn path",
+            ));
+        }
+        self.command_with_context(if matches!(self.argv, RunArgv::SessionWorker(_)) {
+            None
+        } else {
+            context.as_ref()
+        })
+    }
+
+    fn command_with_context(&self, context: Option<&Context>) -> io::Result<Command> {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.pre_args).args(self.argv.to_args());
         cmd.envs(self.argv.env()).envs(self.env.iter().cloned());
+        // Do not let an inherited worker environment override the current
+        // turn's explicit unowned context, nor an extra env override ownership.
+        cmd.env_remove(MANAGED_CONTEXT_ENV);
+        if let Some(context) = context {
+            if let Some((_, home)) = self.env.iter().rev().find(|(key, _)| key == "RUPU_HOME") {
+                if PathBuf::from(home).canonicalize()? != context.global_dir {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "managed child storage scope differs from its owner",
+                    ));
+                }
+            }
+            cmd.envs(context.child_env()?);
+        }
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
@@ -111,29 +156,168 @@ impl SpawnSpec {
 /// Start `spec`'s child detached: its own process group, stdin null, stdout
 /// null, stderr per [`SpawnSpec::stdio`].
 pub fn spawn_detached(spec: SpawnSpec) -> io::Result<Spawned> {
-    let child = spec.command()?.spawn()?;
+    let current = Context::current()?;
+    // Warm workers are execution infrastructure, not owners of later turns.
+    // The enqueue caller already holds the turn's admission guard, so trying
+    // to acquire it again here would deadlock/refuse a legitimate enqueue.
+    let tracked = !matches!(
+        spec.argv,
+        RunArgv::SessionWorker(_) | RunArgv::SessionStart(_) | RunArgv::SessionSend(_)
+    );
+    let mut admission = if tracked {
+        current
+            .as_ref()
+            .map(|context| {
+                let (kind, target) = managed_target(&spec.argv)?;
+                if matches!(spec.argv, RunArgv::WorkflowControl(_)) {
+                    let original = crate::managed_execution::read_owner(
+                        &context.global_dir.join("runs").join(&target),
+                    )?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "managed workflow control refuses unowned execution",
+                        )
+                    })?;
+                    if original.kind != "workflow_run"
+                        || original.target != target
+                        || original.instance_id != context.instance_id
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "managed workflow control ownership changed",
+                        ));
+                    }
+                    context.begin_continuation(&original, kind, &target)
+                } else {
+                    context.begin(kind, &target)
+                }
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    if let Some(guard) = &mut admission {
+        let cwd = spec
+            .cwd
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(std::env::current_dir);
+        if let Err(error) = cwd.and_then(|cwd| guard.record_storage_root("workspace", &cwd)) {
+            let _ = guard.terminal("spawn_failed");
+            return Err(error);
+        }
+    }
+    let child_context = admission.as_ref().map(|guard| guard.context());
+    // A worker has no permanent owner. In particular, a bash tool must not
+    // inherit a CP handoff while executing a later externally submitted turn.
+    let handoff = if matches!(spec.argv, RunArgv::SessionWorker(_)) {
+        None
+    } else {
+        child_context.as_ref().or(current.as_ref())
+    };
+    let mut command = match spec.command_with_context(handoff) {
+        Ok(command) => command,
+        Err(error) => {
+            if let Some(guard) = &mut admission {
+                let _ = guard.terminal("spawn_failed");
+            }
+            return Err(error);
+        }
+    };
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(guard) = &mut admission {
+                // spawn() returned Err: no child was handed off. An uncertain
+                // journal write remains unresolved rather than authorizing retry.
+                let _ = guard.terminal("spawn_failed");
+            }
+            return Err(error);
+        }
+    };
     let pid = child.id();
+    let managed = admission.as_mut().map(|guard| {
+        let stamp = guard.stamp().clone();
+        if let Err(error) = guard.set_running(Some(pid)) {
+            // The child exists. Return its identity even if persistence failed;
+            // a launch error here could cause the caller to launch it twice.
+            tracing::error!(pid, %error, "managed child started but journal update failed; ownership remains unresolved");
+        }
+        ManagedChild { context: guard.context(), stamp }
+    });
+    drop(admission);
     let child = if spec.keep_child {
         Some(child)
     } else {
-        reap_in_background(child);
+        reap_in_background(child, managed.clone());
         None
     };
     Ok(Spawned {
         pid,
         pgid: pid,
         child,
+        managed,
     })
+}
+
+fn managed_target(argv: &RunArgv) -> io::Result<(&'static str, String)> {
+    let target = match argv {
+        RunArgv::Agent(run) => ("agent_process", run.run_id.clone()),
+        RunArgv::Workflow(run) => ("workflow_process", run.run_id.clone()),
+        RunArgv::Agentiflow(run) => ("agentiflow_process", run.run_id.clone()),
+        RunArgv::SessionCompact(run) => (
+            "session_compaction",
+            run.compaction_id
+                .clone()
+                .unwrap_or_else(|| format!("compact_{}", ulid::Ulid::new())),
+        ),
+        RunArgv::AutoflowRun(_) => (
+            "autoflow_process",
+            format!("autoflow_{}", ulid::Ulid::new()),
+        ),
+        RunArgv::WorkflowControl(
+            WorkflowControl::Approve { run_id, .. }
+            | WorkflowControl::Reject { run_id, .. }
+            | WorkflowControl::Resume { run_id, .. },
+        ) => ("workflow_process", run_id.clone()),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session infrastructure must use turn admission",
+            ))
+        }
+    };
+    if target.1.is_empty()
+        || target.1.len() > 256
+        || !target
+            .1
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "managed execution target must be a run identifier",
+        ));
+    }
+    Ok(target)
 }
 
 /// Wait for `child` on its own thread, so it never lingers as a zombie of a
 /// long-lived parent. A thread that can't start leaves it unreaped (logged).
-fn reap_in_background(mut child: Child) {
+fn reap_in_background(mut child: Child, managed: Option<ManagedChild>) {
     let pid = child.id();
     let spawned = std::thread::Builder::new()
         .name(format!("reap-{pid}"))
         .spawn(move || match child.wait() {
-            Ok(status) => tracing::debug!(pid, %status, "detached rupu child exited"),
+            Ok(status) => {
+                if let Some(owner) = managed {
+                    if let Err(error) = owner.observe_exit() {
+                        tracing::warn!(pid, %error, "managed child exit could not be recorded");
+                    }
+                }
+                tracing::debug!(pid, %status, "detached rupu child exited");
+            }
             Err(e) => tracing::warn!(pid, error = %e, "waiting for a detached rupu child failed"),
         });
     if let Err(e) = spawned {
@@ -145,6 +329,128 @@ fn reap_in_background(mut child: Child) {
 mod tests {
     use super::*;
     use crate::argv::{AgentRun, CODENAME_ENV};
+
+    #[tokio::test]
+    async fn managed_spawn_records_intent_before_handoff_and_observed_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(dir.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let captured = dir.path().join("handoff.json");
+        let mut spec = sh(
+            r#"printf '%s' "$RUPU_MANAGED_WORK_CONTEXT" > "$OUT""#,
+            agent(),
+        );
+        spec.env.push(("OUT".into(), captured.clone().into()));
+        spec.keep_child = true;
+        let mut spawned = crate::managed_work::scope(Some(context.clone()), async {
+            spawn_detached(spec).unwrap()
+        })
+        .await;
+        assert!(spawned.child.as_mut().unwrap().wait().unwrap().success());
+        let snapshot = context.snapshot(10).unwrap();
+        assert_eq!(snapshot.total_unresolved, 1);
+        let owner = &snapshot.entries[0].owner;
+        assert_eq!(owner.kind, "agent_process");
+        assert_eq!(owner.target, "run_1");
+        let handoff: Context = serde_json::from_slice(&std::fs::read(captured).unwrap()).unwrap();
+        assert_eq!(
+            handoff.parent_intent.as_deref(),
+            Some(owner.intent_id.as_str())
+        );
+        spawned.managed.as_ref().unwrap().observe_exit().unwrap();
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
+    }
+
+    #[tokio::test]
+    async fn managed_fence_and_raw_command_refuse_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(dir.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        crate::managed_work::scope(Some(context.clone()), async {
+            assert_eq!(
+                sh("exit 0", agent()).command().unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            context.fence().unwrap();
+            assert!(spawn_detached(sh("exit 0", agent())).is_err());
+        })
+        .await;
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
+    }
+
+    #[tokio::test]
+    async fn managed_control_requires_exact_original_and_preserves_continuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(dir.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let control = RunArgv::WorkflowControl(WorkflowControl::Resume {
+            run_id: "run_owned".into(),
+            mode: None,
+            if_unfinished: true,
+            restart_interrupted: false,
+        });
+        crate::managed_work::scope(Some(context.clone()), async {
+            assert!(spawn_detached(sh("exit 0", control.clone())).is_err());
+            let mut original = context.begin("workflow_run", "run_owned").unwrap();
+            let original_id = original.stamp().intent_id.clone();
+            let run_dir = dir.path().join("runs").join("run_owned");
+            std::fs::create_dir_all(&run_dir).unwrap();
+            crate::managed_execution::write_owner(&run_dir, Some(original.stamp())).unwrap();
+            original.terminal("process_exited").unwrap();
+            drop(original);
+            let mut spec = sh("exit 0", control);
+            spec.keep_child = true;
+            let mut spawned = spawn_detached(spec).unwrap();
+            assert!(spawned.child.as_mut().unwrap().wait().unwrap().success());
+            let snapshot = context.snapshot(10).unwrap();
+            assert_eq!(snapshot.entries[0].owner.kind, "workflow_process");
+            assert_eq!(
+                snapshot.entries[0].owner.continuation_of.as_deref(),
+                Some(original_id.as_str())
+            );
+            spawned.managed.as_ref().unwrap().observe_exit().unwrap();
+        })
+        .await;
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
+    }
+
+    #[tokio::test]
+    async fn worker_spawn_does_not_reenter_held_turn_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(dir.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let turn = context.begin("session_turn", "run_turn").unwrap();
+        crate::managed_work::scope(Some(context.clone()), async {
+            let mut spec = sh(
+                "exit 0",
+                RunArgv::SessionWorker(crate::argv::SessionWorker {
+                    approval_channel: false,
+                    session_id: "session_test".into(),
+                }),
+            );
+            spec.keep_child = true;
+            let mut spawned = spawn_detached(spec).unwrap();
+            assert!(spawned.managed.is_none());
+            assert!(spawned.child.as_mut().unwrap().wait().unwrap().success());
+        })
+        .await;
+        drop(turn);
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+    }
+
+    #[tokio::test]
+    async fn definite_spawn_failure_is_recorded_without_active_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(dir.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        crate::managed_work::scope(Some(context.clone()), async {
+            assert!(spawn_detached(SpawnSpec::new(dir.path().join("missing"), agent())).is_err());
+        })
+        .await;
+        let snapshot = context.snapshot(10).unwrap();
+        assert_eq!(snapshot.total_unresolved, 0);
+        assert_eq!(snapshot.terminal_count, 1);
+    }
 
     /// `/bin/sh -c <script> sh <rupu argv…>`: the script sees the argv as `"$@"`.
     fn sh(script: &str, argv: RunArgv) -> SpawnSpec {

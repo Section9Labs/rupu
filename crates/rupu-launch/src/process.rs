@@ -147,6 +147,7 @@ struct Live {
     /// The terminal state once observed, so a later `poll` is idempotent and
     /// never re-reads the transcript.
     done: Option<ProcState>,
+    managed: Option<rupu_runtime::spawn::ManagedChild>,
 }
 
 /// The real backend: each child is a detached `rupu` process. See the module
@@ -382,6 +383,7 @@ impl ProcessBackend for Subprocess {
                 kind: launch.kind,
                 cwd: launch.cwd.clone(),
                 done: None,
+                managed: spawned.managed,
             },
         );
         Ok(Some(SpawnedProcess { pid, start }))
@@ -400,7 +402,14 @@ impl ProcessBackend for Subprocess {
             }
             let kind = unit.kind;
             match unit.child.try_wait() {
-                Ok(Some(status)) => (status, kind),
+                Ok(Some(status)) => {
+                    if let Some(owner) = &unit.managed {
+                        if let Err(error) = owner.observe_exit() {
+                            tracing::warn!(run_id, %error, "managed child exit could not be recorded");
+                        }
+                    }
+                    (status, kind)
+                }
                 Ok(None) => {
                     drop(live);
                     return self.alive_state(run_id, kind);

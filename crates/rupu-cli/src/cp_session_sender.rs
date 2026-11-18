@@ -85,6 +85,18 @@ impl SessionSender for SubprocessSessionSender {
                 command.stdin(crate::session_approval_channel::stdin_for_child(channel));
             }
         }
+        // The child admits the actual turn under the shared gate; do not
+        // hold a parent admission lock across its output wait.
+        command.env_remove(rupu_runtime::managed_work::MANAGED_CONTEXT_ENV);
+        if let Some(context) = rupu_runtime::managed_work::Context::current()
+            .map_err(|e| SendError::Spawn(format!("managed admission: {e}")))?
+        {
+            command.envs(
+                context
+                    .child_env()
+                    .map_err(|e| SendError::Spawn(format!("managed handoff: {e}")))?,
+            );
+        }
         let out = command
             .output()
             .await

@@ -64,12 +64,21 @@ impl RunLauncher for SubprocessLauncher {
         spec.keep_child = true;
         let mut spawned = spawn_detached(spec).map_err(|e| LaunchError::Spawn(e.to_string()))?;
         let mut child = spawned.child.take().expect("requested retained child");
+        let managed = spawned.managed.take();
         let callback = watch.on_exit;
         let failed = callback.clone();
         if let Err(error) = std::thread::Builder::new()
             .name(format!("session-workflow-{}", spawned.pid))
             .spawn(move || {
-                callback(child.wait().map_err(|e| e.to_string()));
+                let waited = child.wait();
+                if waited.is_ok() {
+                    if let Some(managed) = managed {
+                        if let Err(error) = managed.observe_exit() {
+                            tracing::warn!(%error, "managed workflow exit could not be recorded");
+                        }
+                    }
+                }
+                callback(waited.map_err(|e| e.to_string()));
             })
         {
             failed(Err(format!("could not observe workflow process: {error}")));

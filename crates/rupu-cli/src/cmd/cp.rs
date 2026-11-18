@@ -271,10 +271,15 @@ impl rupu_mcp::ContextFactory for CliContextFactory {
     fn catalog_context(&self) -> Result<rupu_tools::ToolContext, String> {
         Ok(self.global_assembler.call_site_context(
             rupu_tools::RunIdentity {
-                run_id: self.run_id.clone(), surface: rupu_tools::Surface::Agent,
-                scope_name: Some("mcp".into()), ..Default::default()
+                run_id: self.run_id.clone(),
+                surface: rupu_tools::Surface::Agent,
+                scope_name: Some("mcp".into()),
+                ..Default::default()
             },
-            &rupu_runtime::assembly::WorkspaceBinding { id: String::new(), path: self.global.clone() },
+            &rupu_runtime::assembly::WorkspaceBinding {
+                id: String::new(),
+                path: self.global.clone(),
+            },
             Arc::new(rupu_netflow::NullSink),
         ))
     }
@@ -379,6 +384,20 @@ pub async fn handle(action: Action) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+
+            // Install ownership before any MCP context or background producer
+            // can run. Ordinary/remote CP instances retain no managed authority.
+            if let Some(bootstrap) = &managed {
+                let activated = rupu_runtime::managed_work::Context::activate(
+                    &global_dir,
+                    bootstrap.launch_id(),
+                )
+                .and_then(|context| rupu_runtime::managed_work::set_process_context(Some(context)));
+                if let Err(error) = activated {
+                    eprintln!("error: managed execution admission: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
 
             // One live source for operator routes, MCP and inventory. A new
             // login/configuration is visible on the next request, without
@@ -1423,6 +1442,32 @@ async fn give_back_resume(
     }
 }
 
+/// Existing ordinary CP behavior is unchanged. Managed workflow control
+/// must pass through admission and prove the recorded run's ownership.
+fn spawn_workflow_control(
+    exe: &std::path::Path,
+    argv: RunArgv,
+) -> std::io::Result<(
+    std::process::Child,
+    Option<rupu_runtime::spawn::ManagedChild>,
+)> {
+    if rupu_runtime::managed_work::Context::current()?.is_none() {
+        return std::process::Command::new(exe)
+            .args(argv.to_args())
+            .spawn()
+            .map(|child| (child, None));
+    }
+    let mut spec = rupu_runtime::spawn::SpawnSpec::new(exe, argv);
+    spec.keep_child = true;
+    let spawned = rupu_runtime::spawn::spawn_detached(spec)?;
+    // A managed control command must match the current execution sidecar.
+    // The journal stays unresolved if its exit observation is lost.
+    let child = spawned
+        .child
+        .ok_or_else(|| std::io::Error::other("workflow control child was not retained"))?;
+    Ok((child, spawned.managed))
+}
+
 /// Reap a child this process spawned and does not wait for — the resume
 /// worker's `workflow resume` / `approve`, the gate sweep's hand-off and
 /// decision runner — on a thread of its own, so it never stays a zombie:
@@ -1433,7 +1478,12 @@ async fn give_back_resume(
 /// died. The exit is logged: a child that exited non-zero changed nothing
 /// it was spawned for (its decisions stay recorded; the sweep re-requests a
 /// runner after a lease), which is otherwise invisible from here.
-fn reap_detached(child: std::process::Child, run_id: &str, what: &'static str) {
+fn reap_detached(
+    child: std::process::Child,
+    managed: Option<rupu_runtime::spawn::ManagedChild>,
+    run_id: &str,
+    what: &'static str,
+) {
     let pid = child.id();
     let in_thread = run_id.to_string();
     let spawned = std::thread::Builder::new()
@@ -1441,7 +1491,15 @@ fn reap_detached(child: std::process::Child, run_id: &str, what: &'static str) {
         .spawn(move || {
             let run_id = in_thread;
             let mut child = child;
-            match child.wait() {
+            let waited = child.wait();
+            if waited.is_ok() {
+                if let Some(owner) = managed {
+                    if let Err(error) = owner.observe_exit() {
+                        tracing::warn!(pid, %error, "managed workflow control exit could not be recorded");
+                    }
+                }
+            }
+            match waited {
                 Ok(status) if status.success() => {
                     tracing::info!(run_id = %run_id, pid, "{what}: child exited cleanly");
                 }
@@ -1537,16 +1595,13 @@ async fn resume_one_run(
         }
     };
 
-    match std::process::Command::new(&exe)
-        .args(argv.to_args())
-        .spawn()
-    {
-        Ok(child) => {
+    match spawn_workflow_control(&exe, argv) {
+        Ok((child, managed)) => {
             // Detached: not awaited here. The child now owns the run and is
             // reaped on its own thread when it exits; the marker is given
             // back so it is not re-claimed.
             tracing::info!(run_id = %run_id, subcommand, "spawned workflow subprocess to resume");
-            reap_detached(child, &run_id, "resume worker");
+            reap_detached(child, managed, &run_id, "resume worker");
             give_back_resume(&store, &run_id, marked_at, "resume worker").await;
         }
         Err(e) => {
@@ -1657,11 +1712,11 @@ async fn hand_off_timed_out_approve(
     let mode = fresh.resume_mode.as_deref().filter(|_| marker_is_this_gate);
     let spawned = resume_control("approve", run_id, Some(gate_step_id), mode, None)
         .map_err(std::io::Error::other)
-        .and_then(|argv| std::process::Command::new(exe).args(argv.to_args()).spawn());
+        .and_then(|argv| spawn_workflow_control(exe, argv));
     match spawned {
-        Ok(child) => {
+        Ok((child, managed)) => {
             tracing::info!(run_id = %run_id, gate = %gate_step_id, "gate sweep: on_timeout=approve → spawned detached workflow approve");
-            reap_detached(child, run_id, "gate sweep");
+            reap_detached(child, managed, run_id, "gate sweep");
             // The detached child now owns approving THIS gate: its
             // `approve_gate` removes `gate_step_id` from `awaiting` under
             // the run lock. The marker for this gate is consumed exactly
@@ -2123,10 +2178,10 @@ async fn spawn_decision_runner(
             return;
         }
     };
-    match std::process::Command::new(exe).args(argv.to_args()).spawn() {
-        Ok(child) => {
+    match spawn_workflow_control(exe, argv) {
+        Ok((child, managed)) => {
             tracing::info!(run_id = %run_id, "gate sweep: on_timeout=reject → spawned detached workflow resume");
-            reap_detached(child, run_id, "gate sweep");
+            reap_detached(child, managed, run_id, "gate sweep");
             // The marker read with `rec` (if any) is consumed; one written
             // since — a web decision on a sibling — stays for the resume
             // worker, and only the claim is given back.
@@ -5438,11 +5493,27 @@ mod catalog_context_tests {
             .accounts_for(rupu_scm::Platform::Gitlab)
             .is_empty());
         std::fs::write(global.path().join("auth.json"), "invalid fixture auth").unwrap();
-        assert!(on_pool(&factory, None).await.unwrap().services.scm.is_none());
+        assert!(on_pool(&factory, None)
+            .await
+            .unwrap()
+            .services
+            .scm
+            .is_none());
         use rupu_mcp::ToolSource;
-        assert!(catalog.tools().iter().any(|tool| tool.name == "scm.repos.list"));
-        let result = catalog.call("scm.repos.list", serde_json::json!({}), &rupu_mcp::CallCx::default()).await;
-        assert!(matches!(result, Some(rupu_mcp::ToolResult::Error(message)) if message.contains("not available")));
+        assert!(catalog
+            .tools()
+            .iter()
+            .any(|tool| tool.name == "scm.repos.list"));
+        let result = catalog
+            .call(
+                "scm.repos.list",
+                serde_json::json!({}),
+                &rupu_mcp::CallCx::default(),
+            )
+            .await;
+        assert!(
+            matches!(result, Some(rupu_mcp::ToolResult::Error(message)) if message.contains("not available"))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
