@@ -296,7 +296,7 @@ impl ManagedAgentRun {
     fn new(
         context: crate::managed_work::Context,
         stamp: crate::managed_work::OwnerStamp,
-        pause: tokio_util::sync::CancellationToken,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> std::io::Result<Self> {
         let watch = context.cancellation_watch(&stamp)?;
         let monitor = tokio::spawn(async move {
@@ -304,14 +304,14 @@ impl ManagedAgentRun {
                 match watch.is_requested() {
                     Ok(false) => {}
                     Ok(true) => {
-                        pause.cancel();
+                        cancel.cancel();
                         break;
                     }
                     Err(error) => {
                         // Fail closed on lost ownership evidence; never carry on
                         // inference after the exact cancellation channel is lost.
                         tracing::warn!(error = %error, "managed cancellation observation failed");
-                        pause.cancel();
+                        cancel.cancel();
                         break;
                     }
                 }
@@ -813,17 +813,20 @@ impl RunAssembler {
             crate::managed_work::scope(Some(context.clone()), self.assemble_inner(spec)).await;
         match result {
             Ok(mut assembled) => {
-                // A private child token preserves an upstream pause while an
-                // exact cancellation of this child cannot pause its parent.
-                let pause = assembled
+                // This exact admitted run owns its cancellation token. Parent
+                // Stop reaches the child; cancelling the child never stops its
+                // parent. Workflow pause remains a separate boundary request.
+                let cancel = assembled
                     .opts
-                    .pause
+                    .tool_context
+                    .services
+                    .active_run_cancel
                     .as_ref()
                     .map(tokio_util::sync::CancellationToken::child_token)
                     .unwrap_or_default();
-                assembled.opts.pause = Some(pause.clone());
+                assembled.opts.tool_context.services.active_run_cancel = Some(cancel.clone());
                 assembled.managed = Some(
-                    ManagedAgentRun::new(context, stamp, pause)
+                    ManagedAgentRun::new(context, stamp, cancel)
                         .map_err(AssembleError::ManagedAdmission)?,
                 );
                 Ok(assembled)
