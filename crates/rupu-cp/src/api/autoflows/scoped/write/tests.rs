@@ -114,12 +114,7 @@ async fn lock_refuses_symlink_and_fifo_without_writing_or_blocking() {
     assert!(lock(&root).await.is_err());
     assert_eq!(std::fs::read_to_string(outside).unwrap(), "keep");
     std::fs::remove_file(&lock_path).unwrap();
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        &lock_path,
-        rustix::fs::Mode::from_raw_mode(0o600),
-    )
-    .unwrap();
+    assert!(crate::api::fs_open::test_support::mkfifo(&lock_path));
     assert!(lock(&root).await.is_err());
     std::fs::remove_file(&lock_path).unwrap();
     let held = lock(&root).await.unwrap();
