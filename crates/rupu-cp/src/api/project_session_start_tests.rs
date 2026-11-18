@@ -785,3 +785,83 @@ async fn old_adapter_cannot_silently_ignore_ceiling() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn account_effort_project_post_uses_exact_kind_before_starter_admission() {
+    let (tmp, state, id, starter) = setup();
+    std::fs::write(
+        state.global_dir.join("config.toml"),
+        "[providers.review]\nkind='anthropic'\n",
+    )
+    .unwrap();
+    let project_config = tmp.path().join("project/.rupu/config.toml");
+    std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+    std::fs::write(&project_config, "[providers.review]\nkind='openai_codex'\n").unwrap();
+    for idle in [false, true] {
+        let mut body = json!({"provider":"review", "model":"gpt-6.1-sol", "effort":"high", "tools":[], "mcp_tools":[]});
+        if idle {
+            body["idle"] = json!(true);
+        } else {
+            body["prompt"] = json!("Local protocol acceptance");
+        }
+        let (status, response) = post(state.clone(), &id, "?host=local", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["provider"], "review");
+        assert_eq!(response["model"], "gpt-6.1-sol");
+    }
+    {
+        let calls = starter.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            assert_eq!(call.provider.as_deref(), Some("review"));
+            assert_eq!(call.model.as_deref(), Some("gpt-6.1-sol"));
+            assert_eq!(call.effort.as_deref(), Some("high"));
+            assert_eq!(call.tools, Some(vec![]));
+        }
+        assert!(!calls[0].idle && calls[1].idle);
+    }
+    for body in [
+        json!({"idle":true,"provider":"unknown","model":"gpt-6.1-sol","effort":"high"}),
+        json!({"idle":true,"provider":"review","model":"gpt-4.1","effort":"high"}),
+        json!({"idle":true,"effort":"high"}),
+    ] {
+        assert_eq!(
+            post(state.clone(), &id, "", body).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // Current project scope wins over an earlier accepted request and config cache.
+    std::fs::write(&project_config, "[providers.review]\nkind='anthropic'\n").unwrap();
+    assert_eq!(
+        post(
+            state.clone(),
+            &id,
+            "",
+            json!({"idle":true,"provider":"review","model":"gpt-6.1-sol","effort":"high"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    std::fs::write(&project_config, "malformed=[").unwrap();
+    assert_eq!(
+        post(
+            state.clone(),
+            &id,
+            "",
+            json!({"idle":true,"provider":"review","model":"gpt-6.1-sol","effort":"high"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        starter.0.lock().unwrap().len(),
+        2,
+        "refusals must never reach session starter"
+    );
+    assert!(
+        !state.global_dir.join("sessions").exists(),
+        "recording starter never starts inference or writes session records"
+    );
+}

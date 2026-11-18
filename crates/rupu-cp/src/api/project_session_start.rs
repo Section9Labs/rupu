@@ -111,9 +111,14 @@ fn prepare(s: &AppState, id: &str, body: StartBody) -> ApiResult<SessionStartReq
         effort: body.effort,
         ..Default::default()
     };
-    settings
-        .validate()
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    // Identifiers and grants can be checked before project lookup. Effort
+    // needs the exact configured account kind, resolved below from this owner.
+    SessionSettings {
+        effort: None,
+        ..settings.clone()
+    }
+    .validate()
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let mode = rupu_tools::PermissionMode::parse(body.mode.as_deref().unwrap_or("readonly"))
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     #[cfg(unix)]
@@ -139,6 +144,9 @@ fn prepare(s: &AppState, id: &str, body: StartBody) -> ApiResult<SessionStartReq
     let config_paths = rupu_workspace::config_paths(&s.global_dir, Some(&path), &path)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let config = rupu_config::layer_files_locked(config_paths.layers())
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    settings
+        .validate_with_config(&config)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let provider = provider_factory::resolve_provider_name(
         settings.provider.as_deref(),
