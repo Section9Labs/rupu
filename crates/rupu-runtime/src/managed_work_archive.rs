@@ -49,7 +49,7 @@ struct Proof {
 }
 impl Proof {
     fn from_record(record: &IntentRecord) -> io::Result<Self> {
-        if record.state != IntentState::Terminal {
+        if record.state != IntentState::Terminal || record.observation_blocker.is_some() {
             return Err(invalid("only terminal managed intents may be archived"));
         }
         let proof = Self {
@@ -109,6 +109,7 @@ impl Proof {
             state: IntentState::Terminal,
             pid: self.pid,
             supervisor_pid: self.supervisor_pid,
+            observation_blocker: None,
             outcome: Some(self.outcome),
             cancel_requested: requested,
             storage_roots: self.storage_roots,
@@ -805,6 +806,7 @@ mod tests {
                     state: IntentState::Terminal,
                     pid: None,
                     supervisor_pid: None,
+                    observation_blocker: None,
                     outcome: Some("completed".into()),
                     cancel_requested: false,
                     storage_roots: Vec::new(),

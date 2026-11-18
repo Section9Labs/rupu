@@ -84,6 +84,10 @@ pub struct IntentRecord {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pid: Option<u32>,
+    /// A bounded reason why execution cleanup could not be independently
+    /// observed. A blocked receipt remains unresolved even if its target exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_blocker: Option<String>,
     pub outcome: Option<String>,
     #[serde(default)]
     pub cancel_requested: bool,
@@ -467,6 +471,7 @@ impl Context {
                 state: IntentState::Admitted,
                 pid: None,
                 supervisor_pid: None,
+                observation_blocker: None,
                 outcome: None,
                 cancel_requested: false,
                 storage_roots: storage_roots.into_iter().collect(),
@@ -639,6 +644,21 @@ impl Context {
             next = record.owner.parent_intent.as_deref();
         }
         Err(invalid("managed cancellation ancestry exceeds bound"))
+    }
+
+    /// Persist an exact observation failure without inventing termination.
+    /// Retry only lease contention; never repeat command execution or cleanup.
+    pub fn record_observation_blocker(&self, stamp: &OwnerStamp, reason: &str) -> io::Result<()> {
+        for attempt in 0..=25 {
+            match self.lock_owner(stamp) {
+                Ok(mut guard) => return guard.record_observation_blocker(reason),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < 25 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("bounded observation loop returns on its last attempt")
     }
 
     /// Retry only the exact idempotent metadata finalization, never execution
@@ -932,6 +952,29 @@ impl OwnerGuard {
         record.supervisor_pid = supervisor_pid;
         self.persist()
     }
+    /// Store only operator-safe enumerated uncertainty. Direct target reaping
+    /// does not clear this reason or prove that its anchored group is empty.
+    pub fn record_observation_blocker(&mut self, reason: &str) -> io::Result<()> {
+        if self.stamp.kind != "command_supervisor" || !valid_observation_blocker(reason) {
+            return Err(invalid("unsupported managed observation blocker"));
+        }
+        let record = self
+            .journal
+            .entries
+            .get_mut(&self.stamp.intent_id)
+            .ok_or_else(|| denied("managed intent is missing"))?;
+        if record.state == IntentState::Terminal {
+            return Err(denied(
+                "cannot replace a terminal receipt with unresolved observation",
+            ));
+        }
+        if record.observation_blocker.as_deref() == Some(reason) {
+            return self.flush();
+        }
+        record.observation_blocker = Some(reason.to_owned());
+        self.persist()
+    }
+
     /// Only call from an authoritative outcome, failed spawn before launch, or
     /// observed process exit. This never recursively terminalizes descendants.
     pub fn terminal(&mut self, outcome: &str) -> io::Result<()> {
@@ -952,6 +995,9 @@ impl OwnerGuard {
             .entries
             .get_mut(&self.stamp.intent_id)
             .ok_or_else(|| denied("managed intent is missing"))?;
+        if record.observation_blocker.is_some() {
+            return Err(denied("managed command cleanup remains unverified"));
+        }
         if record.state == IntentState::Terminal {
             if record.outcome.as_deref() == Some(outcome) || outcome == "process_exited" {
                 return self.flush();
@@ -997,6 +1043,19 @@ fn admission_lock(store: &Store) -> io::Result<StoreLock> {
         }
     }
     unreachable!("bounded admission lock loop returns on its last attempt")
+}
+
+fn valid_observation_blocker(reason: &str) -> bool {
+    matches!(
+        reason,
+        "command_group_unsupported"
+            | "command_group_permission_denied"
+            | "command_group_unavailable"
+            | "command_group_malformed"
+            | "command_group_deadline_exceeded"
+            | "command_group_anchor_lost"
+            | "command_group_incomplete"
+    )
 }
 
 fn valid_outcome(outcome: &str) -> bool {
@@ -1274,6 +1333,11 @@ impl Journal {
                         || record.pid.is_none()
                         || owner.kind != "command_supervisor"
                         || record.state == IntentState::Admitted
+                })
+                || record.observation_blocker.as_deref().is_some_and(|reason| {
+                    !valid_observation_blocker(reason)
+                        || owner.kind != "command_supervisor"
+                        || record.state == IntentState::Terminal
                 })
                 || (record.state == IntentState::Terminal) != record.outcome.is_some()
                 || record.outcome.as_deref().is_some_and(|o| {
@@ -2067,6 +2131,39 @@ mod tests {
         let snapshot = context.snapshot(1).unwrap();
         assert_eq!(snapshot.total_unresolved, 1);
         assert_eq!(snapshot.entries[0].owner, child);
+    }
+
+    #[test]
+    fn uncertain_command_group_remains_unresolved_after_target_exit() {
+        let (_dir, context) = setup();
+        let mut guard = context.begin("command_supervisor", "one").unwrap();
+        guard.set_running_supervised(100, 101).unwrap();
+        let owner = guard.stamp().clone();
+        guard
+            .record_observation_blocker("command_group_anchor_lost")
+            .unwrap();
+        guard
+            .record_observation_blocker("command_group_anchor_lost")
+            .unwrap();
+        assert!(guard.terminal("process_exited").is_err());
+        assert!(guard.terminal("completed").is_err());
+        assert!(guard
+            .record_observation_blocker("raw error with secrets")
+            .is_err());
+        drop(guard);
+        let receipt = context.intent_record(&owner.intent_id).unwrap();
+        assert_eq!(
+            receipt.observation_blocker.as_deref(),
+            Some("command_group_anchor_lost")
+        );
+        assert_eq!(receipt.state, IntentState::Running);
+        assert_eq!(receipt.outcome, None);
+        context.compact_settled().unwrap();
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+        let ordinary = context.begin("agent", "ordinary").unwrap().stamp().clone();
+        assert!(context
+            .record_observation_blocker(&ordinary, "command_group_unsupported")
+            .is_err());
     }
 
     #[test]
