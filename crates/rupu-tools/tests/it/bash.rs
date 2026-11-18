@@ -195,3 +195,53 @@ async fn a_dropped_call_kills_the_shells_grandchildren() {
     drop(call);
     assert_gone(pid).await;
 }
+
+// The exited shell cannot be discovered by walking a live process tree;
+// its descendant keeps the inherited output pipes open after reparenting.
+const EXITED_SHELL_SLEEP: &str = "sleep 60 & echo $! > grandchild.pid; echo $$ > shell.pid; exit 0";
+
+#[tokio::test]
+async fn timeout_kills_background_child_after_shell_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = ToolContext::in_workspace(dir.path());
+    ctx.workspace.bash.timeout_secs = 1;
+    let out = BashTool
+        .invoke(json!({ "command": EXITED_SHELL_SLEEP }), &ctx)
+        .await
+        .unwrap();
+    assert!(out.error.as_deref().unwrap_or("").contains("timeout"));
+    assert_gone(grandchild_pid(dir.path()).expect("background child recorded")).await;
+}
+
+#[tokio::test]
+async fn dropped_call_kills_background_child_after_shell_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::in_workspace(dir.path());
+    let mut call = Box::pin(BashTool.invoke(json!({ "command": EXITED_SHELL_SLEEP }), &ctx));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        tokio::select! {
+            out = &mut call => panic!("call ended before cancellation: {out:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        if let (Some(pid), Ok(shell)) = (
+            grandchild_pid(dir.path()),
+            std::fs::read_to_string(dir.path().join("shell.pid")),
+        ) {
+            if shell.trim().parse::<u32>().is_ok() {
+                let status = std::process::Command::new("ps")
+                    .args(["-p", shell.trim(), "-o", "stat="])
+                    .output()
+                    .unwrap();
+                let status = String::from_utf8_lossy(&status.stdout);
+                if status.trim().is_empty() || status.trim().starts_with('Z') {
+                    assert!(is_running(pid));
+                    break pid;
+                }
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "shell did not exit");
+    };
+    drop(call);
+    assert_gone(pid).await;
+}

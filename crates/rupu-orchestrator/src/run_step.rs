@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 
 use crate::workflow::ParseMode;
 
-mod children;
+use rupu_tools::command_process;
 
 /// Close command admission and stop only unreaped command groups spawned by
 /// this process. Called by the CLI signal-exit thread, never a signal handler.
 /// This is not a global runtime drain or ownership inferred from disk.
 pub fn stop_command_children(grace: Duration) {
-    children::registry().stop(grace);
+    command_process::stop(grace);
 }
 
 /// A `run:` step with every template already rendered.
@@ -116,12 +116,10 @@ pub async fn execute(r: &ResolvedRun) -> Result<RunStepOutput, RunStepError> {
         command.env(k, v);
     }
 
-    let child = children::registry()
-        .spawn(&mut command)
-        .map_err(|source| RunStepError::Spawn {
-            cmd: r.cmd.clone(),
-            source,
-        })?;
+    let child = command_process::spawn(&mut command).map_err(|source| RunStepError::Spawn {
+        cmd: r.cmd.clone(),
+        source,
+    })?;
 
     let output = match r.timeout {
         Some(t) => match tokio::time::timeout(t, child.output()).await {

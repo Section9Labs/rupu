@@ -9,7 +9,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
 #[derive(Default)]
-pub(super) struct Registry {
+struct Registry {
     state: Mutex<RegistryState>,
 }
 
@@ -25,7 +25,8 @@ struct OwnedChild {
     waiter: Option<Waker>,
 }
 
-pub(super) struct CommandGuard {
+/// Owns a captured command until its pipes close and the process is reaped.
+pub struct CommandGuard {
     registry: Arc<Registry>,
     child: Arc<Mutex<OwnedChild>>,
 }
@@ -36,20 +37,33 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn registry() -> &'static Arc<Registry> {
+fn registry() -> &'static Arc<Registry> {
     static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
     REGISTRY.get_or_init(|| Arc::new(Registry::default()))
 }
 
+/// Spawn a captured command into its own owned group. Reject new commands once
+/// process shutdown has begun. No PID from a caller or disk is accepted.
+pub fn spawn(command: &mut Command) -> io::Result<CommandGuard> {
+    registry().spawn(command)
+}
+
+/// Fence admission and stop the captured commands owned by this process.
+/// Called outside signal handlers; blocks for at most the requested grace.
+/// This does not discover external work or provide a durable runtime drain.
+pub fn stop(grace: Duration) {
+    registry().stop(grace);
+}
+
 impl Registry {
-    pub(super) fn spawn(self: &Arc<Self>, command: &mut Command) -> io::Result<CommandGuard> {
+    fn spawn(self: &Arc<Self>, command: &mut Command) -> io::Result<CommandGuard> {
         // The admission decision, spawn and enrollment share this lock. A stop
         // cannot miss a command spawned between taking its snapshot and fencing.
         let mut state = lock(&self.state);
         if state.stopping {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "workflow process is stopping; command was not started",
+                "process is stopping; command was not started",
             ));
         }
         #[cfg(unix)]
@@ -68,7 +82,7 @@ impl Registry {
         })
     }
 
-    pub(super) fn stop(&self, grace: Duration) {
+    fn stop(&self, grace: Duration) {
         let children = {
             let mut state = lock(&self.state);
             state.stopping = true;
@@ -99,7 +113,13 @@ impl Registry {
 }
 
 impl CommandGuard {
-    pub(super) async fn output(self) -> io::Result<Output> {
+    /// Current unreaped child identity for capture attribution only.
+    pub fn id(&self) -> Option<u32> {
+        lock(&self.child).child.id()
+    }
+
+    /// Capture both pipes before reaping, retaining ownership on cancellation.
+    pub async fn output(self) -> io::Result<Output> {
         let (stdout, stderr) = {
             let mut owner = lock(&self.child);
             (owner.child.stdout.take(), owner.child.stderr.take())
@@ -338,7 +358,7 @@ mod tests {
             executable.to_str().unwrap(),
             &[
                 "--exact",
-                "run_step::children::tests::moved_group_child_fixture",
+                "command_process::tests::moved_group_child_fixture",
                 "--nocapture",
             ],
         );
