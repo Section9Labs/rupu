@@ -1367,6 +1367,15 @@ pub async fn run_workflow(
     if opts.resume_from.is_none() && opts.run_store.is_some() {
         opts.run_id_override = Some(id.clone());
     }
+    #[cfg(unix)]
+    let _unowned_lease = if context.is_none() {
+        opts.run_store
+            .as_ref()
+            .map(|store| rupu_runtime::managed_execution::ExecutionLease::claim(&store.root, &id))
+            .transpose()?
+    } else {
+        None
+    };
     let entry = match &opts.run_store {
         Some(store) => rupu_runtime::managed_execution::Entry::begin(
             "workflow_run",
@@ -1600,6 +1609,11 @@ async fn run_workflow_inner(
         None
     };
 
+    if run_record_opt.is_some() && rupu_runtime::managed_work::Context::current()?.is_none() {
+        if let Some(store) = &opts.run_store {
+            rupu_runtime::managed_execution::write_owner(&store.root.join(&run_id), None)?;
+        }
+    }
     let observation_run_id = run_id.clone();
     execution::observe_run(
         &opts,
@@ -2369,6 +2383,27 @@ async fn dispatch_placed_unit(
     if rupu_providers::credential_writes::terminating() {
         return Err(RunError::Terminating.into());
     }
+    // A remote transport is not covered by local process ownership. Record
+    // the exact dispatch before sending it; retain an unresolved intent on
+    // cancellation, timeout or ambiguous transport failure. Only the existing
+    // coverage contract's terminal/not-launched proof can close this intent.
+    let managed_remote = match rupu_runtime::managed_work::Context::current()
+        .map_err(|error| RunError::Preflight(format!("managed remote admission: {error}")))?
+    {
+        Some(context) => {
+            let target = format!("{host}/{}", unit.run_id);
+            let mut guard = context.begin("remote_unit", &target).map_err(|error| {
+                RunError::Preflight(format!("managed remote admission: {error}"))
+            })?;
+            guard.set_running(None).map_err(|error| {
+                RunError::Preflight(format!("managed remote admission: {error}"))
+            })?;
+            let owner = guard.stamp().clone();
+            drop(guard);
+            Some((context, owner))
+        }
+        None => None,
+    };
     record_netflow_roster(
         store,
         workflow_run_id,
@@ -2377,7 +2412,31 @@ async fn dispatch_placed_unit(
         &unit.step_id,
         index,
     );
-    dispatcher.dispatch_unit(unit, host).await
+    let result = dispatcher.dispatch_unit(unit, host).await;
+    if let Some((context, owner)) = managed_remote {
+        let (coverage, outcome) = match &result {
+            Ok(result) => (
+                &result.coverage,
+                if result.success {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            ),
+            Err(error) => (&error.coverage, "failed"),
+        };
+        if matches!(
+            coverage,
+            UnitCoverage::Stream(_) | UnitCoverage::NotLaunched
+        ) {
+            if let Err(error) = context.finish(&owner, outcome) {
+                // Preserve the remote result. Turning a bookkeeping error into
+                // dispatch failure could trigger duplicate work on a fallback.
+                warn!(%error, "managed remote terminal observation could not be persisted");
+            }
+        }
+    }
+    result
 }
 
 /// True when any step in the workflow resolves to `workspace: sync`. Used to
@@ -12153,6 +12212,73 @@ steps:
     host: worker-2
 "#;
 
+    struct ManagedRemoteFixture {
+        terminal: bool,
+    }
+    #[async_trait]
+    impl UnitDispatcher for ManagedRemoteFixture {
+        async fn strip_delta_coverage(
+            &self,
+            delta: &WorkspaceDelta,
+        ) -> Result<WorkspaceDelta, String> {
+            Ok(delta.clone())
+        }
+        async fn dispatch_unit(
+            &self,
+            _unit: UnitDispatch,
+            _host: &str,
+        ) -> Result<UnitOutcome, UnitFailure> {
+            Ok(UnitOutcome {
+                output: "remote response".into(),
+                success: true,
+                error: None,
+                workspace_delta: None,
+                warnings: Vec::new(),
+                coverage: if self.terminal {
+                    UnitCoverage::Stream(Vec::new())
+                } else {
+                    UnitCoverage::Partial {
+                        bytes: Vec::new(),
+                        reason: "terminal state not observed".into(),
+                    }
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_remote_dispatch_requires_terminal_evidence_before_drain() {
+        for terminal in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let context = rupu_runtime::managed_work::Context::activate(
+                &root,
+                "66666666-6666-4666-8666-666666666666",
+            )
+            .unwrap();
+            let mut opts = make_opts(
+                Workflow::parse(WF_PLACED).unwrap(),
+                root.join("transcripts"),
+                Arc::new(ManagedRemoteFixture { terminal }),
+            );
+            opts.inputs.insert("what".into(), "fixture".into());
+            opts.run_store = Some(Arc::new(crate::runs::RunStore::new(root.join("runs"))));
+            opts.workflow_yaml = Some(WF_PLACED.into());
+            rupu_runtime::managed_work::scope(Some(context.clone()), run_workflow(opts))
+                .await
+                .unwrap();
+            let snapshot = context.snapshot(100).unwrap();
+            assert_eq!(snapshot.total_unresolved, usize::from(!terminal));
+            if !terminal {
+                assert_eq!(snapshot.entries[0].owner.kind, "remote_unit");
+                assert!(snapshot.entries[0]
+                    .owner
+                    .target
+                    .starts_with("worker-1/run_"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn placed_linear_step_dispatched_through_port() {
         let dir = tempfile::tempdir().unwrap();
@@ -13413,6 +13539,25 @@ steps:
         assert_eq!(
             store.load(&result.run_id).unwrap().status,
             crate::runs::RunStatus::Completed
+        );
+        let mut duplicate = pause_opts(
+            Workflow::parse(WF_SOLO).unwrap(),
+            root.join("transcripts"),
+            Arc::new(PanicFactory),
+            Arc::new(CollectingSink::default()),
+        );
+        duplicate.run_store = Some(store);
+        duplicate.run_id_override = Some(result.run_id.clone());
+        assert!(
+            rupu_runtime::managed_work::scope(None, run_workflow(duplicate))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            rupu_runtime::managed_execution::read_owner(&root.join("runs").join(&result.run_id))
+                .unwrap(),
+            Some(owner),
+            "an unowned duplicate rejected by the run store cannot erase managed provenance"
         );
     }
 

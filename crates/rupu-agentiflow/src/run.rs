@@ -672,6 +672,15 @@ impl LeadDriver for RecordingLead<'_> {
 pub fn run_agentiflow(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, AgentiflowError> {
     validate_run_id(&opts.run_id)?;
     let run_dir = agentiflow_dir(&opts.global).join(&opts.run_id);
+    #[cfg(unix)]
+    let _unowned_lease = if rupu_runtime::managed_work::Context::current()?.is_none() {
+        Some(rupu_runtime::managed_execution::ExecutionLease::claim(
+            &agentiflow_dir(&opts.global),
+            &opts.run_id,
+        )?)
+    } else {
+        None
+    };
     let entry = rupu_runtime::managed_execution::Entry::begin(
         "agentiflow_run",
         &opts.run_id,
@@ -908,6 +917,11 @@ fn run_agentiflow_inner(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, Agen
                 }
                 AgentiflowError::Io(e)
             };
+            if rupu_runtime::managed_work::Context::current()?.is_none() {
+                if let Err(error) = rupu_runtime::managed_execution::write_owner(&run_dir, None) {
+                    return Err(fail(&mut record, error));
+                }
+            }
 
             // ---- envelope and lead ----------------------------------------------------
             let paths = CoveragePaths::new(&workspace, &target_id(&workspace, &id));
