@@ -1,7 +1,7 @@
 //! Durable command lifetime belongs to the private supervisor, not to the
 //! inference future that may return while command cleanup is still running.
 use rupu_runtime::managed_work::{Context, OwnerGuard, OwnerStamp};
-use rupu_tools::command_process::SupervisorObserver;
+use rupu_tools::command_process::{GroupObservation, GroupObservationFailure, SupervisorObserver};
 use std::{ffi::OsString, io, process::ExitStatus};
 use tokio::process::Command;
 
@@ -18,6 +18,7 @@ struct ManagedObserver {
     owner: Option<(Context, OwnerStamp)>,
     admission: Option<OwnerGuard>,
     cancellation: Option<rupu_runtime::managed_work::CancellationWatch>,
+    target_pid: Option<u32>,
 }
 
 impl ManagedObserver {
@@ -27,6 +28,7 @@ impl ManagedObserver {
             owner: None,
             admission: None,
             cancellation: None,
+            target_pid: None,
         }
     }
 
@@ -40,6 +42,16 @@ impl ManagedObserver {
         }
         if let Some((context, stamp)) = &self.owner {
             context.finish(stamp, outcome)?;
+        }
+        Ok(())
+    }
+
+    fn unresolved(&mut self, reason: &str) -> io::Result<()> {
+        if let Some(guard) = self.admission.as_mut() {
+            guard.record_observation_blocker(reason)?;
+            self.admission.take();
+        } else if let Some((context, stamp)) = &self.owner {
+            context.record_observation_blocker(stamp, reason)?;
         }
         Ok(())
     }
@@ -72,6 +84,7 @@ impl SupervisorObserver for ManagedObserver {
     }
 
     fn spawned(&mut self, supervisor_pid: u32, target_pid: u32) -> io::Result<()> {
+        self.target_pid = Some(target_pid);
         if let Some(guard) = self.admission.as_mut() {
             guard.set_running_supervised(target_pid, supervisor_pid)?;
             self.admission.take();
@@ -84,10 +97,39 @@ impl SupervisorObserver for ManagedObserver {
     }
 
     fn reaped(&mut self, _status: ExitStatus) -> io::Result<()> {
-        // Successful/nonzero/signal exits all mean the observed process is no
-        // longer executing. This makes no claim about command success or its
-        // independently recorded detached descendants.
-        self.finish("execution_returned")
+        // A direct-target exit alone cannot finalize command-tree ownership.
+        self.unresolved("command_group_anchor_lost")
+    }
+
+    fn reaped_with_group(
+        &mut self,
+        _status: ExitStatus,
+        group: &GroupObservation,
+    ) -> io::Result<()> {
+        if self.owner.is_none() {
+            return Ok(());
+        }
+        let reason = match group {
+            GroupObservation::Terminal { pgid, .. } if self.target_pid == Some(*pgid) => {
+                return self.finish("execution_returned");
+            }
+            GroupObservation::Terminal { .. } => "command_group_anchor_lost",
+            GroupObservation::Unknown(failure) => match failure {
+                GroupObservationFailure::Unsupported => "command_group_unsupported",
+                GroupObservationFailure::PermissionDenied => "command_group_permission_denied",
+                GroupObservationFailure::Unavailable => "command_group_unavailable",
+                GroupObservationFailure::Malformed => "command_group_malformed",
+                GroupObservationFailure::DeadlineExceeded => "command_group_deadline_exceeded",
+                GroupObservationFailure::AnchorLost => "command_group_anchor_lost",
+                GroupObservationFailure::Incomplete => "command_group_incomplete",
+            },
+        };
+        // Unknown cleanup is not a failed command. Keep the receipt unresolved
+        // and preserve the actual status returned to the invoking tool.
+        if let Err(error) = self.unresolved(reason) {
+            tracing::warn!(%error, "command cleanup uncertainty could not be recorded");
+        }
+        Ok(())
     }
 
     fn cancel_requested(&self) -> io::Result<bool> {
@@ -118,7 +160,15 @@ mod tests {
             .spawned(std::process::id(), std::process::id() + 1)
             .unwrap();
         assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
-        observer.reaped(ExitStatus::from_raw(0)).unwrap();
+        observer
+            .reaped_with_group(
+                ExitStatus::from_raw(0),
+                &GroupObservation::Terminal {
+                    pgid: std::process::id() + 1,
+                    members: 0,
+                },
+            )
+            .unwrap();
         assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
         assert_eq!(context.lock_owner(&stamp).unwrap().stamp(), &stamp);
     }
@@ -145,7 +195,15 @@ mod tests {
         observer
             .spawned(std::process::id(), std::process::id() + 1)
             .unwrap();
-        observer.reaped(ExitStatus::from_raw(0)).unwrap();
+        observer
+            .reaped_with_group(
+                ExitStatus::from_raw(0),
+                &GroupObservation::Terminal {
+                    pgid: std::process::id() + 1,
+                    members: 1,
+                },
+            )
+            .unwrap();
         assert!(observer.owner.is_none());
         assert!(command.as_std().get_envs().next().is_none());
     }
@@ -214,7 +272,63 @@ mod tests {
         assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
         context.request_cancel(&parent_owner).unwrap();
         assert!(observer.cancel_requested().unwrap());
-        observer.reaped(ExitStatus::from_raw(9)).unwrap();
+        observer
+            .reaped_with_group(
+                ExitStatus::from_raw(9),
+                &GroupObservation::Terminal {
+                    pgid: std::process::id() + 1,
+                    members: 1,
+                },
+            )
+            .unwrap();
         assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
+    }
+
+    #[test]
+    fn unsupported_group_observation_preserves_status_and_unresolved_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(temp.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let mut observer = ManagedObserver::new(Some(context.clone()));
+        observer.before_spawn(&mut Command::new("/bin/sh")).unwrap();
+        observer
+            .spawned(std::process::id(), std::process::id() + 1)
+            .unwrap();
+        assert!(observer
+            .reaped_with_group(
+                ExitStatus::from_raw(0),
+                &GroupObservation::Unknown(GroupObservationFailure::Unsupported)
+            )
+            .is_ok());
+        let snapshot = context.snapshot(10).unwrap();
+        assert_eq!(snapshot.total_unresolved, 1);
+        assert_eq!(
+            snapshot.entries[0].observation_blocker.as_deref(),
+            Some("command_group_unsupported")
+        );
+    }
+
+    #[test]
+    fn direct_reap_and_wrong_group_never_publish_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(temp.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let mut observer = ManagedObserver::new(Some(context.clone()));
+        observer.before_spawn(&mut Command::new("/bin/sh")).unwrap();
+        observer
+            .spawned(std::process::id(), std::process::id() + 1)
+            .unwrap();
+        observer.reaped(ExitStatus::from_raw(0)).unwrap();
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+        observer
+            .reaped_with_group(
+                ExitStatus::from_raw(0),
+                &GroupObservation::Terminal {
+                    pgid: std::process::id() + 2,
+                    members: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
     }
 }

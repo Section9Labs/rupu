@@ -50,6 +50,16 @@ pub trait SupervisorObserver {
     fn spawn_failed(&mut self) -> io::Result<()>;
     /// Invoked only after target wait/reap returned its observed exit status.
     fn reaped(&mut self, status: ExitStatus) -> io::Result<()>;
+    /// Stronger group observation retained before the direct target was
+    /// reaped. Durable drain observers must inspect this proof separately
+    /// from the target's ordinary exit status.
+    fn reaped_with_group(
+        &mut self,
+        status: ExitStatus,
+        _group: &GroupObservation,
+    ) -> io::Result<()> {
+        self.reaped(status)
+    }
     /// An optional exact execution cancellation channel. A read failure closes
     /// execution fail-closed; the retained child still must be killed/reaped.
     fn cancel_requested(&self) -> io::Result<bool> {
@@ -114,13 +124,13 @@ async fn supervise_active(
     // The registry has not polled/reaped this child yet.
     let Some(target_pid) = child.id() else {
         if let Ok(status) = child.kill_and_reap().await {
-            let _ = observer.reaped(status);
+            let _ = observer.reaped_with_group(status, &child.group_observation());
         }
         return Err(io::Error::other("spawned command identity unavailable"));
     };
     if let Err(error) = observer.spawned(std::process::id(), target_pid) {
         if let Ok(status) = child.kill_and_reap().await {
-            let _ = observer.reaped(status);
+            let _ = observer.reaped_with_group(status, &child.group_observation());
         }
         return Err(error);
     }
@@ -152,14 +162,14 @@ async fn supervise_active(
             // Delivery or cancellation-channel failure is distinct from
             // independently observed cleanup. Preserve the original error.
             if let Ok(status) = child.kill_and_reap().await {
-                let _ = observer.reaped(status);
+                let _ = observer.reaped_with_group(status, &child.group_observation());
             }
             return Err(error);
         }
         Completion::LeaseClosed | Completion::Cancelled(Ok(())) => child.kill_and_reap().await,
     };
     if let Ok(status) = result.as_ref() {
-        observer.reaped(*status)?;
+        observer.reaped_with_group(*status, &child.group_observation())?;
     }
     result
 }
