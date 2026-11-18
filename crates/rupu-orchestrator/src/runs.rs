@@ -2230,6 +2230,18 @@ impl RunStore {
     /// async callers go through [`RunStore::blocking`].
     pub fn claim_runner(&self, run_id: &str) -> Result<RunnerClaim, RunStoreError> {
         let _lock = self.require_run_json_lock(run_id)?;
+        match rupu_runtime::managed_execution::read_owner(&self.root.join(run_id)) {
+            Ok(Some(owner)) if owner.kind == "remote_unit" => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "remote mirror cannot be claimed as a local execution",
+                )
+                .into());
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
         let mut record = self.load(run_id)?;
         if record.status == RunStatus::Cancelled {
             return Ok(RunnerClaim::Cancelled);

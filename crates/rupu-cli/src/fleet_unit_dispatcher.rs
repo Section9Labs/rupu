@@ -1017,18 +1017,26 @@ impl UnitDispatcher for FleetUnitDispatcher {
                 } else {
                     managed.as_ref().map(|(_, _, child)| child.clone())
                 };
-                let result = rupu_runtime::managed_work::scope(local_context, async {
-                    match self.ship_unit_skills(&conn, &unit, &mut warnings).await {
-                        Ok(Some(shipped)) => {
-                            unit.skills = shipped.skills;
-                            unit.preload_skills = shipped.preload_skills;
-                            self.launch_and_wait(&conn, unit, host, Some(shipped.manifest))
-                                .await
+                let mirror_context = if external {
+                    managed.as_ref().map(|(_, _, child)| child.clone())
+                } else {
+                    None
+                };
+                let result = rupu_cp::node::mirror::with_remote_mirror_context(
+                    mirror_context,
+                    rupu_runtime::managed_work::scope(local_context, async {
+                        match self.ship_unit_skills(&conn, &unit, &mut warnings).await {
+                            Ok(Some(shipped)) => {
+                                unit.skills = shipped.skills;
+                                unit.preload_skills = shipped.preload_skills;
+                                self.launch_and_wait(&conn, unit, host, Some(shipped.manifest))
+                                    .await
+                            }
+                            Ok(None) => self.launch_and_wait(&conn, unit, host, None).await,
+                            Err(error) => Err(error.into()),
                         }
-                        Ok(None) => self.launch_and_wait(&conn, unit, host, None).await,
-                        Err(error) => Err(error.into()),
-                    }
-                })
+                    }),
+                )
                 .await;
                 if let Some((context, owner, _)) = managed {
                     let (coverage, outcome) = match &result {

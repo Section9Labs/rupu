@@ -27,6 +27,21 @@ use rupu_orchestrator::{RunRecord, RunStatus, RunStore, RunStoreError};
 
 use crate::node::protocol::{ArtifactFile, RunSpec};
 
+tokio::task_local! {
+    // Separate from execution ownership: a remote transport must not inherit
+    // local worker authority, but its local mirror needs exact provenance.
+    static REMOTE_MIRROR_CONTEXT: Option<rupu_runtime::managed_work::Context>;
+}
+
+/// Scope mirror publication to the same externally resolved transport that
+/// owns the dispatch receipt. This never supplies process launch ownership.
+pub async fn with_remote_mirror_context<F: std::future::Future>(
+    context: Option<rupu_runtime::managed_work::Context>,
+    future: F,
+) -> F::Output {
+    REMOTE_MIRROR_CONTEXT.scope(context, future).await
+}
+
 /// Errors returned by [`NodeMirror`] operations.
 #[derive(Debug, Error)]
 pub enum MirrorError {
@@ -121,8 +136,49 @@ impl NodeMirror {
         spec: &RunSpec,
     ) -> Result<(), MirrorError> {
         let (run_id, node_id, spec) = (run_id.to_owned(), node_id.to_owned(), spec.clone());
-        self.off_runtime(move |m| m.create_run_blocking(&run_id, &node_id, &spec))
-            .await
+        let remote = REMOTE_MIRROR_CONTEXT.try_with(Clone::clone).ok().flatten();
+        self.off_runtime(move |m| {
+            let Some(context) = remote else {
+                return m.create_run_blocking(&run_id, &node_id, &spec);
+            };
+            let parent = context.owner_stamp()?.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "remote mirror has no dispatch owner",
+                )
+            })?;
+            if parent.kind != "remote_unit" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "remote mirror requires resolved external transport",
+                )
+                .into());
+            }
+            // Admission, the exact target sidecar and the execution lease are
+            // established before run.json appears. A duplicate cannot replace
+            // an incumbent record or its ownership. The receipt names the
+            // actual mirrored ID, even if the transport minted a new one.
+            let entry = rupu_runtime::managed_work::scope_sync(Some(context), || {
+                rupu_runtime::managed_execution::Entry::begin(
+                    "remote_unit",
+                    &run_id,
+                    &m.run_store.root.join(&run_id),
+                    false,
+                )
+            })?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "remote mirror lost managed authority",
+                )
+            })?;
+            m.create_run_blocking(&run_id, &node_id, &spec)?;
+            // Only local publication ended. The parent transport receipt
+            // independently records remote execution and may remain unknown.
+            entry.context.finish(&entry.owner, "execution_returned")?;
+            Ok(())
+        })
+        .await
     }
 
     fn create_run_blocking(
@@ -826,6 +882,93 @@ fn parse_status(s: &str) -> RunStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_remote_mirror_has_exact_provenance_without_adopting_execution() {
+        use rupu_runtime::{
+            managed_execution,
+            managed_work::{self, Context, IntentState},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(temp.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let mut dispatch = context
+            .begin("remote_unit", "ssh_alias/requested_id")
+            .unwrap();
+        dispatch.set_running(None).unwrap();
+        let remote_context = dispatch.context();
+        let dispatch_owner = dispatch.stamp().clone();
+        drop(dispatch);
+        let store = Arc::new(RunStore::new(context.global_dir.join("runs")));
+        let mirror = NodeMirror::new(store.clone());
+        let id = "run_actual_remote_id";
+        managed_work::scope(
+            None,
+            with_remote_mirror_context(
+                Some(remote_context.clone()),
+                mirror.create_run(id, "node_distinct_from_alias", &agent_spec()),
+            ),
+        )
+        .await
+        .unwrap();
+        let owner = managed_execution::read_owner(&store.root.join(id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.kind, "remote_unit");
+        assert_eq!(owner.target, id);
+        assert_eq!(
+            owner.parent_intent.as_deref(),
+            Some(dispatch_owner.intent_id.as_str())
+        );
+        let receipt = context.intent_record(&owner.intent_id).unwrap();
+        assert_eq!(receipt.state, IntentState::Terminal);
+        assert!(receipt
+            .storage_roots
+            .iter()
+            .any(|root| root.kind == "execution" && root.path == store.root.join(id)));
+        assert_eq!(store.load(id).unwrap().status, RunStatus::Running);
+        assert!(
+            store.claim_runner(id).is_err(),
+            "mirrors must not become local executors"
+        );
+        assert_eq!(store.load(id).unwrap().runner_pid, None);
+        assert_eq!(context.snapshot(20).unwrap().total_remote_unresolved, 1);
+        // Refused duplicate publication must preserve the original receipt.
+        assert!(with_remote_mirror_context(
+            Some(remote_context),
+            mirror.create_run(id, "other_node", &agent_spec())
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            managed_execution::read_owner(&store.root.join(id)).unwrap(),
+            Some(owner)
+        );
+        assert_eq!(
+            store.load(id).unwrap().worker_id.as_deref(),
+            Some("node_distinct_from_alias")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_dispatch_cannot_mint_remote_mirror_provenance() {
+        use rupu_runtime::managed_work::Context;
+        let temp = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(temp.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let dispatch = context.begin("placed_unit", "local_alias/run_one").unwrap();
+        let local = dispatch.context();
+        drop(dispatch);
+        let store = Arc::new(RunStore::new(context.global_dir.join("runs")));
+        let mirror = NodeMirror::new(store.clone());
+        assert!(with_remote_mirror_context(
+            Some(local),
+            mirror.create_run("run_one", "node", &agent_spec())
+        )
+        .await
+        .is_err());
+        assert!(!store.root.join("run_one").join("run.json").exists());
+    }
 
     fn agent_spec() -> crate::node::protocol::RunSpec {
         crate::node::protocol::RunSpec {
