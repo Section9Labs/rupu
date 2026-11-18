@@ -267,7 +267,7 @@ fn managed_target(argv: &RunArgv) -> io::Result<(&'static str, String)> {
         RunArgv::Workflow(run) => ("workflow_process", run.run_id.clone()),
         RunArgv::Agentiflow(run) => ("agentiflow_process", run.run_id.clone()),
         RunArgv::SessionCompact(run) => (
-            "session_compaction",
+            "session_compaction_process",
             run.compaction_id
                 .clone()
                 .unwrap_or_else(|| format!("compact_{}", ulid::Ulid::new())),
