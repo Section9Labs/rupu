@@ -966,6 +966,7 @@ mod tests {
             launch_id: "launch_test".into(),
             intent_id: "intent_test".into(),
             parent_intent: None,
+            continuation_of: None,
             kind: kind.into(),
             target: target.into(),
         }
