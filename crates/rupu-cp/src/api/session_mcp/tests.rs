@@ -317,7 +317,7 @@ async fn account_effort_survives_mcp_selection_edit_without_network_or_model_swi
     let (tmp, state, original) = setup();
     std::fs::write(
         tmp.path().join("config.toml"),
-        "[providers.review]\nkind='openai-codex'\n",
+        "[providers.review]\nkind='openai_codex'\n",
     )
     .unwrap();
     let (status, saved) = request(state.clone(), "PUT", "/api/sessions/ses_fixture/settings", json!({"revision":0,"provider":"review","model":"gpt-6.1-sol","effort":"high","tools":null})).await;

@@ -214,8 +214,8 @@ mod tests {
     }
     #[test]
     fn account_effort_advertisement_resolves_kind_and_keeps_account_identity() {
-        let config: rupu_config::Config = toml::from_str("[providers.review]\nkind='openai-codex'\n[providers.openai]\nkind='openai-compatible'\ndefault_model='gpt-6.1-sol'\nbase_url='http://localhost'\n").unwrap();
-        let catalog: Vec<CatalogProvider> = ["review", "openai", "unknown"]
+        let config: rupu_config::Config = toml::from_str("[providers.review]\nkind='openai_codex'\n[providers.openai]\nkind='openai-compatible'\ndefault_model='gpt-6.1-sol'\nbase_url='http://localhost'\n").unwrap();
+        let catalog: Vec<CatalogProvider> = ["review", "openai", "unknown", "codex"]
             .into_iter()
             .map(|provider| CatalogProvider {
                 provider: provider.into(),
@@ -242,6 +242,11 @@ mod tests {
         assert_eq!(
             value[2]["models"][0]["reasoning_levels"],
             serde_json::json!([])
+        );
+        assert_eq!(value[3]["provider"], "codex");
+        assert_eq!(
+            value[3]["models"][0]["reasoning_levels"],
+            value[0]["models"][0]["reasoning_levels"]
         );
     }
 

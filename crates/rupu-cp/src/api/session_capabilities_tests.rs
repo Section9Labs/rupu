@@ -713,7 +713,7 @@ async fn account_effort_capability_read_uses_project_kind_without_changing_recor
     let project = PathBuf::from(record["project_root"].as_str().unwrap());
     fs::create_dir_all(project.join(".rupu")).unwrap();
     let path = project.join(".rupu/config.toml");
-    fs::write(&path, "[providers.review]\nkind='openai-codex'\n").unwrap();
+    fs::write(&path, "[providers.review]\nkind='openai_codex'\n").unwrap();
     write_json(
         &session_dir(&state).join("settings.json"),
         &json!({"revision":3,"provider":"review","model":"gpt-6.1-sol","effort":"high","tools":null}),

@@ -25,9 +25,11 @@ pub struct SessionSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<crate::session_mcp::FrozenSelection>,
 }
-/// Conservative adapter-supported controls. Unknown/custom models retain provider defaults.
+/// Conservative adapter-supported controls. Use dispatchable factory kinds,
+/// not display labels (e.g. `openai-codex` is not a factory kind).
+/// Unknown/custom providers and models retain provider defaults.
 pub fn reasoning_levels(provider: &str, model: &str) -> &'static [&'static str] {
-    if matches!(provider, "openai" | "openai-codex")
+    if matches!(provider, "openai" | "openai_codex" | "codex")
         && rupu_providers::openai_codex::model_supports_reasoning(model)
     {
         &["auto", "low", "medium", "high"]
@@ -259,7 +261,7 @@ mod tests {
     #[test]
     fn account_effort_uses_declared_kind_not_account_spelling() {
         let config: rupu_config::Config = toml::from_str(
-            "[providers.review]\nkind = 'anthropic'\n[providers.openai]\nkind = 'openai-compatible'\ndefault_model = 'gpt-6.1-sol'\nbase_url = 'http://localhost'\n",
+            "[providers.review]\nkind = 'anthropic'\n[providers.codex_account]\nkind = 'openai_codex'\n[providers.invalid_kind]\nkind = 'openai-codex'\n[providers.openai]\nkind = 'openai-compatible'\ndefault_model = 'gpt-6.1-sol'\nbase_url = 'http://localhost'\n",
         ).unwrap();
         assert!(
             reasoning_levels_with_config(&config, "review", "claude-sonnet-4-6").contains(&"high")
@@ -267,10 +269,32 @@ mod tests {
         assert!(reasoning_levels_with_config(&config, "openai", "gpt-6.1-sol").is_empty());
         assert!(reasoning_levels_with_config(&config, "openai-unknown", "gpt-6.1-sol").is_empty());
         assert!(reasoning_levels_with_config(&config, "review", "unknown-model").is_empty());
-        assert_eq!(
-            reasoning_levels_with_config(&config, "openai-codex", "gpt-6.1-sol"),
-            reasoning_levels("openai-codex", "gpt-6.1-sol")
-        );
+        for provider in ["codex_account", "openai_codex", "codex"] {
+            assert_eq!(
+                reasoning_levels_with_config(&config, provider, "gpt-6.1-sol"),
+                reasoning_levels("openai", "gpt-6.1-sol")
+            );
+            SessionSettings {
+                provider: Some(provider.into()),
+                model: Some("gpt-6.1-sol".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            }
+            .validate_with_config(&config)
+            .unwrap();
+        }
+        for unsupported in ["openai-codex", "invalid_kind"] {
+            assert!(reasoning_levels_with_config(&config, unsupported, "gpt-6.1-sol").is_empty());
+            assert!(SessionSettings {
+                provider: Some(unsupported.into()),
+                model: Some("gpt-6.1-sol".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            }
+            .validate_with_config(&config)
+            .is_err());
+        }
+        assert!(reasoning_levels("openai-codex", "gpt-6.1-sol").is_empty());
     }
 
     #[test]
