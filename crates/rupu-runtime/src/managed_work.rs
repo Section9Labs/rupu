@@ -80,7 +80,10 @@ pub struct StorageRoot {
 pub struct IntentRecord {
     pub owner: OwnerStamp,
     pub state: IntentState,
+    /// Actual execution process, never the supervising helper.
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_pid: Option<u32>,
     pub outcome: Option<String>,
     #[serde(default)]
     pub cancel_requested: bool,
@@ -454,6 +457,7 @@ impl Context {
                 owner: stamp.clone(),
                 state: IntentState::Admitted,
                 pid: None,
+                supervisor_pid: None,
                 outcome: None,
                 cancel_requested: false,
                 storage_roots: storage_roots.into_iter().collect(),
@@ -828,6 +832,36 @@ impl OwnerGuard {
         self.persist()
     }
     pub fn set_running(&mut self, pid: Option<u32>) -> io::Result<()> {
+        if self.stamp.kind == "command_supervisor" {
+            return Err(invalid(
+                "managed commands require separate target and supervisor PIDs",
+            ));
+        }
+        self.set_running_identity(pid, None)
+    }
+
+    /// The receipt keeps target and helper distinct. These recorded PIDs are
+    /// observation data, not permission to signal a process later by saved ID.
+    pub fn set_running_supervised(
+        &mut self,
+        target_pid: u32,
+        supervisor_pid: u32,
+    ) -> io::Result<()> {
+        if self.stamp.kind != "command_supervisor"
+            || target_pid == 0
+            || supervisor_pid == 0
+            || target_pid == supervisor_pid
+        {
+            return Err(invalid("invalid managed command supervisor identity"));
+        }
+        self.set_running_identity(Some(target_pid), Some(supervisor_pid))
+    }
+
+    fn set_running_identity(
+        &mut self,
+        pid: Option<u32>,
+        supervisor_pid: Option<u32>,
+    ) -> io::Result<()> {
         self.ensure_open()?;
         if pid == Some(0) {
             return Err(invalid("invalid managed process PID"));
@@ -840,11 +874,15 @@ impl OwnerGuard {
         if record.state == IntentState::Terminal {
             return Err(denied("managed intent is terminal"));
         }
-        if record.state == IntentState::Running && record.pid != pid {
-            return Err(denied("managed running process identity changed"));
+        if record.state == IntentState::Running {
+            if record.pid != pid || record.supervisor_pid != supervisor_pid {
+                return Err(denied("managed running process identity changed"));
+            }
+            return self.flush();
         }
         record.state = IntentState::Running;
         record.pid = pid;
+        record.supervisor_pid = supervisor_pid;
         self.persist()
     }
     /// Only call from an authoritative outcome, failed spawn before launch, or
@@ -1151,6 +1189,13 @@ impl Journal {
                 || !valid_text(&owner.kind, 64)
                 || !valid_text(&owner.target, 1024)
                 || record.pid == Some(0)
+                || record.supervisor_pid.is_some_and(|pid| {
+                    pid == 0
+                        || Some(pid) == record.pid
+                        || record.pid.is_none()
+                        || owner.kind != "command_supervisor"
+                        || record.state == IntentState::Admitted
+                })
                 || (record.state == IntentState::Terminal) != record.outcome.is_some()
                 || record.outcome.as_deref().is_some_and(|o| {
                     !matches!(
@@ -1829,6 +1874,26 @@ mod tests {
         assert!(context
             .with_fenced_revision(fenced.revision, |_| Ok(()))
             .is_err());
+    }
+
+    #[test]
+    fn supervisor_receipt_preserves_distinct_exact_process_identities() {
+        let (_dir, context) = setup();
+        let mut guard = context.begin("command_supervisor", "command_one").unwrap();
+        assert!(guard.set_running(Some(100)).is_err());
+        assert!(guard.set_running_supervised(0, 101).is_err());
+        assert!(guard.set_running_supervised(100, 100).is_err());
+        guard.set_running_supervised(100, 101).unwrap();
+        guard.set_running_supervised(100, 101).unwrap();
+        assert!(guard.set_running_supervised(102, 101).is_err());
+        assert!(guard.set_running_supervised(100, 103).is_err());
+        let owner = guard.stamp().clone();
+        drop(guard);
+        let receipt = context.intent_record(&owner.intent_id).unwrap();
+        assert_eq!(receipt.pid, Some(100));
+        assert_eq!(receipt.supervisor_pid, Some(101));
+        let mut ordinary = context.begin("agent", "ordinary").unwrap();
+        assert!(ordinary.set_running_supervised(100, 101).is_err());
     }
 
     #[test]

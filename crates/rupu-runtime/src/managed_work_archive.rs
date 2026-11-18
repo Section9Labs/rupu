@@ -42,6 +42,8 @@ struct Proof {
     schema: String,
     owner: OwnerStamp,
     pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervisor_pid: Option<u32>,
     outcome: String,
     storage_roots: Vec<StorageRoot>,
 }
@@ -54,6 +56,7 @@ impl Proof {
             schema: ARCHIVE_SCHEMA.into(),
             owner: record.owner.clone(),
             pid: record.pid,
+            supervisor_pid: record.supervisor_pid,
             outcome: record
                 .outcome
                 .clone()
@@ -74,6 +77,12 @@ impl Proof {
             || !valid_text(&owner.kind, 64)
             || !valid_text(&owner.target, 1024)
             || self.pid == Some(0)
+            || self.supervisor_pid.is_some_and(|pid| {
+                pid == 0
+                    || Some(pid) == self.pid
+                    || self.pid.is_none()
+                    || owner.kind != "command_supervisor"
+            })
             || owner
                 .parent_intent
                 .as_ref()
@@ -99,6 +108,7 @@ impl Proof {
             owner: self.owner,
             state: IntentState::Terminal,
             pid: self.pid,
+            supervisor_pid: self.supervisor_pid,
             outcome: Some(self.outcome),
             cancel_requested: requested,
             storage_roots: self.storage_roots,
@@ -632,6 +642,20 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_identity_is_retained_in_immutable_receipts() {
+        let (_dir, context) = setup();
+        let mut guard = context.begin("command_supervisor", "one").unwrap();
+        guard.set_running_supervised(100, 101).unwrap();
+        let owner = guard.stamp().clone();
+        guard.terminal("process_exited").unwrap();
+        drop(guard);
+        context.compact_settled().unwrap();
+        let receipt = context.intent_record(&owner.intent_id).unwrap();
+        assert_eq!(receipt.pid, Some(100));
+        assert_eq!(receipt.supervisor_pid, Some(101));
+    }
+
+    #[test]
     fn missing_or_corrupt_archive_cannot_authorize_continuation() {
         let (dir, context) = setup();
         let owner = context
@@ -764,6 +788,7 @@ mod tests {
                     owner,
                     state: IntentState::Terminal,
                     pid: None,
+                    supervisor_pid: None,
                     outcome: Some("completed".into()),
                     cancel_requested: false,
                     storage_roots: Vec::new(),
