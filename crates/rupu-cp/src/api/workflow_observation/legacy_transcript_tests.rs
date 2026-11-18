@@ -260,3 +260,51 @@ fn legacy_unspecified_branch_cannot_hide_disagreeing_recorded_branches() {
     recapture(&s, &mut q);
     assert!(member::initial(&s, ID, WS, &q).is_err());
 }
+
+#[test]
+fn typed_agent_started_unit_identity_must_match_selected_legacy_unit() {
+    let (_tmp, s, transcript, mut q) = legacy_fixture("unit_started");
+    let file = s.run_store.root.join(ID).join("events.jsonl");
+    let mut rows: Vec<Value> = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.push(json!({"type":"agent_started","run_id":ID,"step_id":"same-step",
+        "agent":"reviewer","agent_run_id":"run_agent","transcript_path":transcript,"unit_index":28}));
+    fs::write(file, lines(&rows)).unwrap();
+    recapture(&s, &mut q);
+    assert_eq!(
+        s.workflow_observations.snapshots.lock().unwrap()[0].header["sections"]["events"]
+            ["malformed_rows"],
+        0
+    );
+    assert!(member::initial(&s, ID, WS, &q).is_err());
+}
+#[test]
+fn remote_sibling_unit_does_not_poison_selected_local_conversation() {
+    let (_tmp, s, transcript, mut q) = legacy_fixture("unit_started");
+    let file = s.run_store.root.join(ID).join("events.jsonl");
+    let mut rows: Vec<Value> = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let sibling_path = transcript.with_file_name("sibling.jsonl");
+    rows.push(
+        json!({"type":"unit_started","run_id":ID,"step_id":"same-step","index":28,
+        "unit_key":"another area","transcript_path":sibling_path,"host":"remote"}),
+    );
+    fs::write(file, lines(&rows)).unwrap();
+    fs::write(
+        s.run_store.root.join(ID).join("attempts.jsonl"),
+        lines(&[json!({
+            "v":1,"step_id":"same-step","unit_index":28,"agent_run_id":"run_sibling",
+            "transcript_path":sibling_path,"host":"remote","started_at":"2026-11-09T10:00:00Z"
+        })]),
+    )
+    .unwrap();
+    recapture(&s, &mut q);
+    let verified = member::initial(&s, ID, WS, &q).unwrap();
+    assert_eq!(verified.authority.path, transcript.to_str().unwrap());
+}

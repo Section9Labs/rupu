@@ -69,16 +69,19 @@ pub(super) fn child(
                 "legacy transcript attribution capture incomplete",
             ));
         }
-        let parent_step = if let Some(parent) = items {
+        let (parent_step, parent_remote) = if let Some(parent) = items {
             let position = capture
                 .result_records
                 .get(parent)
                 .ok_or_else(|| ApiError::conflict("legacy aggregate parent unavailable"))?;
             let row: Value = serde_json::from_slice(&capture.sections["results"][*position])
                 .expect("captured JSON");
-            Some(string(&row["value"], "step_id", 1024)?)
+            (
+                Some(string(&row["value"], "step_id", 1024)?),
+                remote(&row["value"]),
+            )
         } else {
-            None
+            (None, false)
         };
         for bytes in rows {
             check_cancel(cancel)?;
@@ -147,10 +150,18 @@ pub(super) fn child(
                     ));
                 }
             }
-            if other_step == Some(step.as_str()) && remote(value) {
-                return Err(ApiError::conflict(
-                    "legacy member step records remote execution",
-                ));
+            let step_placement = section == "events"
+                && value["type"] == "step_started"
+                && value["run_id"] == root
+                && other_step == Some(step.as_str());
+            let same_unit = other_step == Some(step.as_str())
+                && unit
+                    .zip(recorded_unit.and_then(Value::as_u64))
+                    .is_some_and(|(a, b)| a == b)
+                && other_child.is_none_or(str::is_empty)
+                && other_path.is_none_or(str::is_empty);
+            if (step_placement || same_source || same_unit) && (remote(value) || parent_remote) {
+                return Err(ApiError::conflict("legacy member records remote execution"));
             }
             // Separate retry runs may use the same unit; they must not supply
             // the selected run's identity or redirect its exact recorded path.
