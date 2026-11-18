@@ -273,3 +273,102 @@ async fn session_stop_during_compaction_preserves_history() {
             Event::Compaction { .. }
         )));
 }
+
+struct ChildWaitLauncher {
+    waiting: std::sync::Arc<tokio::sync::Notify>,
+    finished: std::sync::Mutex<Vec<String>>,
+}
+#[async_trait::async_trait]
+impl rupu_tools::Launcher for ChildWaitLauncher {
+    async fn check(
+        &self,
+        _: &rupu_tools::ChildRequest,
+        _: &rupu_tools::ToolContext,
+    ) -> Result<(), rupu_tools::LaunchError> {
+        Ok(())
+    }
+    async fn launch(
+        &self,
+        _: rupu_tools::ChildRequest,
+        _: &rupu_tools::ToolContext,
+    ) -> Result<rupu_tools::ChildHandle, rupu_tools::LaunchError> {
+        panic!("join does not launch")
+    }
+    async fn join(
+        &self,
+        _: &rupu_tools::RunIdentity,
+        _: rupu_tools::JoinSet,
+        _: Duration,
+        _: rupu_tools::Until,
+    ) -> Vec<rupu_tools::ChildStatus> {
+        self.waiting.notify_one();
+        std::future::pending().await
+    }
+    async fn finish(&self, from: &rupu_tools::RunIdentity, how: rupu_tools::ParentEnd) {
+        assert_eq!(how, rupu_tools::ParentEnd::Paused);
+        self.finished.lock().unwrap().push(from.run_id.clone());
+    }
+    fn children(&self, _: &rupu_tools::RunIdentity) -> Vec<rupu_tools::ChildStatus> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn session_stop_child_wait_reaches_exact_parent_cleanup_and_another_run_still_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
+    let launcher = std::sync::Arc::new(ChildWaitLauncher {
+        waiting: waiting.clone(),
+        finished: Default::default(),
+    });
+    let mut opts = super::pause_tests::opts_for(
+        Box::new(MockProvider::new(vec![
+            ScriptedTurn::AssistantToolUse {
+                text: None,
+                tool_id: "wait_children".into(),
+                tool_name: "join".into(),
+                tool_input: serde_json::json!({"handles":["existing_child"]}),
+                stop: StopReason::ToolUse,
+            },
+            ScriptedTurn::Panic("must not infer after child wait Stop".into()),
+        ])),
+        None,
+        tmp.path(),
+        tmp.path().join("parent.jsonl"),
+        Vec::new(),
+        "wait for child",
+    );
+    opts.tool_context.services.active_run_cancel = Some(cancel.clone());
+    opts.tool_context.services.launcher = Some(launcher.clone());
+    opts = crate::grant::with_grant(opts, Some(&["join".into()]), &[]).unwrap();
+    let request = tokio::spawn(async move {
+        waiting.notified().await;
+        cancel.cancel();
+    });
+    let result = tokio::time::timeout(Duration::from_secs(2), run_agent(opts))
+        .await
+        .unwrap()
+        .unwrap();
+    request.await.unwrap();
+    assert_eq!(result.status, RunStatus::Aborted);
+    assert_eq!(*launcher.finished.lock().unwrap(), vec!["run_pause_test"]);
+    assert!(result.final_messages.iter().flat_map(|message| &message.content).any(|block|
+        matches!(block, ContentBlock::ToolResult { tool_use_id, is_error:true, content } if tool_use_id == "wait_children" && content.contains("cleanup has not yet been confirmed"))));
+    // This is run-isolation evidence; actual warm-worker survival is a separate
+    // process-level acceptance check owned by the runtime harness.
+    let next = super::pause_tests::opts_for(
+        Box::new(MockProvider::new(vec![ScriptedTurn::AssistantText {
+            text: "next run works".into(),
+            stop: StopReason::EndTurn,
+            input_tokens: 1,
+            output_tokens: 1,
+        }])),
+        None,
+        tmp.path(),
+        tmp.path().join("next.jsonl"),
+        Vec::new(),
+        "another independent run",
+    );
+    assert_eq!(run_agent(next).await.unwrap().status, RunStatus::Ok);
+}

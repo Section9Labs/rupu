@@ -97,14 +97,15 @@ impl Tool for JoinTool {
                     ))
                 }
             };
-            let statuses = launcher
-                .join(
-                    &ctx.identity,
-                    JoinSet::Handles(vec![handle]),
-                    timeout,
-                    Until::All,
-                )
-                .await;
+            let which = JoinSet::Handles(vec![handle]);
+            let Some(statuses) =
+                super::stop::join(&launcher, ctx, which.clone(), timeout, Until::All).await
+            else {
+                return Ok(
+                    super::stop::output(&launcher, ctx, &which, &[], Vec::new(), None)
+                        .timed(started),
+                );
+            };
             let body = statuses
                 .first()
                 .map(legacy_status)
@@ -143,7 +144,12 @@ impl Tool for JoinTool {
                 )))
             }
         };
-        let statuses = launcher.join(&ctx.identity, which, timeout, until).await;
+        let Some(statuses) = super::stop::join(&launcher, ctx, which.clone(), timeout, until).await
+        else {
+            return Ok(
+                super::stop::output(&launcher, ctx, &which, &[], Vec::new(), None).timed(started),
+            );
+        };
         let children: Vec<Value> = statuses.iter().map(ChildStatus::to_json).collect();
         Ok(ok(json!({ "children": children }).to_string()).timed(started))
     }
