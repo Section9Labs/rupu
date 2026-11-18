@@ -206,7 +206,19 @@ fn copied_recorded_target_has_bounded_pages() {
         assert!(page["rows"].as_array().unwrap().len() <= 40);
         samples.push(json!({"section":section,"bytes":bytes,"milliseconds":start.elapsed().as_millis(),"matching_rows":page["matching_rows"],"returned_rows":page["rows"].as_array().unwrap().len()}));
     }
-    let report = json!({"capture_ms":capture_ms,"overview":overview["rows"],"evidence":overview["evidence"],"pages":samples,"scope":"Copied genuine ledger through observation reader; no HTTP, provider or GUI claim"});
+    let query_sample = std::env::var("C18_COVERAGE_QUERY").ok().map(|query| {
+        let mut req=request("files"); req.q=query;
+        let start=Instant::now(); let page=read(owner.clone(),req,40).unwrap();
+        assert!(!page["rows"].as_array().unwrap().is_empty());
+        json!({"milliseconds":start.elapsed().as_millis(),"rows":page["rows"].as_array().unwrap().len(),"evidence":page["evidence"]})
+    });
+    let concern_sample = std::env::var("C18_COVERAGE_CONCERN").ok().map(|query| {
+        let mut req=request("gaps"); req.q=query;
+        let start=Instant::now(); let page=read(owner.clone(),req,40).unwrap();
+        assert!(!page["evidence"]["reasons"].as_array().unwrap().contains(&json!("audit_projection_work_limit")));
+        json!({"milliseconds":start.elapsed().as_millis(),"rows":page["rows"].as_array().unwrap().len(),"matching_rows":page["matching_rows"],"evidence":page["evidence"]})
+    });
+    let report = json!({"capture_ms":capture_ms,"overview":overview["rows"],"evidence":overview["evidence"],"pages":samples,"late_query":query_sample,"concern_query":concern_sample,"scope":"Copied genuine ledger through observation reader; no HTTP, provider or GUI claim"});
     std::fs::write(
         PathBuf::from(root).join("observation-acceptance.json"),
         serde_json::to_vec_pretty(&report).unwrap(),
@@ -247,4 +259,54 @@ fn path_query_scans_past_earlier_file_projection_limit() {
         .as_array()
         .unwrap()
         .contains(&json!("query_scoped")));
+}
+
+#[test]
+fn concern_query_preserves_in_scope_files_for_gap_review() {
+    let (dir, owner, _guard) = setup(0);
+    let root = dir.path().join(".rupu/coverage/target");
+    std::fs::write(root.join("catalog.yaml"),"concerns:\n- id: authz-check\n  name: Authorization\n  description: Check authorization\n  applicable_globs: ['**']\nsources: {}\nrender_modes: {}\n").unwrap();
+    let row = json!({"kind":"read","path":"src/a.rs","line_range":[1,10],"tool":"read","run_id":"run_onlyfile","model":"test","surface":"session","at":"2026-11-18T00:00:00Z"});
+    std::fs::write(root.join("files.jsonl"), row.to_string() + "\n").unwrap();
+    let mut req = request("gaps");
+    req.q = "authz-check".into();
+    let page = read(owner, req, 40).unwrap();
+    assert_eq!(
+        page["rows"],
+        json!([{"concern_id":"authz-check","file":"src/a.rs"}])
+    );
+}
+#[test]
+fn run_query_retains_a_file_only_contribution() {
+    let (dir, owner, _guard) = setup(0);
+    let root = dir.path().join(".rupu/coverage/target");
+    let row = json!({"kind":"read","path":"src/a.rs","line_range":[1,10],"tool":"read","run_id":"run_onlyfile","model":"test","surface":"session","at":"2026-11-18T00:00:00Z"});
+    std::fs::write(root.join("files.jsonl"), row.to_string() + "\n").unwrap();
+    let mut req = request("runs");
+    req.q = "run_onlyfile".into();
+    let page = read(owner, req, 40).unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["run_id"], "run_onlyfile");
+    assert_eq!(page["rows"][0]["files_touched"], 1);
+}
+
+#[test]
+fn concern_query_excludes_unrelated_assertions_from_audit_work() {
+    let (dir, owner, _guard) = setup(11_000);
+    let root = dir.path().join(".rupu/coverage/target");
+    std::fs::write(root.join("catalog.yaml"), "concerns:\n- id: authz-check\n  name: Authorization\n  description: Check authorization\n  applicable_globs: ['**']\n- id: test\n  name: Other\n  description: Other concern\n  applicable_globs: ['**']\nsources: {}\nrender_modes: {}\n").unwrap();
+    let mut output = std::fs::File::create(root.join("files.jsonl")).unwrap();
+    for i in 0..1_000 {
+        let row = json!({"kind":"read","path":format!("src/{i}.rs"),"line_range":[1,10],"tool":"read","run_id":"run_onlyfile","model":"test","surface":"session","at":"2026-11-18T00:00:00Z"});
+        writeln!(output, "{row}").unwrap();
+    }
+    drop(output);
+    let mut req = request("gaps");
+    req.q = "authz-check".into();
+    let page = read(owner, req, 40).unwrap();
+    assert_eq!(page["matching_rows"], 1000);
+    assert!(!page["evidence"]["reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("audit_projection_work_limit")));
 }

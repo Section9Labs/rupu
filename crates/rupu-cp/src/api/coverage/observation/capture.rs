@@ -264,10 +264,18 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
     if !query.is_empty() {
         evidence.partial("query_scoped");
     }
-    let (views, files) = files::read(&stamps[0], &mut evidence, query)?;
+    // A concern query needs its in-scope file population to compute gaps; a
+    // path-only prefilter would turn every concern into a false empty audit.
+    let catalog = catalog(&stamps[3], &mut evidence)?;
+    let concern_query = !query.is_empty()
+        && catalog.concerns.iter().any(|c| {
+            serde_json::to_value(c)
+                .is_ok_and(|value| super::searchable(&value, &query.to_lowercase()))
+        });
+    let file_query = if concern_query { "" } else { query };
+    let (views, files) = files::read(&stamps[0], &mut evidence, file_query)?;
     let assertions: Vec<ConcernAssertion> = read_lines(&stamps[1], &mut evidence)?;
     let mut findings: Vec<FindingRecord> = read_lines(&stamps[2], &mut evidence)?;
-    let catalog = catalog(&stamps[3], &mut evidence)?;
     let tags: Vec<TagEvent> = read_lines(&stamps[4], &mut evidence)?;
     rupu_coverage::fold_tags(&mut findings, &tags);
     let assertion_lines = assertions.len();
@@ -301,17 +309,31 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
         evidence.partial("run_projection_work_limit");
         Vec::new()
     };
-    let audit_work = catalog
+    let mut audit_catalog = catalog.clone();
+    let mut audit_assertions = assertions.clone();
+    if concern_query {
+        audit_catalog.concerns.retain(|c| {
+            serde_json::to_value(c)
+                .is_ok_and(|value| super::searchable(&value, &query.to_lowercase()))
+        });
+        let ids: std::collections::BTreeSet<_> = audit_catalog
+            .concerns
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        audit_assertions.retain(|a| ids.contains(a.concern_id.as_str()));
+    }
+    let audit_work = audit_catalog
         .concerns
         .len()
-        .saturating_mul(views.len() + assertions.len())
-        + views.len().saturating_mul(assertions.len());
+        .saturating_mul(views.len() + audit_assertions.len())
+        + views.len().saturating_mul(audit_assertions.len());
     let audit = if audit_work <= AUDIT_WORK {
         Some(rupu_coverage::audit::generate::audit_records(
             &owner.target,
-            &catalog,
+            &audit_catalog,
             &views,
-            &assertions,
+            &audit_assertions,
             &findings,
         ))
     } else {

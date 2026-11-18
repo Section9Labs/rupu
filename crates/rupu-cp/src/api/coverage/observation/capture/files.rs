@@ -29,10 +29,19 @@ pub(super) fn read(
         1_000_000,
         128 * 1024 * 1024,
         |event: FileTouchEvent, evidence| {
+            let attribution = event.attribution();
             if !query.is_empty()
-                && !event
-                    .path()
-                    .is_some_and(|p| p.to_lowercase().contains(&query))
+                && ![
+                    event.path(),
+                    Some(attribution.run_id.as_str()),
+                    Some(attribution.model.as_str()),
+                    attribution.agent.as_deref(),
+                    attribution.provider.as_deref(),
+                    attribution.codename.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|text| text.to_lowercase().contains(&query))
             {
                 return true;
             }
