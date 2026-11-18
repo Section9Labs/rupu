@@ -308,3 +308,27 @@ fn remote_sibling_unit_does_not_poison_selected_local_conversation() {
     let verified = member::initial(&s, ID, WS, &q).unwrap();
     assert_eq!(verified.authority.path, transcript.to_str().unwrap());
 }
+
+#[test]
+fn legacy_member_inherits_remote_aggregate_parent_placement() {
+    let (_tmp, s, transcript, mut q) = legacy_fixture("unit_started");
+    let mut value = result(1);
+    value["run_id"] = json!("");
+    value["transcript_path"] = json!("");
+    value["host"] = json!("remote");
+    value["items"][0]["run_id"] = json!("run_agent");
+    value["items"][0]["index"] = json!(27);
+    value["items"][0]["transcript_path"] = json!(transcript);
+    fs::write(
+        s.run_store.root.join(ID).join("step_results.jsonl"),
+        lines(&[value]),
+    )
+    .unwrap();
+    recapture(&s, &mut q);
+    assert_eq!(
+        s.workflow_observations.snapshots.lock().unwrap()[0].header["sections"]["results"]
+            ["malformed_rows"],
+        0
+    );
+    assert!(member::initial(&s, ID, WS, &q).is_err());
+}
