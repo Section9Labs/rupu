@@ -1419,11 +1419,12 @@ pub async fn run_workflow(
         })
         .transpose()?;
     let child_context = entry.as_ref().map(|entry| entry.context.clone());
-    let result = rupu_runtime::managed_work::scope(
-        child_context,
-        MANAGED_CANCEL.scope(token, run_workflow_inner(opts)),
-    )
-    .await;
+    // Keep the large workflow state machine off the nested task-local wrappers'
+    // stack. The allocation remains owned here and is dropped before our leases.
+    let execution = Box::pin(run_workflow_inner(opts));
+    let result =
+        rupu_runtime::managed_work::scope(child_context, MANAGED_CANCEL.scope(token, execution))
+            .await;
     drop(monitor);
     if let Some(entry) = entry {
         let outcome = match &result {
@@ -13389,11 +13390,13 @@ steps:
     /// A `StepFactory` that hands out a single pre-built provider (once).
     struct OneShotFactory {
         provider: Mutex<Option<Box<dyn LlmProvider>>>,
+        assembler: Option<Arc<rupu_runtime::assembly::RunAssembler>>,
     }
     impl OneShotFactory {
         fn new(p: Box<dyn LlmProvider>) -> Self {
             Self {
                 provider: Mutex::new(Some(p)),
+                assembler: None,
             }
         }
     }
@@ -13439,7 +13442,11 @@ steps:
                 .unwrap()
                 .take()
                 .expect("OneShotFactory: provider already taken");
-            make_agent_opts(provider, agent_name, request)
+            let mut launch = make_agent_opts(provider, agent_name, request)?;
+            if let Some(assembler) = &self.assembler {
+                launch.assembler = assembler.clone();
+            }
+            Ok(launch)
         }
     }
 
@@ -13514,14 +13521,16 @@ steps:
             "33333333-3333-4333-8333-333333333333",
         )
         .unwrap();
-        let factory = Arc::new(OneShotFactory::new(Box::new(MockProvider::new(vec![
+        let mut factory = OneShotFactory::new(Box::new(MockProvider::new(vec![
             ScriptedTurn::AssistantText {
                 text: "done".into(),
                 stop: StopReason::EndTurn,
                 input_tokens: 1,
                 output_tokens: 1,
             },
-        ]))));
+        ])));
+        factory.assembler = Some(crate::testing::assembler_at(&root));
+        let factory = Arc::new(factory);
         let mut opts = pause_opts(
             Workflow::parse(WF_SOLO).unwrap(),
             root.join("transcripts"),
