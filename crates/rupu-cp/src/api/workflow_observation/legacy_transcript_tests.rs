@@ -190,7 +190,11 @@ fn legacy_selected_unit_cannot_borrow_conflicting_attempt_identity() {
             other["finished_at"] = json!("2026-11-09T10:01:00Z");
         }
         fs::write(
-            s.run_store.root.join(ID).join(format!("{section}.jsonl")),
+            s.run_store.root.join(ID).join(if section == "checkpoints" {
+                "unit_checkpoints.jsonl"
+            } else {
+                "attempts.jsonl"
+            }),
             lines(&[other]),
         )
         .unwrap();
@@ -332,3 +336,6 @@ fn legacy_member_inherits_remote_aggregate_parent_placement() {
     );
     assert!(member::initial(&s, ID, WS, &q).is_err());
 }
+
+#[path = "legacy_transcript_recorded.rs"]
+mod recorded;
