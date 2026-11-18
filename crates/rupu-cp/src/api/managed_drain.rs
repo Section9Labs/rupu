@@ -157,11 +157,22 @@ fn context(state: &AppState, host: Option<&str>) -> ApiResult<Context> {
             "managed drain requires an authenticated, app-started local runtime",
         ));
     }
-    state.managed_work.clone().ok_or_else(|| {
+    let context = state.managed_work.clone().ok_or_else(|| {
         ApiError::not_available(
             "this runtime has process identity but no managed producer ownership",
         )
-    })
+    })?;
+    if context.parent_intent.is_some()
+        || !state
+            .managed_runtime
+            .as_ref()
+            .is_some_and(|identity| identity.matches_launch(&context.launch_id))
+    {
+        return Err(ApiError::not_available(
+            "managed process and admission identities differ",
+        ));
+    }
+    Ok(context)
 }
 
 fn io_error(error: std::io::Error) -> ApiError {
@@ -704,6 +715,19 @@ mod tests {
         assert!(context(&state, Some("remote")).is_err());
         state.managed_work = None;
         assert!(context(&state, None).is_err());
+    }
+
+    #[test]
+    fn different_process_launch_cannot_borrow_admission_authority() {
+        let (_temp, mut state, _) = fixture();
+        state.managed_runtime = Some(
+            crate::managed_runtime::ManagedProcessIdentity::from_launch_id(
+                "452b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+            )
+            .unwrap(),
+        );
+        assert!(context(&state, None).is_err());
+        assert!(!enabled(&state));
     }
 
     #[test]

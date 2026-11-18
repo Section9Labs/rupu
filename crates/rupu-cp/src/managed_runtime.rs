@@ -1,7 +1,7 @@
 //! Identity of a managed control-plane process, never execution ownership.
 //!
-//! Detached workers and runs do not currently record a managed launch ID.
-//! Consumers must not infer that this process may drain or stop their work.
+//! This identity alone conveys no execution ownership. Consumers must negotiate
+//! the separate managed-drain contract before reviewing or stopping owned work.
 
 use serde::Serialize;
 
@@ -18,6 +18,10 @@ pub struct ManagedProcessIdentity {
 }
 
 impl ManagedProcessIdentity {
+    pub(crate) fn matches_launch(&self, launch_id: &str) -> bool {
+        self.launch_id == launch_id && self.pid == std::process::id()
+    }
+
     pub(crate) fn from_launch_id(launch_id: &str) -> Result<Self, &'static str> {
         // Match the CLI bootstrap's UUID spelling and bound before copying.
         let bytes = launch_id.as_bytes();
