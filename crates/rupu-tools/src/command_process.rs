@@ -1,12 +1,115 @@
 //! Process-local command ownership. Never accepts a PID from a record or caller.
+use std::ffi::{OsStr, OsString};
 use std::future::{poll_fn, Future};
 use std::io;
-use std::process::{ExitStatus, Output};
+use std::path::PathBuf;
+use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+
+/// Private CLI entry point, handled before normal command parsing.
+pub const SUPERVISOR_MODE: &str = "__rupu-command-supervisor-v1";
+static SUPERVISOR_EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Enable worker-death supervision in the CLI using its exact executable.
+pub fn configure_supervisor(executable: PathBuf) {
+    let _ = SUPERVISOR_EXECUTABLE.set(executable);
+}
+
+/// Build a captured command. The wrapper inherits the caller's exact cwd and
+/// environment policy; its stdin is reserved for a private liveness pipe.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    if let Some(executable) = SUPERVISOR_EXECUTABLE.get() {
+        let mut command = Command::new(executable);
+        command.arg(SUPERVISOR_MODE).arg(program);
+        command
+    } else {
+        Command::new(program)
+    }
+}
+
+/// Run in a separate CLI process. No protocol is written to stdout.
+pub async fn supervise(args: impl IntoIterator<Item = OsString>) -> io::Result<ExitStatus> {
+    let mut args = args.into_iter();
+    let program = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing supervised command"))?;
+    let mut control = Control::new()?;
+    let registry = Arc::new(Registry::default());
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = registry.spawn(&mut command)?;
+    tokio::select! {
+        result = child.stream_to_parent() => {
+            if result.is_err() {
+                let _ = child.kill_and_reap().await;
+            }
+            result
+        },
+        // Only EOF is sent by the parent. Any unexpected control input or
+        // read failure also closes the lease rather than extending execution.
+        _ = control.closed() => {
+            child.kill_and_reap().await
+        }
+    }
+}
+
+#[cfg(unix)]
+struct Control(tokio::io::unix::AsyncFd<std::os::fd::BorrowedFd<'static>>);
+
+#[cfg(unix)]
+impl Control {
+    fn new() -> io::Result<Self> {
+        let fd = rustix::stdio::stdin();
+        let flags = rustix::fs::fcntl_getfl(fd)?;
+        rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+        match rustix::io::read(fd, &mut [0u8; 1]) {
+            Err(rustix::io::Errno::AGAIN) => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "command lease closed before spawn",
+                ))
+            }
+        }
+        Ok(Self(tokio::io::unix::AsyncFd::new(fd)?))
+    }
+
+    async fn closed(&mut self) -> io::Result<()> {
+        loop {
+            let mut ready = self.0.readable().await?;
+            match ready.try_io(|fd| {
+                rustix::io::read(fd.get_ref(), &mut [0u8; 1])
+                    .map(|_| ())
+                    .map_err(io::Error::from)
+            }) {
+                Ok(result) => return result,
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct Control(tokio::io::Stdin);
+
+#[cfg(not(unix))]
+impl Control {
+    fn new() -> io::Result<Self> {
+        Ok(Self(tokio::io::stdin()))
+    }
+    async fn closed(&mut self) -> io::Result<()> {
+        self.0.read(&mut [0u8; 1]).await.map(|_| ())
+    }
+}
 
 #[derive(Default)]
 struct Registry {
@@ -21,6 +124,7 @@ struct RegistryState {
 
 struct OwnedChild {
     child: Child,
+    supervised: bool,
     terminating: bool,
     waiter: Option<Waker>,
 }
@@ -68,9 +172,29 @@ impl Registry {
         }
         #[cfg(unix)]
         command.process_group(0);
-        command.kill_on_drop(true);
+        let supervised = SUPERVISOR_EXECUTABLE.get().is_some_and(|executable| {
+            command.as_std().get_program() == executable.as_os_str()
+                && command.as_std().get_args().next() == Some(OsStr::new(SUPERVISOR_MODE))
+        });
+        if supervised {
+            command.stdin(Stdio::piped());
+        }
+        // A supervisor must survive worker destruction long enough to handle
+        // control EOF and reap its target. Never SIGKILL it on guard drop.
+        command.kill_on_drop(!supervised);
+        let spawned = command.spawn()?;
+        #[cfg(unix)]
+        if supervised {
+            let control = spawned.stdin.as_ref().expect("piped supervisor control");
+            // std/Tokio creates pipes CLOEXEC atomically. Verify the sole
+            // writer cannot leak into later children and suppress worker EOF.
+            if !rustix::io::fcntl_getfd(control)?.contains(rustix::io::FdFlags::CLOEXEC) {
+                return Err(io::Error::other("supervisor control pipe is inheritable"));
+            }
+        }
         let child = Arc::new(Mutex::new(OwnedChild {
-            child: command.spawn()?,
+            child: spawned,
+            supervised,
             terminating: false,
             waiter: None,
         }));
@@ -92,7 +216,7 @@ impl Registry {
                 // Prevent wait/reap until the final group signal. The unreaped
                 // leader keeps its PID/PGID reserved even if TERM ends it first.
                 owner.terminating = true;
-                signal(&mut owner.child, false);
+                signal(&mut owner, false);
             }
             children
         };
@@ -101,7 +225,7 @@ impl Registry {
         }
         for child in children {
             let mut owner = lock(&child);
-            signal(&mut owner.child, true);
+            signal(&mut owner, true);
             owner.terminating = false;
             let waiter = owner.waiter.take();
             drop(owner);
@@ -113,6 +237,15 @@ impl Registry {
 }
 
 impl CommandGuard {
+    async fn kill_and_reap(&self) -> io::Result<ExitStatus> {
+        signal(&mut lock(&self.child), true);
+        tokio::time::timeout(Duration::from_secs(3), self.wait())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "command did not reap after kill")
+            })?
+    }
+
     /// Current unreaped child identity for capture attribution only.
     pub fn id(&self) -> Option<u32> {
         lock(&self.child).child.id()
@@ -150,6 +283,29 @@ impl CommandGuard {
         })
     }
 
+    async fn stream_to_parent(&self) -> io::Result<ExitStatus> {
+        let (stdout, stderr) = {
+            let mut owner = lock(&self.child);
+            (owner.child.stdout.take(), owner.child.stderr.take())
+        };
+        let forward_stdout = async {
+            let mut target = tokio::io::stdout();
+            if let Some(mut pipe) = stdout {
+                tokio::io::copy(&mut pipe, &mut target).await?;
+            }
+            target.flush().await
+        };
+        let forward_stderr = async {
+            let mut target = tokio::io::stderr();
+            if let Some(mut pipe) = stderr {
+                tokio::io::copy(&mut pipe, &mut target).await?;
+            }
+            target.flush().await
+        };
+        tokio::try_join!(forward_stdout, forward_stderr)?;
+        self.wait().await
+    }
+
     async fn wait(&self) -> io::Result<ExitStatus> {
         poll_fn(|cx| {
             let mut owner = lock(&self.child);
@@ -170,7 +326,7 @@ impl Drop for CommandGuard {
     fn drop(&mut self) {
         // Timeout, task cancellation and read errors stop the entire owned
         // group. Normal completion has already reaped the child, so id is None.
-        signal(&mut lock(&self.child).child, true);
+        signal(&mut lock(&self.child), true);
         let mut state = lock(&self.registry.state);
         state.children.retain(|value| {
             !value.ptr_eq(&Arc::downgrade(&self.child)) && value.strong_count() != 0
@@ -178,7 +334,14 @@ impl Drop for CommandGuard {
     }
 }
 
-fn signal(child: &mut Child, force: bool) {
+fn signal(owner: &mut OwnedChild, force: bool) {
+    if owner.supervised {
+        // Closing the only worker-side writer survives even SIGKILL. The
+        // supervisor owns the real command and performs kill/reap itself.
+        owner.child.stdin.take();
+        return;
+    }
+    let child = &mut owner.child;
     #[cfg(unix)]
     if let Some(pid) = child
         .id()

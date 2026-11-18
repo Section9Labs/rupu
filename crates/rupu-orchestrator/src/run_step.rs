@@ -104,7 +104,7 @@ fn shell_quote(arg: &str) -> String {
 pub async fn execute(r: &ResolvedRun) -> Result<RunStepOutput, RunStepError> {
     let started = Instant::now();
 
-    let mut command = tokio::process::Command::new(&r.cmd);
+    let mut command = command_process::command(&r.cmd);
     command
         .args(&r.args)
         .current_dir(&r.cwd)

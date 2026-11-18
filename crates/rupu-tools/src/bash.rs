@@ -30,7 +30,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 use tokio::time::timeout;
 
 #[derive(Deserialize)]
@@ -219,7 +218,7 @@ impl Tool for BashTool {
             None => i.command.clone(),
         };
 
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = crate::command_process::command("/bin/sh");
         cmd.arg("-c").arg(&script);
         cmd.current_dir(&ctx.workspace.path);
         cmd.env_clear();
