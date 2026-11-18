@@ -17,7 +17,7 @@ const MAX_ENTRIES: usize = 1_000;
 const MAX_FILE_BYTES: u64 = 1_048_576;
 const MAX_ELAPSED: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Observation {
     pub scope: &'static str,
     /// Only the named storage scope was enumerated. The caller must separately
@@ -32,21 +32,21 @@ pub(crate) struct Observation {
     pub uncovered_scopes: Vec<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct ObservedWork {
     pub collection: &'static str,
     pub target: String,
     pub owner: OwnerStamp,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct ExcludedWork {
     pub collection: &'static str,
     pub target: String,
     pub reason: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Blocker {
     pub collection: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +62,8 @@ struct Scan<'a> {
     covered_runs: BTreeSet<String>,
     visited_roots: BTreeSet<(u64, u64, &'static str)>,
     deferred_metadata: BTreeSet<String>,
+    incremental: bool,
+    terminal_owners: Vec<OwnerStamp>,
 }
 
 pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
@@ -82,6 +84,8 @@ pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
         covered_runs: BTreeSet::new(),
         visited_roots: BTreeSet::new(),
         deferred_metadata: BTreeSet::new(),
+        incremental: false,
+        terminal_owners: Vec::new(),
     };
     if !snapshot.complete || snapshot.truncated {
         scan.block("journal", None, "incomplete_journal");
@@ -481,6 +485,33 @@ impl Scan<'_> {
         {
             self.block(collection, Some(id), "record_identity_mismatch");
         } else if value.as_ref().is_some_and(|v| terminal_run(v, collection)) {
+            if self.incremental {
+                match read_file(dir, "managed-execution.json") {
+                    Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(sidecar) if sidecar["schema"] == "rupu.managed_execution.v1" => {
+                            if !sidecar["owner"].is_null() {
+                                match serde_json::from_value::<OwnerStamp>(sidecar["owner"].clone())
+                                {
+                                    Ok(owner)
+                                        if owner.target == id
+                                            && kinds.contains(&owner.kind.as_str()) =>
+                                    {
+                                        self.terminal_owners.push(owner)
+                                    }
+                                    _ => self.block(
+                                        collection,
+                                        Some(id),
+                                        "invalid_terminal_ownership",
+                                    ),
+                                }
+                            }
+                        }
+                        _ => self.block(collection, Some(id), "invalid_terminal_ownership"),
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (), // validated terminal legacy history
+                    Err(_) => self.block(collection, Some(id), "unreadable_terminal_ownership"),
+                }
+            }
             self.covered_runs.insert(id.to_owned());
         } else {
             let current = value.get_or_insert_with(|| serde_json::json!({"id": id}));
@@ -503,6 +534,10 @@ impl Scan<'_> {
             if self.ownership(collection, id, current, kinds) {
                 self.covered_runs.insert(id.to_owned());
             }
+        }
+        // Incremental traversal owns descendant enumeration in its queue.
+        if self.incremental {
+            return;
         }
         // A terminal parent never hides an unfinished nested workflow.
         if let Some(sub) = self.optional_dir(dir, "sub", collection) {
@@ -799,7 +834,7 @@ impl Scan<'_> {
     }
 }
 
-fn safe_target(value: &str) -> bool {
+pub(super) fn safe_target(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 512
         && value
@@ -807,7 +842,7 @@ fn safe_target(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
 }
 
-fn terminal_session_run(record: &Value) -> bool {
+pub(super) fn terminal_session_run(record: &Value) -> bool {
     valid_timestamp(record.get("completed_at"))
         && matches!(
             record.get("status").and_then(Value::as_str),
@@ -815,7 +850,7 @@ fn terminal_session_run(record: &Value) -> bool {
         )
 }
 
-fn terminal_run(record: &Value, collection: &str) -> bool {
+pub(super) fn terminal_run(record: &Value, collection: &str) -> bool {
     let timestamp = if collection == "agentiflows" {
         "ended_at"
     } else {
@@ -828,7 +863,7 @@ fn terminal_run(record: &Value, collection: &str) -> bool {
         )
 }
 
-fn valid_timestamp(value: Option<&Value>) -> bool {
+pub(super) fn valid_timestamp(value: Option<&Value>) -> bool {
     value
         .and_then(Value::as_str)
         .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok())
@@ -852,7 +887,7 @@ fn open_dir(parent: &File, name: &str) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn open_absolute(path: &Path) -> io::Result<File> {
+pub(super) fn open_absolute(path: &Path) -> io::Result<File> {
     use rustix::fs::{open, Mode, OFlags};
     use std::path::Component;
     if !path.is_absolute() {
@@ -882,7 +917,7 @@ fn open_absolute(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn read_file(dir: &File, name: &str) -> io::Result<Vec<u8>> {
+pub(super) fn read_file(dir: &File, name: &str) -> io::Result<Vec<u8>> {
     use rustix::fs::{openat, statat, AtFlags, Mode, OFlags};
     use std::{io::Read, os::unix::fs::MetadataExt};
     if name.contains('/') || name == ".." || name.is_empty() {
@@ -921,6 +956,174 @@ fn read_file(dir: &File, name: &str) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// One bounded unit used by the multi-poll scanner. Traversal and fingerprints
+/// belong to the scanner; these helpers retain the same operator classification.
+#[cfg(unix)]
+pub(super) enum Unit<'a> {
+    Execution { id: &'a str, agentiflow: bool },
+    SessionPage { id: &'a str, offset: usize },
+    Queue { session: &'a str, file: &'a str },
+    Metadata { file: &'a str },
+}
+
+#[cfg(unix)]
+pub(super) struct Leaf {
+    pub observation: Observation,
+    pub covered_runs: BTreeSet<String>,
+    pub deferred_metadata: BTreeSet<String>,
+    pub terminal_owners: Vec<OwnerStamp>,
+    pub next_offset: Option<usize>,
+}
+
+pub(super) fn empty_observation() -> Observation {
+    Observation {
+        scope: "managed_instance_recorded_storage",
+        complete: true,
+        scanned_entries: 0,
+        inspected_records: 0,
+        owned: Vec::new(),
+        blockers: Vec::new(),
+        external: Vec::new(),
+        uncovered_scopes: vec!["external_unregistered_storage", "remote_execution"],
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> Leaf {
+    let mut scan = Scan {
+        snapshot,
+        out: empty_observation(),
+        started: Instant::now(),
+        stopped: false,
+        covered_runs: BTreeSet::new(),
+        visited_roots: BTreeSet::new(),
+        deferred_metadata: BTreeSet::new(),
+        incremental: true,
+        terminal_owners: Vec::new(),
+    };
+    let mut next_offset = None;
+    if let Ok(dir) = open_absolute(path) {
+        match unit {
+            Unit::Execution { id, agentiflow } => scan.execution(
+                &dir,
+                id,
+                if agentiflow {
+                    "agentiflow.json"
+                } else {
+                    "run.json"
+                },
+                if agentiflow {
+                    "agentiflows"
+                } else {
+                    "executions"
+                },
+                if agentiflow {
+                    &["agentiflow_run"]
+                } else {
+                    &["workflow_run", "agent_run"]
+                },
+                0,
+            ),
+            Unit::SessionPage { id, offset } => {
+                if let Some(value) = scan.json(&dir, "session.json", "sessions") {
+                    if value["session_id"].as_str() != Some(id) {
+                        scan.block("sessions", Some(id), "record_identity_mismatch");
+                    } else if let Some(runs) = value["runs"].as_array() {
+                        let active = value["active_run_id"].as_str();
+                        if active.is_some_and(|active| {
+                            !runs.iter().any(|r| {
+                                r["run_id"].as_str() == Some(active) && !terminal_session_run(r)
+                            })
+                        }) {
+                            scan.block("sessions", Some(id), "active_run_not_in_inventory");
+                        }
+                        // A single record is size-bounded; page its rows rather
+                        // than imposing the old thousand-turn history ceiling.
+                        let end = offset.saturating_add(256).min(runs.len());
+                        for run in runs.iter().take(end).skip(offset) {
+                            scan.out.scanned_entries += 1;
+                            let Some(run_id) = run["run_id"].as_str() else {
+                                scan.block("sessions", Some(id), "invalid_run_identity");
+                                continue;
+                            };
+                            if terminal_session_run(run) {
+                                if let Some(owner) =
+                                    run.get("managed_owner").filter(|v| !v.is_null())
+                                {
+                                    match serde_json::from_value::<OwnerStamp>(owner.clone()) {
+                                        Ok(owner)
+                                            if owner.target == format!("{id}/{run_id}")
+                                                && matches!(
+                                                    owner.kind.as_str(),
+                                                    "session_turn" | "session_compaction"
+                                                ) =>
+                                        {
+                                            scan.terminal_owners.push(owner)
+                                        }
+                                        _ => scan.block(
+                                            "sessions",
+                                            Some(id),
+                                            "invalid_terminal_ownership",
+                                        ),
+                                    }
+                                }
+                                scan.covered_runs.insert(run_id.to_owned());
+                            } else if scan.ownership(
+                                "session_turns",
+                                &format!("{id}/{run_id}"),
+                                run,
+                                &["session_turn", "session_compaction"],
+                            ) {
+                                scan.covered_runs.insert(run_id.to_owned());
+                            }
+                        }
+                        if end < runs.len() {
+                            next_offset = Some(end);
+                        }
+                    } else {
+                        scan.block("sessions", Some(id), "missing_run_inventory");
+                    }
+                }
+            }
+            Unit::Queue { session, file } => {
+                if let Some(value) = scan.json(&dir, file, "session_queue") {
+                    if let Some(id) = value["run_id"].as_str() {
+                        scan.ownership(
+                            "session_queue",
+                            &format!("{session}/{id}"),
+                            &value,
+                            &["session_turn", "session_compaction"],
+                        );
+                    } else {
+                        scan.block("session_queue", Some(session), "invalid_run_identity");
+                    }
+                }
+            }
+            Unit::Metadata { file } => {
+                let id = file.strip_suffix(".meta.json").unwrap_or("");
+                if let Some(value) = scan.json(&dir, file, "standalone_runs") {
+                    if value["run_id"].as_str() != Some(id) {
+                        scan.block("standalone_runs", Some(id), "record_identity_mismatch");
+                    } else if value.get("managed_owner").is_none() {
+                        scan.deferred_metadata.insert(id.into());
+                    } else {
+                        scan.ownership("standalone_runs", id, &value, &["agent_run"]);
+                    }
+                }
+            }
+        }
+    } else {
+        scan.block("storage_roots", None, "unreadable_or_unsafe_root");
+    }
+    Leaf {
+        observation: scan.out,
+        covered_runs: scan.covered_runs,
+        deferred_metadata: scan.deferred_metadata,
+        terminal_owners: scan.terminal_owners,
+        next_offset,
+    }
 }
 
 #[cfg(all(test, unix))]
