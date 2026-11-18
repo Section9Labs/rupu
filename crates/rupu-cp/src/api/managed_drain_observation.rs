@@ -163,10 +163,14 @@ impl Scan<'_> {
                 self.out.external.push(ExcludedWork {
                     collection,
                     target: target.into(),
-                    reason: "explicit_unowned_execution",
+                    reason: "explicit_unowned_origin_unknown",
                 });
             }
-            return true;
+            // A subprocess can deliberately clear its context, or an older
+            // tool adapter can lose it. Explicitly unowned is not proof of an
+            // independent external origin and cannot clear a local drain.
+            self.block(collection, Some(target), "explicit_unowned_origin_unknown");
+            return false;
         }
         let Some(raw) = record.get("managed_owner").filter(|v| !v.is_null()) else {
             self.block(collection, Some(target), "ownership_not_recorded");
@@ -1012,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_external_turn_is_excluded_but_legacy_null_remains_unknown() {
+    fn explicit_unowned_turn_and_legacy_null_both_block_drain() {
         let tmp = tempfile::tempdir().unwrap();
         write(
             tmp.path(),
@@ -1031,7 +1035,40 @@ mod tests {
         assert!(result
             .blockers
             .iter()
+            .any(|b| b.target.as_deref() == Some("ses_one/run_external")
+                && b.reason == "explicit_unowned_origin_unknown"));
+        assert!(result
+            .blockers
+            .iter()
             .any(|b| b.target.as_deref() == Some("ses_one/run_legacy")));
+    }
+
+    #[test]
+    fn explicit_unowned_pending_queue_cannot_clear_local_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "sessions/ses_one/session.json",
+            json!({
+                "session_id":"ses_one", "runs":[]
+            }),
+        );
+        write(
+            tmp.path(),
+            "sessions/ses_one/queue/request_one.json",
+            json!({
+                "version":5, "run_id":"run_external", "managed_ownership_recorded":true,
+                "managed_owner":null
+            }),
+        );
+        let result = observe(tmp.path(), &snapshot(&[]));
+        assert!(!result.complete);
+        assert_eq!(result.external.len(), 1);
+        assert!(result
+            .blockers
+            .iter()
+            .any(|b| b.collection == "session_queue"
+                && b.reason == "explicit_unowned_origin_unknown"));
     }
 
     #[test]
@@ -1120,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_external_resume_sidecar_is_distinct_from_missing_ownership() {
+    fn explicit_unowned_resume_is_distinct_from_missing_but_still_blocks_drain() {
         let tmp = tempfile::tempdir().unwrap();
         write(
             tmp.path(),
@@ -1129,7 +1166,11 @@ mod tests {
         );
         sidecar(tmp.path(), "runs/run_one", None);
         let result = observe(tmp.path(), &snapshot(&[]));
-        assert!(result.complete, "{:?}", result.blockers);
+        assert!(!result.complete);
+        assert!(result
+            .blockers
+            .iter()
+            .any(|b| b.reason == "explicit_unowned_origin_unknown"));
         assert_eq!(result.external.len(), 1);
         fs::remove_file(tmp.path().join("runs/run_one/managed-execution.json")).unwrap();
         assert!(!observe(tmp.path(), &snapshot(&[])).complete);
