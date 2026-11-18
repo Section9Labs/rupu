@@ -99,13 +99,22 @@ pub struct Snapshot {
     pub launch_id: String,
     pub fenced: bool,
     pub revision: u64,
-    /// Unresolved intents from every launch generation; never just this CP.
+    /// Unresolved local or possibly-local intents from every launch generation.
+    /// Only `remote_unit`, stamped by the exact resolved external connector,
+    /// belongs to the separate remote projection below. Names are not proof.
     pub entries: Vec<IntentRecord>,
     pub total_unresolved: usize,
     pub terminal_count: usize,
+    /// External-service work remains recorded and may continue after this local
+    /// CP stops. It is never silently counted as completed or cancelled.
+    pub remote_entries: Vec<IntentRecord>,
+    pub total_remote_unresolved: usize,
+    pub remote_complete: bool,
+    pub remote_truncated: bool,
     pub storage_roots: Vec<StorageRoot>,
     pub total_storage_roots: usize,
-    /// Completeness of this bounded journal projection, not producer coverage.
+    /// Completeness of the bounded local journal projection, not producer
+    /// coverage. Remote-list truncation is reported independently.
     pub complete: bool,
     pub truncated: bool,
 }
@@ -1146,18 +1155,46 @@ impl Journal {
         Ok(())
     }
     fn snapshot(&self, limit: usize) -> Snapshot {
+        // `remote_unit` is minted only after Fleet resolves the exact connector
+        // used for dispatch and that implementation attests external execution.
+        // Generic dispatch and Local aliases use `placed_unit`, which remains
+        // local/unknown here. Never infer exclusion from target or host names.
+        let local = |record: &&IntentRecord| record.owner.kind != "remote_unit";
+        let remote = |record: &&IntentRecord| record.owner.kind == "remote_unit";
         let total_unresolved = self
             .entries
             .values()
-            .filter(|r| r.state != IntentState::Terminal)
+            .filter(local)
+            .filter(|record| record.state != IntentState::Terminal)
             .count();
         let entries = self
             .entries
             .values()
-            .filter(|r| r.state != IntentState::Terminal)
+            .filter(local)
+            .filter(|record| record.state != IntentState::Terminal)
             .take(limit)
             .cloned()
             .collect();
+        let total_remote_unresolved = self
+            .entries
+            .values()
+            .filter(remote)
+            .filter(|record| record.state != IntentState::Terminal)
+            .count();
+        let remote_entries = self
+            .entries
+            .values()
+            .filter(remote)
+            .filter(|record| record.state != IntentState::Terminal)
+            .take(limit)
+            .cloned()
+            .collect();
+        let terminal_count = self
+            .entries
+            .values()
+            .filter(local)
+            .filter(|record| record.state == IntentState::Terminal)
+            .count();
         let roots = self
             .entries
             .values()
@@ -1177,7 +1214,11 @@ impl Journal {
             revision: self.revision,
             entries,
             total_unresolved,
-            terminal_count: self.entries.len() - total_unresolved,
+            terminal_count,
+            remote_entries,
+            total_remote_unresolved,
+            remote_complete: total_remote_unresolved <= limit,
+            remote_truncated: total_remote_unresolved > limit,
             storage_roots: roots.into_iter().take(1000).collect(),
             total_storage_roots,
             complete: total_unresolved <= limit && total_storage_roots <= 1000,
@@ -1963,6 +2004,69 @@ mod tests {
         assert!(context.intent_records(&["../escape".into()]).is_err());
         assert!(context.intent_records(&["missing_proof".into()]).is_err());
         assert!(context.intent_records(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_snapshot_keeps_ambiguous_placement_and_reports_remote_work_separately() {
+        let (_dir, context) = setup();
+        let remote = context
+            .begin("remote_unit", "external/run_one")
+            .unwrap()
+            .stamp()
+            .clone();
+        let alias = context
+            .begin("placed_unit", "alias_named_remote/run_two")
+            .unwrap()
+            .stamp()
+            .clone();
+        let local = context.begin("agent", "local").unwrap().stamp().clone();
+        let limited = context.snapshot(1).unwrap();
+        assert_eq!(limited.total_unresolved, 2);
+        assert!(!limited.complete);
+        assert_eq!(limited.total_remote_unresolved, 1);
+        assert_eq!(limited.remote_entries[0].owner, remote);
+        context.finish(&alias, "completed").unwrap();
+        context.finish(&local, "completed").unwrap();
+        let snapshot = context.snapshot(1).unwrap();
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.total_unresolved, 0);
+        assert_eq!(snapshot.terminal_count, 2);
+        assert_eq!(snapshot.total_remote_unresolved, 1);
+        assert_eq!(
+            context.intent_record(&remote.intent_id).unwrap().state,
+            IntentState::Admitted
+        );
+        let fenced = context.fence().unwrap();
+        context
+            .with_fenced_revision(fenced.revision, |scope| {
+                assert_eq!(scope.total_unresolved, 0);
+                assert_eq!(scope.total_remote_unresolved, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn remote_truncation_does_not_hide_a_local_descendant_or_invalidate_local_scope() {
+        let (_dir, context) = setup();
+        let remote = context.begin("remote_unit", "external/one").unwrap();
+        let child_context = remote.context();
+        drop(remote);
+        drop(context.begin("remote_unit", "external/two").unwrap());
+        let snapshot = context.snapshot(1).unwrap();
+        assert!(snapshot.complete);
+        assert!(!snapshot.remote_complete && snapshot.remote_truncated);
+        assert_eq!(snapshot.total_remote_unresolved, 2);
+        // Even a descendant of a remote receipt is local unless its own exact
+        // kind proves remote dispatch. Ancestry never broadens the exclusion.
+        let child = child_context
+            .begin("agent", "local_child")
+            .unwrap()
+            .stamp()
+            .clone();
+        let snapshot = context.snapshot(1).unwrap();
+        assert_eq!(snapshot.total_unresolved, 1);
+        assert_eq!(snapshot.entries[0].owner, child);
     }
 
     #[test]
