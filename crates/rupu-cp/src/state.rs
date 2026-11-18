@@ -6,6 +6,9 @@ use std::time::Instant;
 
 #[derive(Clone)]
 pub struct AppState {
+    /// Managed CP process identity only. No run, worker or session ownership
+    /// follows from this value; it grants no drain or shutdown authority.
+    pub(crate) managed_runtime: Option<crate::managed_runtime::ManagedProcessIdentity>,
     #[cfg(unix)]
     pub workflow_observations: Arc<crate::api::workflow_observation::Cache>,
     pub review_pages: Arc<crate::api::review_pages::Cache>,
@@ -168,6 +171,7 @@ impl AppState {
         let config = Arc::new(RwLock::new(boot));
 
         Self {
+            managed_runtime: None,
             global_dir,
             workspace_dir,
             run_store,
