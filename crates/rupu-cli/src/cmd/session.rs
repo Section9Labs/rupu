@@ -9739,6 +9739,15 @@ fn claim_next_session_turn_request(
     scope: SessionScope,
     session_id: &str,
 ) -> anyhow::Result<Option<(ClaimedTurn, PathBuf)>> {
+    // The configured storage root may itself use an alias (for example macOS
+    // /var -> /private/var). Resolve that trusted root once, before appending
+    // session/queue components that must still pass the no-follow walk.
+    let canonical_global = match global.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let global = canonical_global.as_path();
     let dir = session_turn_queue_dir(global, scope, session_id);
     if !dir.is_dir() {
         return Ok(None);
@@ -10652,6 +10661,41 @@ mod tests {
         );
         assert!(request(root.path(), &session.session_id, "run_other", &owner).is_err());
         assert!(claimed.1.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_claim_accepts_configured_root_alias() {
+        let (root, _, session, _) = managed_queue_fixture();
+        let aliases = tempfile::tempdir().unwrap();
+        let alias = aliases.path().join("configured-home");
+        std::os::unix::fs::symlink(root.path(), &alias).unwrap();
+        let (claimed, processing) =
+            claim_next_session_turn_request(&alias, SessionScope::Active, &session.session_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(claimed.run_id(), "run_owned");
+        assert!(processing.starts_with(root.path().canonicalize().unwrap()));
+        assert!(processing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_claim_refuses_symlink_below_configured_root() {
+        let (root, context, session, _) = managed_queue_fixture();
+        let queue = session_turn_queue_dir(root.path(), SessionScope::Active, &session.session_id);
+        let outside = root.path().join("relocated-queue");
+        fs::rename(&queue, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &queue).unwrap();
+        assert!(claim_next_session_turn_request(
+            root.path(),
+            SessionScope::Active,
+            &session.session_id
+        )
+        .is_err());
+        assert!(outside.join("req_owned.json").exists());
+        assert!(!outside.join("req_owned.processing").exists());
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
     }
 
     #[cfg(unix)]
