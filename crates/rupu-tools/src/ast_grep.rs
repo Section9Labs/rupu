@@ -29,7 +29,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Instant;
-use tokio::process::Command;
 
 /// Cap on how many matches ride in the structured payload (transcript-size guard).
 const MAX_STRUCTURED_MATCHES: usize = 200;
@@ -177,12 +176,12 @@ impl Tool for AstGrepTool {
             });
         };
 
-        let mut command = Command::new(ast_grep);
+        let mut command = crate::command_process::command(ast_grep);
         ctx.services
             .subprocess_environment
             .apply(command.as_std_mut(), &ctx.identity.run_id)
             .map_err(|e| ToolError::Execution(e.to_string()))?;
-        let out = command
+        command
             .arg("run")
             .arg("--pattern")
             .arg(&i.pattern)
@@ -190,8 +189,13 @@ impl Tool for AstGrepTool {
             .arg(&i.lang)
             .arg("--json=stream")
             .arg(&resolved)
+            .current_dir(&ctx.workspace.path)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = crate::command_process::spawn(&mut command)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let out = child
             .output()
             .await
             .map_err(|e| ToolError::Execution(e.to_string()))?;
@@ -375,6 +379,24 @@ mod tests {
 
     fn ast_grep_available() -> bool {
         which::which("ast-grep").is_ok()
+    }
+
+    #[tokio::test]
+    async fn supervised_search_with_no_matches_remains_successful() {
+        if !ast_grep_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.rs"), "fn present() {}\n").unwrap();
+        let out = AstGrepTool
+            .invoke(
+                serde_json::json!({ "pattern": "fn absent() {}", "lang": "rust" }),
+                &ctx_in(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.stdout.is_empty());
     }
 
     #[tokio::test]
