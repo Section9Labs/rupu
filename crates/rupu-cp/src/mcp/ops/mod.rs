@@ -156,6 +156,10 @@ pub fn ops() -> &'static [OpSpec] {
 /// `tests/it/mcp_routes.rs` holds this list and `ops()` in lockstep with the
 /// registered routes.
 pub const EXCLUDED: &[(&str, &str, &str)] = &[
+    ("GET", "/api/autoflows/:name/preview", "revision-bound operator launch review; existing automation tools retain their contract"),
+    ("PUT", "/api/autoflows/:name", "reviewed operator source replacement; no new model write grant"),
+    ("GET", "/api/coverage/:target/observation", "bounded operator display snapshot; existing coverage tools retain their contract"),
+    ("GET", "/api/sessions/:id/context", "lead-only composer context measurement; existing session tools retain their contract"),
     ("GET", "/api/scm/rules/snapshot", "revision-bound operator routing review; existing SCM tools retain their legacy contract"),
     ("PUT", "/api/scm/rules/snapshot", "revision-bound operator routing replacement; no new model write grant"),
     ("POST", "/api/workflows/validate/projection", "operator stateless authoring projection; no execution dependency or model grant"),
