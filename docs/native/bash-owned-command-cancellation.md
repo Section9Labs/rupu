@@ -26,6 +26,16 @@ The normal CLI configures the exact current executable before dispatch. Embedded
 
 No persistent owned-runtime drain contract is established. Descendants deliberately escaping the assigned target group remain outside the cleanup guarantee. Killing the supervisor itself with SIGKILL defeats its cleanup; the worker never does that. The launch reaper remains separate and is not claimed to discover arbitrary groups. Explicit managed background-job APIs are unchanged.
 
+## Separate anchored group observation
+
+A direct-child exit status is not a whole-group terminal receipt. Before reaping, the guard now caches a separate `GroupObservation` while retaining the actual unreaped child. Ordinary command status remains available even when this stronger observation is unknown. A cached unknown result cannot become terminal merely because a later cleanup retry returns the child's cached exit status.
+
+On macOS, the observer queries only the exact original PGID through libproc's `ByProgramGroup` filter. It requires a non-full enumeration buffer, no more than 256 members, valid matching identities and group IDs, and two identical snapshots containing only zombies (or an empty group). Sleeping and suspended processes remain nonterminal. Two snapshots address a child forked between enumeration and a parent's terminal-state observation. Zombies are considered nonexecuting; the receipt does not claim that init has reaped them. `members` is the count observed and may be zero; the ownership anchor is retained independently.
+
+The observation has one 250 ms deadline shared across cancelled attempts and retries. Unsupported platforms, denied reads, incomplete enumeration, malformed records, unavailable state, deadline expiry, or loss of the anchor produce a typed unknown receipt. Linux deliberately reports unsupported rather than scanning all of `/proc`. Platform calls are synchronous but bounded in count and checked against the shared deadline between members. Dropping the future stops observation; cleanup retries retain the same budget and ownership anchor.
+
+Durable managed-runtime publication must inspect this receipt through the observer adapter. Only a terminal receipt for the target's actual original PGID supports that group claim; unknown must leave its durable execution unresolved without changing the target's ordinary exit code.
+
 ## Validation
 
 The moved registry retains its six real-process ownership regressions, including moved direct children and descendants outliving their group leader. Two additional tests call the actual Bash tool: timeout after shell exit and dropping an in-flight call after independently observing shell exit. Both require the background child to stop. Existing Bash capture, status, environment, descendant timeout and dropped-future tests remain in place.
