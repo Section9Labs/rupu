@@ -135,10 +135,10 @@ pub(super) fn child(
                 ));
             }
             if same_source {
-                if let unit = recorded_unit.and_then(Value::as_u64) {
+                if let Some(unit) = recorded_unit.and_then(Value::as_u64) {
                     units.insert(unit);
                 }
-                if let sub = recorded_sub
+                if let Some(sub) = recorded_sub
                     .and_then(Value::as_str)
                     .filter(|v| !v.is_empty())
                 {
