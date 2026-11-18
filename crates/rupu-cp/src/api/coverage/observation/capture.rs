@@ -17,6 +17,7 @@ const SOURCE_ROWS: usize = 100_000;
 const SECTION_BYTES: usize = 4 * 1024 * 1024;
 const CAPTURE_ROWS: usize = 20_000;
 const AUDIT_WORK: usize = 10_000_000;
+const AUDIT_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 struct Fingerprint {
     len: u64,
@@ -328,7 +329,36 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
         .len()
         .saturating_mul(views.len() + audit_assertions.len())
         + views.len().saturating_mul(audit_assertions.len());
-    let audit = if audit_work <= AUDIT_WORK {
+    // The legacy reducer duplicates paths per concern. Work-count bounds alone
+    // would still permit a large Cartesian allocation when path strings are long.
+    let path_bytes = views.iter().map(|v| v.path.len() + 32).sum::<usize>();
+    let concern_bytes = audit_catalog
+        .concerns
+        .iter()
+        .map(|c| c.id.len() + 32)
+        .sum::<usize>();
+    let assertion_bytes = audit_assertions
+        .iter()
+        .map(|a| a.file_path.len() + a.concern_id.len() + a.declared_by.model.len() + 96)
+        .sum::<usize>();
+    let finding_bytes = findings
+        .iter()
+        .map(|f| f.summary.len() + f.id.len() + 64)
+        .sum::<usize>();
+    let audit_bytes = path_bytes
+        .saturating_mul(audit_catalog.concerns.len())
+        .saturating_mul(2)
+        .saturating_add(concern_bytes.saturating_mul(views.len()))
+        .saturating_add(path_bytes)
+        .saturating_add(assertion_bytes.saturating_mul(4))
+        .saturating_add(finding_bytes);
+    let audit = if audit_work > AUDIT_WORK {
+        evidence.partial("audit_projection_work_limit");
+        None
+    } else if audit_bytes > AUDIT_BYTES {
+        evidence.partial("audit_projection_byte_limit");
+        None
+    } else {
         Some(rupu_coverage::audit::generate::audit_records(
             &owner.target,
             &audit_catalog,
@@ -336,9 +366,6 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
             &audit_assertions,
             &findings,
         ))
-    } else {
-        evidence.partial("audit_projection_work_limit");
-        None
     };
     let overview = json!({"ws_id":owner.ws_id,"project":super::super::project_name(&owner.workspace.to_string_lossy()),"target_id":owner.target,"assertion_lines":assertion_lines,"has_catalog":stamps[3].fingerprint.is_some(),"assertions":current.len(),"files":views.len(),"findings":findings.len(),"runs":run_count,"concerns":catalog.concerns.len()});
     let mut sections = BTreeMap::new();
