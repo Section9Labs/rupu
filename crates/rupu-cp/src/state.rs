@@ -12,6 +12,9 @@ pub struct AppState {
     /// Explicitly bootstrapped local producer scope. A process identity alone
     /// never creates this authority, and remote hosts never inherit it.
     pub(crate) managed_work: Option<rupu_runtime::managed_work::Context>,
+    /// Process-local graceful shutdown authority, installed only by the
+    /// authenticated managed bootstrap. Never a saved PID or remote signal.
+    pub(crate) managed_shutdown: Option<tokio_util::sync::CancellationToken>,
     #[cfg(unix)]
     pub workflow_observations: Arc<crate::api::workflow_observation::Cache>,
     pub review_pages: Arc<crate::api::review_pages::Cache>,
@@ -176,6 +179,7 @@ impl AppState {
         Self {
             managed_runtime: None,
             managed_work: None,
+            managed_shutdown: None,
             global_dir,
             workspace_dir,
             run_store,

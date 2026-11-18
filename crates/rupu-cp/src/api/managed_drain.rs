@@ -8,7 +8,7 @@ use crate::{
     state::AppState,
 };
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     routing::{get, post},
     Json, Router,
 };
@@ -20,8 +20,10 @@ use super::managed_drain_observation::{self as observation, Observation};
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/managed-runtime/drain", get(status))
+        .route("/api/managed-runtime/drain/intents/:id", get(intent))
         .route("/api/managed-runtime/drain/fence", post(fence))
         .route("/api/managed-runtime/drain/cancel", post(cancel))
+        .route("/api/managed-runtime/drain/stop", post(stop))
 }
 
 #[derive(Default, Deserialize)]
@@ -188,6 +190,44 @@ async fn status(
     .await
 }
 
+#[derive(Serialize)]
+struct IntentView {
+    schema: &'static str,
+    instance_id: String,
+    generation: u64,
+    launch_id: String,
+    record: rupu_runtime::managed_work::IntentRecord,
+}
+
+/// Exact durable outcome, including archived terminal proofs. Disappearance
+/// from a bounded inventory page is never used as terminal evidence.
+async fn intent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<StatusQuery>,
+) -> ApiResult<Json<IntentView>> {
+    let context = context(&state, query.host.as_deref())?;
+    super::runs::validate_id(&id)?;
+    super::runs::blocking(move || {
+        current_snapshot(&context, 1)?;
+        let record = context.intent_record(&id).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ApiError::not_found("no recorded managed intent; outcome is unknown")
+            } else {
+                io_error(error)
+            }
+        })?;
+        Ok(Json(IntentView {
+            schema: "rupu.managed_intent.v1",
+            instance_id: context.instance_id,
+            generation: context.generation,
+            launch_id: context.launch_id,
+            record,
+        }))
+    })
+    .await
+}
+
 async fn fence(
     State(state): State<AppState>,
     Query(query): Query<StatusQuery>,
@@ -203,6 +243,45 @@ async fn fence(
         Ok(Json(view(&context, inventory)))
     })
     .await
+}
+
+#[derive(Serialize)]
+struct StopResponse {
+    shutdown_requested: bool,
+    launch_id: String,
+    generation: u64,
+}
+
+/// Ask this authenticated process to finish serving. The durable admission
+/// fence remains closed while final evidence is checked and the process-local
+/// shutdown token is signalled. A restarted app needs no saved-PID signal.
+async fn stop(
+    State(state): State<AppState>,
+    Query(query): Query<StatusQuery>,
+    Json(body): Json<FenceBody>,
+) -> ApiResult<Json<StopResponse>> {
+    super::config::require_writable_to(&state, "stopping this managed runtime")?;
+    let context = context(&state, query.host.as_deref())?;
+    body.binding.check(&context)?;
+    let shutdown = state.managed_shutdown.clone().ok_or_else(|| {
+        ApiError::not_available("this runtime has no process-local shutdown authority")
+    })?;
+    super::runs::blocking(move || {
+        context.with_fenced_revision(body.expected_revision, |snapshot| {
+            let reviewed = view(&context, snapshot.clone());
+            if !reviewed.safe_to_stop {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                    "managed work has not been completely and authoritatively observed as drained"));
+            }
+            shutdown.cancel();
+            Ok(())
+        }).map_err(io_error)?;
+        Ok(Json(StopResponse {
+            shutdown_requested: true,
+            launch_id: context.launch_id,
+            generation: context.generation,
+        }))
+    }).await
 }
 
 #[derive(Serialize)]
@@ -409,6 +488,60 @@ mod tests {
         assert_eq!(error.0, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(context.snapshot(10).unwrap().revision, before.revision);
         assert!(!context.cancel_requested(&owner).unwrap());
+    }
+
+    #[tokio::test]
+    async fn exact_terminal_receipt_survives_disappearance_from_inventory() {
+        let (_temp, state, context) = fixture();
+        let owner = {
+            let guard = context.begin("agent_run", "run_receipt").unwrap();
+            guard.stamp().clone()
+        };
+        context.finish(&owner, "completed").unwrap();
+        assert!(context.snapshot(10).unwrap().entries.is_empty());
+        let Json(receipt) = intent(
+            State(state.clone()),
+            Path(owner.intent_id.clone()),
+            Query(StatusQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.record.owner, owner);
+        assert_eq!(
+            receipt.record.state,
+            rupu_runtime::managed_work::IntentState::Terminal
+        );
+        assert_eq!(receipt.record.outcome.as_deref(), Some("completed"));
+        let error = intent(
+            State(state),
+            Path("intent_missing".into()),
+            Query(StatusQuery::default()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn incomplete_scope_never_signals_process_local_shutdown() {
+        let (_temp, mut state, context) = fixture();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        state.managed_shutdown = Some(shutdown.clone());
+        let fenced = context.fence().unwrap();
+        let error = stop(
+            State(state),
+            Query(StatusQuery::default()),
+            Json(FenceBody {
+                binding: binding(&context),
+                expected_revision: fenced.revision,
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(!shutdown.is_cancelled());
     }
 
     #[tokio::test]
