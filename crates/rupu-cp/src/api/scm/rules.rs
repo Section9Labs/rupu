@@ -4,7 +4,7 @@
 use super::local_only;
 use crate::{
     api::config::require_writable_to,
-    config_write::{lock_config, replace_locked, validate_toml},
+    config_write::{replace_locked, validate_toml},
     error::{ApiError, ApiResult},
     state::AppState,
 };
@@ -163,6 +163,43 @@ async fn write(
     s.reload_config();
     Ok(Json(result))
 }
+// Same sidecar inode as legacy append/config writes, but do not wait forever
+// on a busy writer or truncate a pre-existing lock file before taking its lock.
+fn try_lock(path: &Path) -> ApiResult<File> {
+    let lock_path = path.with_extension("lock");
+    #[cfg(unix)]
+    let opened: std::io::Result<File> = rustix::fs::open(
+        &lock_path,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .map(File::from)
+    .map_err(Into::into);
+    #[cfg(not(unix))]
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path);
+    let file = opened
+        .map_err(|_| ApiError::bad_request("Configuration lock must be a writable regular file"))?;
+    if !file
+        .metadata()
+        .map_err(|_| ApiError::internal("Cannot inspect config lock"))?
+        .is_file()
+    {
+        return Err(ApiError::bad_request(
+            "Configuration lock must be a regular file",
+        ));
+    }
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|_| ApiError::conflict("Global configuration is busy; reload before retrying"))?;
+    Ok(file)
+}
+
 fn replace(path: &Path, body: ReplaceBody) -> ApiResult<Snapshot> {
     if body.expected_revision.len() != 71
         || !body.expected_revision.starts_with("sha256:")
@@ -179,8 +216,7 @@ fn replace(path: &Path, body: ReplaceBody) -> ApiResult<Snapshot> {
             "At most 256 routing rules are supported",
         ));
     }
-    let _lock =
-        lock_config(path).map_err(|_| ApiError::conflict("Global configuration is busy"))?;
+    let _lock = try_lock(path)?;
     let before = read_text(path)?;
     if revision(path, before.as_deref()) != body.expected_revision {
         return Err(ApiError::conflict(

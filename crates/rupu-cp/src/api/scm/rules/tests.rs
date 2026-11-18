@@ -376,3 +376,35 @@ async fn unknown_scope_and_oversized_body_refused() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
 }
+
+#[test]
+fn held_legacy_lock_refuses_without_waiting_or_writing() {
+    let (dir, _) = fixture();
+    let path = dir.path().join("config.toml");
+    let before = current(&path);
+    let _legacy = crate::config_write::lock_config(&path).unwrap();
+    assert_eq!(
+        replace(&path, request_body(before.revision, json!([])))
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), ORIGINAL);
+}
+#[cfg(unix)]
+#[test]
+fn symlink_lock_refused_without_truncating_target() {
+    let (dir, _) = fixture();
+    let path = dir.path().join("config.toml");
+    let target = dir.path().join("preserved.txt");
+    std::fs::write(&target, "preserved").unwrap();
+    std::os::unix::fs::symlink(&target, path.with_extension("lock")).unwrap();
+    assert_eq!(
+        replace(&path, request_body(current(&path).revision, json!([])))
+            .unwrap_err()
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "preserved");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), ORIGINAL);
+}
