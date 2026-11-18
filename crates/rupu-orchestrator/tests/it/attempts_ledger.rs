@@ -478,3 +478,73 @@ steps:
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_collection_alias_preserves_unowned_workflow_attribution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let collection = root.join("actual-runs");
+    std::fs::create_dir(&collection).unwrap();
+    let alias = root.join("configured-runs");
+    std::os::unix::fs::symlink(&collection, &alias).unwrap();
+    let store = Arc::new(RunStore::new(alias));
+    let result = run_workflow(opts_for(
+        &root,
+        WF_LOCAL,
+        Arc::new(EchoFactory),
+        &store,
+        None,
+    ))
+    .await
+    .expect("configured root aliases are supported");
+    let run = collection.join(&result.run_id);
+    assert!(run.join("managed-execution.json").is_file());
+    assert!(rupu_runtime::managed_execution::read_owner(&run)
+        .unwrap()
+        .is_none());
+    assert_eq!(store.read_attempts(&result.run_id).unwrap().len(), 3);
+    assert_eq!(
+        store.load(&result.run_id).unwrap().status,
+        rupu_orchestrator::runs::RunStatus::Completed
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_collection_alias_does_not_authorize_linked_run_or_lease() {
+    for linked_run in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let collection = root.join("actual-runs");
+        let outside = root.join("outside");
+        std::fs::create_dir(&collection).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let alias = root.join("configured-runs");
+        std::os::unix::fs::symlink(&collection, &alias).unwrap();
+        let id = "run_alias_fixture";
+        if linked_run {
+            std::os::unix::fs::symlink(&outside, collection.join(id)).unwrap();
+        } else {
+            std::fs::create_dir(collection.join(id)).unwrap();
+            std::fs::write(outside.join("lock"), b"outside sentinel").unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("lock"),
+                collection.join(id).join("managed.execution.lock"),
+            )
+            .unwrap();
+        }
+        let store = Arc::new(RunStore::new(alias));
+        let mut opts = opts_for(&root, WF_LOCAL, Arc::new(PanicFactory), &store, None);
+        opts.run_id_override = Some(id.into());
+        assert!(run_workflow(opts).await.is_err());
+        assert!(!outside.join("run.json").exists());
+        assert!(!outside.join("managed-execution.json").exists());
+        if !linked_run {
+            assert_eq!(
+                std::fs::read(outside.join("lock")).unwrap(),
+                b"outside sentinel"
+            );
+        }
+    }
+}

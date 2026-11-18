@@ -38,10 +38,32 @@ Focused commands (run from the integrating backend checkout):
 ```sh
 cargo test -p rupu-orchestrator --test it attempts_ledger -- --nocapture
 cargo test -p rupu-orchestrator --test it usage_ledger_e2e::panel_and_fixer_units_are_ledgered_with_real_tokens -- --nocapture
-cargo test -p rupu-cp workflow_observation::live_tests -- --nocapture
+cargo test -p rupu-cp workflow_observation::tests::live -- --nocapture
 ```
 
 Panel result items retain their established round-local index semantics;
 attempts use the actual global live event index. Opening old/later-round result
 items remains subject to the existing exact-attribution checks. This patch does
 not claim to repair that separate representation mismatch.
+
+
+## Configured collection aliases
+
+The combined backend test run failed all four attempts-ledger tests with
+NotADirectory before dispatch. The newly required explicit-unowned ownership
+publication passed the original RunStore root into its strict no-follow walk;
+macOS temporary paths commonly start at the /var alias. ExecutionLease already
+resolves that configured collection alias, but publication did not.
+
+Workflow publication now resolves only the trusted configured collection root
+before joining the validated run ID. The run directory and sidecar remain under
+the unchanged strict no-follow writer. Regression cases exercise an explicit
+configured collection symlink, a completed real MockProvider workflow with its
+unowned sidecar and attempt records, and refusal of linked child-run/lease paths
+without changing an outside sentinel.
+
+Diagnostic evidence: the existing frozen combined test executable passed the
+exact parallel-and-panel producer test (1/1, 0.30 s) when TMPDIR pointed at the
+canonical /private/tmp root. This isolated the alias failure without rebuilding
+or modifying the shared target. The source fix/new regressions have rustfmt and
+diff checks only; parent owns the rebuild under the normal macOS temporary path.

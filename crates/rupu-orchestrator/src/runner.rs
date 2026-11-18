@@ -1618,7 +1618,12 @@ async fn run_workflow_inner(
 
     if run_record_opt.is_some() && rupu_runtime::managed_work::Context::current()?.is_none() {
         if let Some(store) = &opts.run_store {
-            rupu_runtime::managed_execution::write_owner(&store.root.join(&run_id), None)?;
+            // The configured collection may use a platform alias (e.g. /var
+            // on macOS), just as ExecutionLease::claim permits. Resolve only
+            // that trusted root; write_owner still opens the run and sidecar
+            // beneath it without following a run-directory symlink.
+            let collection = store.root.canonicalize()?;
+            rupu_runtime::managed_execution::write_owner(&collection.join(&run_id), None)?;
         }
     }
     let observation_run_id = run_id.clone();
