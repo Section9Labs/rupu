@@ -7747,12 +7747,12 @@ async fn work_claimed_turn_inner(
         let _ = clear_session_live_usage(global, scope, &session_id);
     }
     if let Some(owner) = claimed.managed_owner() {
-        finish_owned_session_turn(global, &session_id, &run_id, owner)?;
+        finish_owned_session_turn(global, &session_id, &run_id, owner).await?;
     }
     Ok(())
 }
 
-fn finish_owned_session_turn(
+async fn finish_owned_session_turn(
     global: &Path,
     session_id: &str,
     run_id: &str,
@@ -7772,7 +7772,9 @@ fn finish_owned_session_turn(
             RunStatus::Error => "failed",
             RunStatus::Aborted => "cancelled",
         };
-        rupu_runtime::managed_work::Context::from_stamp(global, owner)?.finish(owner, outcome)?;
+        rupu_runtime::managed_work::Context::from_stamp(global, owner)?
+            .finish_observed(owner, outcome)
+            .await?;
     }
     Ok(())
 }
@@ -7859,6 +7861,98 @@ fn refuse_newer_turn(
     Err(error.into())
 }
 
+/// One exact turn's two cancellation transports share the same token. The
+/// durable managed marker closes the gap between dequeue and advertising the
+/// regular session cancellation file; it also covers queued compaction, which
+/// does not pass through RunAssembler's managed-agent watcher.
+struct SessionTurnCancellation {
+    token: tokio_util::sync::CancellationToken,
+    _turn: rupu_runtime::session_cancel::TurnCancellation,
+    managed_monitor: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SessionTurnCancellation {
+    fn start(
+        global: &Path,
+        scope: SessionScope,
+        session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Self> {
+        let watch =
+            if let Some(context) = rupu_runtime::managed_work::Context::current()? {
+                anyhow::ensure!(
+                    context.global_dir == global.canonicalize()?,
+                    "managed session cancellation addresses another storage scope"
+                );
+                let owner = context
+                    .owner_stamp()?
+                    .context("managed session turn has no exact ownership")?;
+                anyhow::ensure!(
+                    matches!(owner.kind.as_str(), "session_turn" | "session_compaction")
+                        && owner.target == format!("{session_id}/{run_id}"),
+                    "managed session cancellation does not match this turn"
+                );
+                let (record, recorded_scope) = read_session(global, session_id)?;
+                anyhow::ensure!(
+                    recorded_scope == scope
+                        && record.runs.iter().any(|run| run.run_id == run_id
+                            && run.managed_owner.as_ref() == Some(&owner)),
+                    "managed session cancellation owner differs from the recorded turn"
+                );
+                Some(context.cancellation_watch(&owner)?)
+            } else {
+                None
+            };
+        let pre_cancelled = watch
+            .as_ref()
+            .map(|watch| watch.is_requested())
+            .transpose()?
+            .unwrap_or(false);
+        let turn = rupu_runtime::session_cancel::TurnCancellation::start(
+            &session_dir(global, scope, session_id),
+            run_id,
+            std::process::id(),
+            rupu_launch::proc::own_start_stamp(),
+        )?;
+        let token = turn.token.clone();
+        if pre_cancelled {
+            token.cancel();
+        }
+        let managed_monitor = watch.map(|watch| {
+            let signal = token.clone();
+            tokio::spawn(async move {
+                loop {
+                    match watch.is_requested() {
+                        Ok(true) => { signal.cancel(); break; }
+                        Ok(false) => (),
+                        Err(error) => {
+                            // Loss of the cancellation authority is not
+                            // permission to continue spending on this turn.
+                            tracing::warn!(error = %error, "managed session cancellation observation failed");
+                            signal.cancel();
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        });
+        Ok(Self {
+            token,
+            _turn: turn,
+            managed_monitor,
+        })
+    }
+}
+
+impl Drop for SessionTurnCancellation {
+    fn drop(&mut self) {
+        if let Some(monitor) = &self.managed_monitor {
+            monitor.abort();
+        }
+    }
+}
+
 /// Execute an on-demand compaction pseudo-turn in the worker.
 ///
 /// Builds the provider, calls `rupu_agent::compact_messages`, writes a
@@ -7871,12 +7965,7 @@ async fn run_compact_request(
     session_id: &str,
     request: &SessionTurnRequest,
 ) -> anyhow::Result<()> {
-    let cancellation = rupu_runtime::session_cancel::TurnCancellation::start(
-        &session_dir(global, scope, session_id),
-        &request.run_id,
-        std::process::id(),
-        rupu_launch::proc::own_start_stamp(),
-    )?;
+    let cancellation = SessionTurnCancellation::start(global, scope, session_id, &request.run_id)?;
     let (mut session, _scope) = read_session(global, session_id)?;
     let mut effective_agent = session_agent_spec(global, &session)?;
     let settings = rupu_runtime::session_settings::SessionSettings::read(&session_dir(
@@ -8516,12 +8605,8 @@ async fn run_turn_inner(args: RunTurnArgs) -> anyhow::Result<()> {
     let global = paths::global_dir()?;
     let (mut session, scope) = read_session(&global, &args.session_id)?;
     ensure_active_scope(scope, "session _run-turn")?;
-    let cancellation = rupu_runtime::session_cancel::TurnCancellation::start(
-        &session_dir(&global, scope, &args.session_id),
-        &args.run_id,
-        std::process::id(),
-        rupu_launch::proc::own_start_stamp(),
-    )?;
+    let cancellation =
+        SessionTurnCancellation::start(&global, scope, &args.session_id, &args.run_id)?;
     let orchestration_dir = session_dir(&global, scope, &session.session_id);
     let orchestration =
         rupu_runtime::session_orchestration::SessionOrchestration::read(&orchestration_dir)?;
@@ -10217,6 +10302,131 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_cancel_before_session_monitor_is_not_lost() {
+        let (root, context, session, owner) = managed_queue_fixture();
+        // Reproduces cancellation in the gap after dequeue but before the
+        // regular active-turn cancellation file is advertised.
+        context.request_cancel(&owner).unwrap();
+        let turn = rupu_runtime::managed_work::Context::from_stamp(root.path(), &owner).unwrap();
+        rupu_runtime::managed_work::scope(Some(turn), async {
+            let cancellation = SessionTurnCancellation::start(
+                root.path(),
+                SessionScope::Active,
+                &session.session_id,
+                "run_owned",
+            )
+            .unwrap();
+            assert!(cancellation.token.is_cancelled());
+        })
+        .await;
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_session_cancel_bridge_observes_durable_request_after_start() {
+        let (root, context, session, owner) = managed_queue_fixture();
+        let turn = rupu_runtime::managed_work::Context::from_stamp(root.path(), &owner).unwrap();
+        rupu_runtime::managed_work::scope(Some(turn), async {
+            let cancellation = SessionTurnCancellation::start(
+                root.path(),
+                SessionScope::Active,
+                &session.session_id,
+                "run_owned",
+            )
+            .unwrap();
+            assert!(!cancellation.token.is_cancelled());
+            context.request_cancel(&owner).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), cancellation.token.cancelled())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+        let directory = session_dir(root.path(), SessionScope::Active, &session.session_id);
+        assert!(!directory.join("cancel-run_owned.owner.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_session_cancel_bridge_rejects_wrong_turn_before_advertising_control() {
+        let (root, _, session, owner) = managed_queue_fixture();
+        let turn = rupu_runtime::managed_work::Context::from_stamp(root.path(), &owner).unwrap();
+        rupu_runtime::managed_work::scope(Some(turn), async {
+            assert!(SessionTurnCancellation::start(
+                root.path(),
+                SessionScope::Active,
+                &session.session_id,
+                "run_other"
+            )
+            .is_err());
+        })
+        .await;
+        let directory = session_dir(root.path(), SessionScope::Active, &session.session_id);
+        assert!(!directory.join("cancel-run_other.owner.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_compaction_observes_managed_cancel_without_an_active_file_signal() {
+        let (root, context, mut session, _) = managed_queue_fixture();
+        let guard = context
+            .begin(
+                "session_compaction",
+                &format!("{}/run_compact", session.session_id),
+            )
+            .unwrap();
+        let owner = guard.stamp().clone();
+        let turn = guard.context();
+        drop(guard);
+        let mut record = session.runs[0].clone();
+        record.run_id = "run_compact".to_owned();
+        record.managed_owner = Some(owner.clone());
+        session.runs.push(record);
+        write_session(root.path(), SessionScope::Active, &session).unwrap();
+        rupu_runtime::managed_work::scope(Some(turn), async {
+            let cancellation = SessionTurnCancellation::start(
+                root.path(),
+                SessionScope::Active,
+                &session.session_id,
+                "run_compact",
+            )
+            .unwrap();
+            context.request_cancel(&owner).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), cancellation.token.cancelled())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unowned_session_cancel_bridge_retains_exact_file_control() {
+        let (root, _, mut session, _) = managed_queue_fixture();
+        session.active_run_id = Some("run_external".to_owned());
+        session.active_pid = Some(std::process::id());
+        write_session(root.path(), SessionScope::Active, &session).unwrap();
+        let directory = session_dir(root.path(), SessionScope::Active, &session.session_id);
+        rupu_runtime::managed_work::scope(None, async {
+            let cancellation = SessionTurnCancellation::start(
+                root.path(),
+                SessionScope::Active,
+                &session.session_id,
+                "run_external",
+            )
+            .unwrap();
+            rupu_runtime::session_cancel::request(&directory, "run_external", |_, _| true).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), cancellation.token.cancelled())
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
     #[test]
     fn managed_turn_versions_preserve_ownership_and_refuse_legacy_workers() {
         let (root, _, session, owner) = managed_queue_fixture();
@@ -10392,19 +10602,22 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn managed_finalization_requires_exact_recorded_terminal_evidence() {
+    #[tokio::test]
+    async fn managed_finalization_requires_exact_recorded_terminal_evidence() {
         for status in [RunStatus::Ok, RunStatus::Error, RunStatus::Aborted] {
             let (root, context, mut session, owner) = managed_queue_fixture();
             finish_owned_session_turn(root.path(), &session.session_id, "run_owned", &owner)
+                .await
                 .unwrap();
             assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
             session.runs[0].status = Some(status);
             write_session(root.path(), SessionScope::Active, &session).unwrap();
             finish_owned_session_turn(root.path(), &session.session_id, "run_wrong", &owner)
+                .await
                 .unwrap();
             assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
             finish_owned_session_turn(root.path(), &session.session_id, "run_owned", &owner)
+                .await
                 .unwrap();
             assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
         }
