@@ -446,6 +446,7 @@ impl Context {
             journal,
             stamp,
             global_dir: self.global_dir.clone(),
+            dirty: false,
         })
     }
 
@@ -467,6 +468,7 @@ impl Context {
             journal,
             stamp: stamp.clone(),
             global_dir: self.global_dir.clone(),
+            dirty: false,
         })
     }
 
@@ -658,6 +660,9 @@ pub struct OwnerGuard {
     journal: Journal,
     stamp: OwnerStamp,
     global_dir: PathBuf,
+    // A failed atomic replacement/fsync must be retried before an idempotent
+    // operation can report success from this guard's in-memory state.
+    dirty: bool,
 }
 
 impl OwnerGuard {
@@ -691,12 +696,13 @@ impl OwnerGuard {
             .get_mut(&self.stamp.intent_id)
             .ok_or_else(|| denied("managed intent is missing"))?;
         if record.state == IntentState::Terminal {
-            return Ok(());
+            return self.flush();
         }
         if !record.cancel_requested {
             record.cancel_requested = true;
             self.persist()?;
         }
+        self.flush()?;
         // Repeating after an ambiguous crash repairs a missing marker. The
         // journal is committed first and request success requires both writes.
         self.store.write_cancel(&self.stamp.intent_id)
@@ -721,7 +727,7 @@ impl OwnerGuard {
             .get_mut(&self.stamp.intent_id)
             .ok_or_else(|| denied("managed intent is missing"))?;
         if record.storage_roots.contains(&root) {
-            return Ok(());
+            return self.flush();
         }
         if record.storage_roots.len() >= MAX_STORAGE_ROOTS {
             return Err(invalid("managed storage root limit exceeded"));
@@ -772,7 +778,7 @@ impl OwnerGuard {
             .ok_or_else(|| denied("managed intent is missing"))?;
         if record.state == IntentState::Terminal {
             if record.outcome.as_deref() == Some(outcome) || outcome == "process_exited" {
-                return Ok(());
+                return self.flush();
             }
             return Err(denied("managed terminal outcome already recorded"));
         }
@@ -781,8 +787,22 @@ impl OwnerGuard {
         self.persist()
     }
     fn persist(&mut self) -> io::Result<()> {
+        // Set dirty before revision allocation too: exhausted revisions cannot
+        // turn a second same-outcome call into an unpersisted success.
+        self.dirty = true;
         self.journal.bump()?;
-        self.store.write(&self.journal)
+        self.flush()
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if self.journal.revision == u64::MAX {
+            return Err(invalid("managed revision exhausted"));
+        }
+        self.store.write(&self.journal)?;
+        self.dirty = false;
+        Ok(())
     }
 }
 
@@ -1487,6 +1507,28 @@ mod tests {
         context.finish(&owner, "completed").unwrap();
         release.join().unwrap();
         context.finish(&owner, "process_exited").unwrap();
+        assert_eq!(context.snapshot(10).unwrap().terminal_count, 1);
+    }
+
+    #[test]
+    fn failed_terminal_publication_is_not_acknowledged_by_same_guard_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, context) = setup();
+        let owner = context.begin("agent", "one").unwrap().stamp().clone();
+        let mut guard = context.lock_owner(&owner).unwrap();
+        let data = dir.path().join(".managed-work/journal.json");
+        let prior = std::fs::read(&data).unwrap();
+        std::fs::remove_file(&data).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        // Atomic rename cannot replace a directory. The second call must not
+        // mistake the guard's in-memory terminal state for durable success.
+        assert!(guard.terminal("completed").is_err());
+        assert!(guard.terminal("completed").is_err());
+        std::fs::remove_dir(&data).unwrap();
+        std::fs::write(&data, prior).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o600)).unwrap();
+        guard.terminal("completed").unwrap();
+        drop(guard);
         assert_eq!(context.snapshot(10).unwrap().terminal_count, 1);
     }
 
