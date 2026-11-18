@@ -354,6 +354,11 @@ enum AttachControl {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionTurnRequest {
+    #[serde(default)]
+    managed_ownership_recorded: bool,
+    /// Ownership is attached to this turn, never inferred from its warm worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_owner: Option<rupu_runtime::managed_work::OwnerStamp>,
     version: u32,
     request_id: String,
     run_id: String,
@@ -374,12 +379,14 @@ struct SessionTurnRequest {
 impl SessionTurnRequest {
     /// The newest request version this rupu runs. A request is queued at
     /// [`Self::written_version`].
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
 
     /// 2 for a request that invokes skills, which a worker that predates
     /// them would run without; else 1, so such a worker still runs it.
     fn written_version(&self) -> u32 {
-        if self.operator_skills.is_empty() {
+        if self.managed_ownership_recorded || self.managed_owner.is_some() {
+            Self::VERSION
+        } else if self.operator_skills.is_empty() {
             1
         } else {
             2
@@ -2002,9 +2009,19 @@ fn enqueue_turn_request(
         anyhow::bail!("session {} is stopped", session.session_id);
     }
 
+    let run_id = format!("run_{}", Ulid::new());
+    // Fence admission before creating/reusing a worker or publishing a turn.
+    // The durable intent remains unresolved if any later publication fails.
+    let admission = begin_managed_session_turn(
+        global,
+        session_id,
+        &run_id,
+        "session_turn",
+        &session.transcripts_dir,
+    )?;
+    let managed_owner = admission.as_ref().map(|owner| owner.stamp().clone());
     let worker_pid = ensure_session_worker(global, &mut session, scope)?;
 
-    let run_id = format!("run_{}", Ulid::new());
     let transcript_path = session.transcripts_dir.join(format!("{run_id}.jsonl"));
     let request_id = Ulid::new().to_string();
     let enqueued_at = Utc::now();
@@ -2025,6 +2042,8 @@ fn enqueue_turn_request(
         .collect::<Vec<_>>()
         .join(" ");
     session.runs.push(SessionRunRecord {
+        managed_ownership_recorded: true,
+        managed_owner: managed_owner.clone(),
         run_id: run_id.clone(),
         prompt: shown,
         transcript_path: transcript_path.clone(),
@@ -2045,6 +2064,8 @@ fn enqueue_turn_request(
         scope,
         &session.session_id,
         SessionTurnRequest {
+            managed_ownership_recorded: true,
+            managed_owner: managed_owner.clone(),
             version: SessionTurnRequest::VERSION,
             request_id,
             run_id: run_id.clone(),
@@ -2072,9 +2093,19 @@ fn enqueue_compact_request(global: &Path, session_id: &str) -> anyhow::Result<St
         anyhow::bail!("session {} is stopped", session.session_id);
     }
 
+    let run_id = format!("run_{}", Ulid::new());
+    // Fence admission before creating/reusing a worker or publishing a turn.
+    // The durable intent remains unresolved if any later publication fails.
+    let admission = begin_managed_session_turn(
+        global,
+        session_id,
+        &run_id,
+        "session_compaction",
+        &session.transcripts_dir,
+    )?;
+    let managed_owner = admission.as_ref().map(|owner| owner.stamp().clone());
     let worker_pid = ensure_session_worker(global, &mut session, scope)?;
 
-    let run_id = format!("run_{}", Ulid::new());
     let transcript_path = session.transcripts_dir.join(format!("{run_id}.jsonl"));
     let request_id = Ulid::new().to_string();
     let enqueued_at = Utc::now();
@@ -2088,6 +2119,8 @@ fn enqueue_compact_request(global: &Path, session_id: &str) -> anyhow::Result<St
     session.updated_at = enqueued_at;
     session.last_error = None;
     session.runs.push(SessionRunRecord {
+        managed_ownership_recorded: true,
+        managed_owner: managed_owner.clone(),
         run_id: run_id.clone(),
         prompt: "[compact]".to_string(),
         transcript_path: transcript_path.clone(),
@@ -2108,6 +2141,8 @@ fn enqueue_compact_request(global: &Path, session_id: &str) -> anyhow::Result<St
         scope,
         &session.session_id,
         SessionTurnRequest {
+            managed_ownership_recorded: true,
+            managed_owner: managed_owner.clone(),
             version: SessionTurnRequest::VERSION,
             request_id,
             run_id: run_id.clone(),
@@ -2119,6 +2154,28 @@ fn enqueue_compact_request(global: &Path, session_id: &str) -> anyhow::Result<St
         },
     )?;
     Ok(run_id)
+}
+
+/// An external CLI turn is deliberately unowned even when a warm worker was
+/// originally started by the app. Only the sending command's context admits it.
+fn begin_managed_session_turn(
+    global: &Path,
+    session_id: &str,
+    run_id: &str,
+    kind: &str,
+    transcripts: &Path,
+) -> anyhow::Result<Option<rupu_runtime::managed_work::OwnerGuard>> {
+    let Some(context) = rupu_runtime::managed_work::Context::current()? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        context.global_dir == global.canonicalize()?,
+        "managed turn context addresses another storage scope"
+    );
+    let mut guard = context.begin(kind, &format!("{session_id}/{run_id}"))?;
+    guard.record_storage_root("sessions", &sessions_dir(global))?;
+    guard.record_storage_root("transcripts", transcripts)?;
+    Ok(Some(guard))
 }
 
 /// Unix mtime (secs) of the currently-running `rupu` binary, or `None` if it
@@ -7583,11 +7640,38 @@ async fn run_worker(args: RunWorkerArgs) -> anyhow::Result<()> {
 async fn work_claimed_turn(
     global: &Path,
     scope: SessionScope,
+    session: SessionRecord,
+    worker_pid: u32,
+    claimed: ClaimedTurn,
+    claimed_path: &Path,
+) -> anyhow::Result<()> {
+    let context = claimed.execution_context(global)?;
+    // Explicit None is important: the process that created this warm worker
+    // does not own a later turn submitted by an unrelated CLI or service.
+    rupu_runtime::managed_work::scope(
+        context,
+        work_claimed_turn_inner(global, scope, session, worker_pid, claimed, claimed_path),
+    )
+    .await
+}
+
+async fn work_claimed_turn_inner(
+    global: &Path,
+    scope: SessionScope,
     mut session: SessionRecord,
     worker_pid: u32,
     claimed: ClaimedTurn,
     claimed_path: &Path,
 ) -> anyhow::Result<()> {
+    if let ClaimedTurn::Cancelled(request) = &claimed {
+        return finish_cancelled_managed_turn(
+            global,
+            scope,
+            &session.session_id,
+            request,
+            claimed_path,
+        );
+    }
     let session_id = session.session_id.clone();
     let run_id = claimed.run_id().to_owned();
     let transcript_path = claimed.transcript_path().to_path_buf();
@@ -7609,6 +7693,7 @@ async fn work_claimed_turn(
             run_compact_request(global, scope, &session_id, request).await
         }
         ClaimedTurn::Request(request) => run_turn(request.turn_args(&session_id)).await,
+        ClaimedTurn::Cancelled(_) => unreachable!("cancelled requests return before inference"),
         ClaimedTurn::Newer {
             version, prompt, ..
         } => refuse_newer_turn(&session, *version, &run_id, prompt, &transcript_path),
@@ -7637,6 +7722,77 @@ async fn work_claimed_turn(
         }
         let _ = clear_session_live_usage(global, scope, &session_id);
     }
+    if let Some(owner) = claimed.managed_owner() {
+        finish_owned_session_turn(global, &session_id, &run_id, owner)?;
+    }
+    Ok(())
+}
+
+fn finish_owned_session_turn(
+    global: &Path,
+    session_id: &str,
+    run_id: &str,
+    owner: &rupu_runtime::managed_work::OwnerStamp,
+) -> anyhow::Result<()> {
+    // A return from inference is not enough. Require the exact turn's
+    // persisted terminal status before closing its ownership journal entry.
+    let (record, _) = read_session(global, session_id)?;
+    if let Some(terminal) = record
+        .runs
+        .iter()
+        .find(|run| run.run_id == run_id && run.managed_owner.as_ref() == Some(owner))
+        .and_then(|run| run.status)
+    {
+        let outcome = match terminal {
+            RunStatus::Ok => "completed",
+            RunStatus::Error => "failed",
+            RunStatus::Aborted => "cancelled",
+        };
+        rupu_runtime::managed_work::Context::from_stamp(global, owner)?.finish(owner, outcome)?;
+    }
+    Ok(())
+}
+
+/// Project a proven pending cancellation without entering inference or touching
+/// another active run. The tombstone is consumed only after this write succeeds.
+fn finish_cancelled_managed_turn(
+    global: &Path,
+    scope: SessionScope,
+    session_id: &str,
+    request: &SessionTurnRequest,
+    claimed_path: &Path,
+) -> anyhow::Result<()> {
+    let owner = request
+        .managed_owner
+        .as_ref()
+        .context("cancelled turn lacks managed owner")?;
+    let (mut session, recorded_scope) = read_session(global, session_id)?;
+    anyhow::ensure!(recorded_scope == scope, "cancelled session scope changed");
+    let run = session
+        .runs
+        .iter_mut()
+        .find(|run| run.run_id == request.run_id)
+        .context("cancelled turn record is missing")?;
+    anyhow::ensure!(
+        run.managed_owner.as_ref() == Some(owner),
+        "cancelled turn owner changed"
+    );
+    anyhow::ensure!(
+        run.status.is_none() || run.status == Some(RunStatus::Aborted),
+        "cancelled turn is already terminal with another outcome"
+    );
+    run.status = Some(RunStatus::Aborted);
+    run.completed_at.get_or_insert_with(Utc::now);
+    run.error = Some("Cancelled before execution".to_owned());
+    if session.active_run_id.as_deref() == Some(request.run_id.as_str()) {
+        session.active_run_id = None;
+        session.active_transcript_path = None;
+        session.active_pid = None;
+        session.status = SessionStatus::Idle;
+    }
+    session.updated_at = Utc::now();
+    write_session(global, scope, &session)?;
+    fs::remove_file(claimed_path)?;
     Ok(())
 }
 
@@ -9278,13 +9434,15 @@ fn enqueue_session_turn_request(
     let path = session_turn_request_path(global, scope, session_id, &request.request_id);
     let tmp = path.with_extension("tmp");
     let request = SessionTurnRequest {
-        version: if rupu_runtime::session_orchestration::SessionOrchestration::read(&session_dir(
+        version: if request.managed_ownership_recorded || request.managed_owner.is_some() {
+            SessionTurnRequest::VERSION
+        } else if rupu_runtime::session_orchestration::SessionOrchestration::read(&session_dir(
             global, scope, session_id,
         ))?
         .revision
             > 0
         {
-            SessionTurnRequest::VERSION
+            4
         } else if rupu_runtime::session_settings::SessionSettings::read(&session_dir(
             global, scope, session_id,
         ))?
@@ -9297,8 +9455,12 @@ fn enqueue_session_turn_request(
         },
         ..request
     };
-    fs::write(&tmp, serde_json::to_vec_pretty(&request)?)?;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(&request)?)?;
+    file.sync_all()?;
     fs::rename(&tmp, &path)?;
+    #[cfg(unix)]
+    fs::File::open(&dir)?.sync_all()?;
     Ok(())
 }
 
@@ -9369,9 +9531,12 @@ fn persist_session_live_usage_snapshot(
 /// A turn request the worker claimed from the session's queue.
 enum ClaimedTurn {
     Request(SessionTurnRequest),
+    /// The exact request was cancelled under the same lease used to claim it.
+    Cancelled(SessionTurnRequest),
     /// Queued by a newer rupu: it may ask for what this worker can't read,
     /// so the worker fails the turn rather than run it without that.
     Newer {
+        managed_owner: Option<rupu_runtime::managed_work::OwnerStamp>,
         version: u32,
         run_id: String,
         prompt: String,
@@ -9383,6 +9548,8 @@ impl ClaimedTurn {
     fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
         #[derive(Deserialize)]
         struct Header {
+            #[serde(default)]
+            managed_owner: Option<rupu_runtime::managed_work::OwnerStamp>,
             version: u32,
             run_id: String,
             #[serde(default)]
@@ -9392,6 +9559,7 @@ impl ClaimedTurn {
         let header: Header = serde_json::from_slice(bytes)?;
         if header.version > SessionTurnRequest::VERSION {
             return Ok(ClaimedTurn::Newer {
+                managed_owner: header.managed_owner,
                 version: header.version,
                 run_id: header.run_id,
                 prompt: header.prompt,
@@ -9401,16 +9569,35 @@ impl ClaimedTurn {
         Ok(ClaimedTurn::Request(serde_json::from_slice(bytes)?))
     }
 
+    fn execution_context(
+        &self,
+        global: &Path,
+    ) -> anyhow::Result<Option<rupu_runtime::managed_work::Context>> {
+        Ok(self
+            .managed_owner()
+            .map(|owner| rupu_runtime::managed_work::Context::from_stamp(global, owner))
+            .transpose()?)
+    }
+
+    fn managed_owner(&self) -> Option<&rupu_runtime::managed_work::OwnerStamp> {
+        match self {
+            Self::Request(request) | Self::Cancelled(request) => request.managed_owner.as_ref(),
+            Self::Newer { managed_owner, .. } => managed_owner.as_ref(),
+        }
+    }
+
     fn run_id(&self) -> &str {
         match self {
-            ClaimedTurn::Request(request) => &request.run_id,
+            ClaimedTurn::Request(request) | ClaimedTurn::Cancelled(request) => &request.run_id,
             ClaimedTurn::Newer { run_id, .. } => run_id,
         }
     }
 
     fn transcript_path(&self) -> &Path {
         match self {
-            ClaimedTurn::Request(request) => &request.transcript_path,
+            ClaimedTurn::Request(request) | ClaimedTurn::Cancelled(request) => {
+                &request.transcript_path
+            }
             ClaimedTurn::Newer {
                 transcript_path, ..
             } => transcript_path,
@@ -9427,23 +9614,124 @@ fn claim_next_session_turn_request(
     if !dir.is_dir() {
         return Ok(None);
     }
-    let mut paths = fs::read_dir(&dir)?
-        .filter_map(|entry| entry.ok().map(|item| item.path()))
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .collect::<Vec<_>>();
+    let mut paths = Vec::new();
+    for (index, entry) in fs::read_dir(&dir)?.enumerate() {
+        anyhow::ensure!(index < 4096, "session queue exceeds claim inspection limit");
+        let path = entry?.path();
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("json" | "cancelled")
+        ) {
+            paths.push(path);
+        }
+    }
     paths.sort();
     for path in paths {
+        let bytes = match read_session_queue_entry(&path) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let request = ClaimedTurn::parse(&bytes)
+            .with_context(|| format!("parse session turn request {}", path.display()))?;
+        let cancelled = path.extension().and_then(|ext| ext.to_str()) == Some("cancelled");
+        let mut ownership = if let Some(stamp) = request.managed_owner() {
+            anyhow::ensure!(
+                matches!(stamp.kind.as_str(), "session_turn" | "session_compaction"),
+                "queued ownership has another producer kind"
+            );
+            if let ClaimedTurn::Request(request) = &request {
+                anyhow::ensure!(
+                    (stamp.kind == "session_compaction") == request.compact,
+                    "queued ownership does not match compaction mode"
+                );
+            }
+            anyhow::ensure!(
+                stamp.target == format!("{session_id}/{}", request.run_id()),
+                "queued ownership targets another turn"
+            );
+            let context = rupu_runtime::managed_work::Context::from_stamp(global, stamp)?;
+            let guard = match context.lock_owner(stamp) {
+                Ok(guard) => guard,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if !cancelled
+                && (guard.ensure_open().is_err()
+                    || guard.state() == rupu_runtime::managed_work::IntentState::Terminal)
+            {
+                // Fenced owned turns stay pending for exact drain cancellation.
+                // An unrelated unowned turn may still be observed separately.
+                continue;
+            }
+            Some(guard)
+        } else {
+            anyhow::ensure!(
+                !cancelled,
+                "unowned cancellation tombstone is not authoritative"
+            );
+            None
+        };
+        // Cancellation could have won after our initial read, before the lease.
+        let current = match read_session_queue_entry(&path) {
+            Ok(current) => current,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        anyhow::ensure!(bytes == current, "queued turn changed during claim");
+        if cancelled {
+            // Repair a crash after the cancellation rename but before its
+            // journal write. This tombstone can never enter inference.
+            ownership
+                .as_mut()
+                .context("cancelled turn is missing ownership lease")?
+                .terminal("cancelled_before_execution")?;
+        }
         let claimed = path.with_extension("processing");
+        anyhow::ensure!(!claimed.exists(), "turn already has a processing record");
         if fs::rename(&path, &claimed).is_err() {
             continue;
         }
-        let bytes = fs::read(&claimed)
-            .with_context(|| format!("read session turn request {}", claimed.display()))?;
-        let request = ClaimedTurn::parse(&bytes)
-            .with_context(|| format!("parse session turn request {}", claimed.display()))?;
+        let request = if cancelled {
+            let ClaimedTurn::Request(request) = request else {
+                anyhow::bail!("cannot project cancellation of a newer turn version");
+            };
+            ClaimedTurn::Cancelled(request)
+        } else {
+            if let Some(owner) = ownership.as_mut() {
+                owner.set_running(Some(std::process::id()))?;
+            }
+            request
+        };
         return Ok(Some((request, claimed)));
     }
     Ok(None)
+}
+
+fn read_session_queue_entry(path: &Path) -> anyhow::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        rupu_runtime::session_pending_cancel::read_turn_bytes(
+            path.parent().context("queue entry has no directory")?,
+            path.file_name().context("queue entry has no name")?,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(fs::read(path)?)
+    }
 }
 
 fn clear_session_turn_queue(
@@ -9496,7 +9784,22 @@ fn write_session(
         })?
     };
     fs::write(tmp.path(), bytes)?;
+    if session
+        .runs
+        .iter()
+        .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some())
+    {
+        tmp.as_file().sync_all()?;
+    }
     tmp.persist(&path)?;
+    #[cfg(unix)]
+    if session
+        .runs
+        .iter()
+        .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some())
+    {
+        fs::File::open(&dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -9731,6 +10034,268 @@ mod skills_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn managed_queue_fixture() -> (
+        tempfile::TempDir,
+        rupu_runtime::managed_work::Context,
+        SessionRecord,
+        rupu_runtime::managed_work::OwnerStamp,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let context = rupu_runtime::managed_work::Context::activate(
+            root.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        let mut session = test_session_record();
+        session.runs.clear();
+        session.transcripts_dir = root.path().join("transcripts");
+        session.status = SessionStatus::Idle;
+        session.worker_pid = None;
+        session.active_pid = None;
+        session.active_run_id = None;
+        let admission = context
+            .begin("session_turn", &format!("{}/run_owned", session.session_id))
+            .unwrap();
+        let owner = admission.stamp().clone();
+        session.runs.push(SessionRunRecord {
+            managed_ownership_recorded: true,
+            managed_owner: Some(owner.clone()),
+            run_id: "run_owned".to_owned(),
+            prompt: "do not execute".to_owned(),
+            transcript_path: session.transcripts_dir.join("run_owned.jsonl"),
+            started_at: Utc::now(),
+            completed_at: None,
+            status: None,
+            total_tokens_in: 0,
+            total_tokens_out: 0,
+            total_tokens_cached: 0,
+            duration_ms: 0,
+            pid: None,
+            error: None,
+        });
+        write_session(root.path(), SessionScope::Active, &session).unwrap();
+        enqueue_session_turn_request(
+            root.path(),
+            SessionScope::Active,
+            &session.session_id,
+            SessionTurnRequest {
+                managed_ownership_recorded: true,
+                managed_owner: Some(owner.clone()),
+                version: 5,
+                request_id: "req_owned".to_owned(),
+                run_id: "run_owned".to_owned(),
+                prompt: "do not execute".to_owned(),
+                transcript_path: session.transcripts_dir.join("run_owned.jsonl"),
+                enqueued_at: Utc::now(),
+                compact: false,
+                operator_skills: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(admission);
+        (root, context, session, owner)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_turn_versions_preserve_ownership_and_refuse_legacy_workers() {
+        let (root, _, session, owner) = managed_queue_fixture();
+        let bytes = fs::read(session_turn_request_path(
+            root.path(),
+            SessionScope::Active,
+            &session.session_id,
+            "req_owned",
+        ))
+        .unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request["version"], 5);
+        assert_eq!(request["managed_owner"]["intent_id"], owner.intent_id);
+        let (stored, _) = read_session(root.path(), &session.session_id).unwrap();
+        assert_eq!(stored.version, 9);
+        assert_eq!(stored.runs[0].managed_owner.as_ref(), Some(&owner));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newer_session_version_does_not_reclassify_legacy_turns() {
+        let (root, _, mut session, _) = managed_queue_fixture();
+        let legacy = test_session_record().runs.remove(0);
+        assert!(!legacy.managed_ownership_recorded);
+        session.runs.insert(0, legacy);
+        write_session(root.path(), SessionScope::Active, &session).unwrap();
+        let stored = read_session(root.path(), &session.session_id).unwrap().0;
+        assert_eq!(stored.version, 9);
+        assert!(!stored.runs[0].managed_ownership_recorded);
+        assert!(stored.runs[0].managed_owner.is_none());
+        assert!(stored.runs[1].managed_ownership_recorded);
+        assert!(stored.runs[1].managed_owner.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_finalization_requires_exact_recorded_terminal_evidence() {
+        for status in [RunStatus::Ok, RunStatus::Error, RunStatus::Aborted] {
+            let (root, context, mut session, owner) = managed_queue_fixture();
+            finish_owned_session_turn(root.path(), &session.session_id, "run_owned", &owner)
+                .unwrap();
+            assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+            session.runs[0].status = Some(status);
+            write_session(root.path(), SessionScope::Active, &session).unwrap();
+            finish_owned_session_turn(root.path(), &session.session_id, "run_wrong", &owner)
+                .unwrap();
+            assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+            finish_owned_session_turn(root.path(), &session.session_id, "run_owned", &owner)
+                .unwrap();
+            assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_claim_is_serialized_with_pending_cancel_and_cannot_cancel_next_turn() {
+        use rupu_runtime::session_pending_cancel::{request, PendingCancelResult};
+        let (root, _, session, owner) = managed_queue_fixture();
+        let claimed =
+            claim_next_session_turn_request(root.path(), SessionScope::Active, &session.session_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(claimed.0.run_id(), "run_owned");
+        assert_eq!(
+            request(root.path(), &session.session_id, "run_owned", &owner).unwrap(),
+            PendingCancelResult::AlreadyClaimed
+        );
+        assert!(request(root.path(), &session.session_id, "run_other", &owner).is_err());
+        assert!(claimed.1.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fenced_pending_turn_projects_abort_without_starting_inference() {
+        use rupu_runtime::session_pending_cancel::{request, PendingCancelResult};
+        let (root, context, session, owner) = managed_queue_fixture();
+        context.fence().unwrap();
+        assert!(claim_next_session_turn_request(
+            root.path(),
+            SessionScope::Active,
+            &session.session_id
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            request(root.path(), &session.session_id, "run_owned", &owner).unwrap(),
+            PendingCancelResult::Cancelled
+        );
+        let (claimed, path) =
+            claim_next_session_turn_request(root.path(), SessionScope::Active, &session.session_id)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(claimed, ClaimedTurn::Cancelled(_)));
+        work_claimed_turn(
+            root.path(),
+            SessionScope::Active,
+            session.clone(),
+            std::process::id(),
+            claimed,
+            &path,
+        )
+        .await
+        .unwrap();
+        let stored = read_session(root.path(), &session.session_id).unwrap().0;
+        assert_eq!(stored.runs[0].status, Some(RunStatus::Aborted));
+        assert_eq!(stored.runs[0].total_tokens_in, 0);
+        assert!(!stored.runs[0].transcript_path.exists());
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_tombstone_repairs_a_crash_before_journal_finalization() {
+        let (root, context, session, _) = managed_queue_fixture();
+        let path = session_turn_request_path(
+            root.path(),
+            SessionScope::Active,
+            &session.session_id,
+            "req_owned",
+        );
+        fs::rename(&path, path.with_extension("cancelled")).unwrap();
+        context.fence().unwrap();
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 1);
+        let (claimed, _) =
+            claim_next_session_turn_request(root.path(), SessionScope::Active, &session.session_id)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(claimed, ClaimedTurn::Cancelled(_)));
+        assert_eq!(context.snapshot(10).unwrap().total_unresolved, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_worker_does_not_adopt_a_later_unowned_turn() {
+        let (root, context, session, _) = managed_queue_fixture();
+        let bytes = fs::read(session_turn_request_path(
+            root.path(),
+            SessionScope::Active,
+            &session.session_id,
+            "req_owned",
+        ))
+        .unwrap();
+        let ClaimedTurn::Request(mut request) = ClaimedTurn::parse(&bytes).unwrap() else {
+            panic!("request");
+        };
+        let owned = ClaimedTurn::Request(request.clone())
+            .execution_context(root.path())
+            .unwrap();
+        assert!(owned.as_ref().unwrap().parent_intent.is_some());
+        request.managed_owner = None;
+        request.managed_ownership_recorded = true;
+        let unowned = ClaimedTurn::Request(request)
+            .execution_context(root.path())
+            .unwrap();
+        rupu_runtime::managed_work::scope(Some(context), async {
+            assert!(rupu_runtime::managed_work::Context::current()
+                .unwrap()
+                .is_some());
+            rupu_runtime::managed_work::scope(unowned, async {
+                assert!(rupu_runtime::managed_work::Context::current()
+                    .unwrap()
+                    .is_none());
+            })
+            .await;
+            rupu_runtime::managed_work::scope(owned, async {
+                assert!(rupu_runtime::managed_work::Context::current()
+                    .unwrap()
+                    .unwrap()
+                    .parent_intent
+                    .is_some());
+            })
+            .await;
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_admission_refuses_a_turn_before_starting_a_worker() {
+        let (root, context, session, _) = managed_queue_fixture();
+        context.fence().unwrap();
+        rupu_runtime::managed_work::scope(Some(context), async {
+            assert!(enqueue_turn_request(
+                root.path(),
+                &session.session_id,
+                "must not run".to_owned(),
+                Vec::new()
+            )
+            .is_err());
+        })
+        .await;
+        let stored = read_session(root.path(), &session.session_id).unwrap().0;
+        assert_eq!(stored.worker_pid, None);
+        assert_eq!(stored.runs.len(), 1);
+    }
+
     use clap::Parser;
     use rupu_providers::model_tier::ThinkingLevel;
 
@@ -10316,6 +10881,8 @@ mod tests {
             SessionScope::Active,
             &session.session_id,
             SessionTurnRequest {
+                managed_ownership_recorded: false,
+                managed_owner: None,
                 version: SessionTurnRequest::VERSION,
                 request_id: "01KTEST0000000000000000001".into(),
                 run_id: "run_oldest".into(),
@@ -10332,6 +10899,8 @@ mod tests {
             SessionScope::Active,
             &session.session_id,
             SessionTurnRequest {
+                managed_ownership_recorded: false,
+                managed_owner: None,
                 version: SessionTurnRequest::VERSION,
                 request_id: "01KTEST0000000000000000002".into(),
                 run_id: "run_newest".into(),
@@ -11593,6 +12162,8 @@ mod tests {
             total_tokens_cached: 18,
             message_history: Vec::new(),
             runs: vec![SessionRunRecord {
+                managed_ownership_recorded: false,
+                managed_owner: None,
                 run_id: "run_prev123".into(),
                 prompt: "Summarize the issue.".into(),
                 transcript_path: PathBuf::from("/tmp/repo/.rupu/transcripts/run_prev123.jsonl"),
@@ -12675,6 +13246,8 @@ mod tests {
         record.last_transcript_path = None;
         // The entry `session send` records before the worker runs the turn.
         record.runs = vec![SessionRunRecord {
+            managed_ownership_recorded: false,
+            managed_owner: None,
             run_id: "run_refused_1".into(),
             prompt: "do the thing".into(),
             transcript_path: record.transcripts_dir.join("run_refused_1.jsonl"),
@@ -12820,6 +13393,8 @@ mod tests {
             SessionScope::Active,
             &record.session_id,
             SessionTurnRequest {
+                managed_ownership_recorded: false,
+                managed_owner: None,
                 version: 1,
                 request_id: request_id.into(),
                 run_id: "run_settings".into(),
@@ -12969,6 +13544,8 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("explicit context window"));
         let request = SessionTurnRequest {
+            managed_ownership_recorded: false,
+            managed_owner: None,
             version: 3,
             request_id: "req_compact_settings".into(),
             run_id: "run_compact_settings".into(),
@@ -13375,6 +13952,8 @@ mod tests {
         record.context_window_tokens = Some(1000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
+            managed_ownership_recorded: false,
+            managed_owner: None,
             version: SessionTurnRequest::VERSION,
             request_id: "req_1".into(),
             run_id: "run_compact02".into(),
@@ -13422,6 +14001,8 @@ mod tests {
         record.context_window_tokens = Some(1000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
+            managed_ownership_recorded: false,
+            managed_owner: None,
             version: SessionTurnRequest::VERSION,
             request_id: "req_1".into(),
             run_id: "run_compact01".into(),
@@ -13475,6 +14056,8 @@ mod tests {
         record.context_window_tokens = Some(1000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
+            managed_ownership_recorded: false,
+            managed_owner: None,
             version: SessionTurnRequest::VERSION,
             request_id: "req_1".into(),
             run_id: "run_compact_customer".into(),
@@ -13804,6 +14387,8 @@ mod tests {
         let (global, mut record) = idle_dense_session(&tmp, "ses_cached01");
         record.message_history = Vec::new();
         record.runs = vec![SessionRunRecord {
+            managed_ownership_recorded: false,
+            managed_owner: None,
             run_id: "run_cached".into(),
             prompt: "go".into(),
             transcript_path: record.transcripts_dir.join("run_cached.jsonl"),
