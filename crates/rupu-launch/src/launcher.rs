@@ -2408,91 +2408,95 @@ impl WorkflowGenerator for RunLauncher {
         description: &str,
         from: &ToolContext,
     ) -> Result<GeneratedWorkflow, LaunchError> {
-        let id = &from.identity;
-        if id.depth >= MAX_LAUNCH_DEPTH {
-            return Err(LaunchError::new(
-                "max_dispatch_depth_exceeded",
-                format!("workflows.generate refused: maximum dispatch depth ({MAX_LAUNCH_DEPTH}) reached"),
-            ));
-        }
-        let Some(dir) = id.launch.children_dir.clone() else {
-            return Err(LaunchError::new(
-                "no_parent_run_id",
-                "this run has no run directory to save a workflow under",
-            ));
-        };
-        let Some(generation) = self.generation(from).await else {
-            return Err(LaunchError::new(
-                "generation_unavailable",
-                "workflow generation is unavailable: no credential for a generating provider",
-            ));
-        };
-        let req = rupu_orchestrator::generate::GenerateRequest {
-            kind: rupu_orchestrator::generate::GenKind::Workflow,
-            description: format!("{description}{GENERATE_CONSTRAINT}"),
-            provider: generation.provider.clone(),
-            model: generation.model.clone(),
-            available_agents: id.launch.agents.clone(),
-            available_skills: rupu_orchestrator::generate::installed_skill_names(
-                self.global(),
-                self.project_rupu().as_deref(),
-            ),
-        };
-        let mut provider = (generation.factory)();
-        let outcome =
-            rupu_orchestrator::generate::generate_definition_with_provider(&req, provider.as_mut())
-                .await
-                .map_err(|e| {
-                    LaunchError::new(
-                        "generation_failed",
-                        format!("workflow generation failed: {e}"),
-                    )
-                })?;
-        let wf = Workflow::parse(&outcome.content).map_err(|e| {
-            LaunchError::new(
-                "generation_failed",
-                format!("generated workflow did not parse: {e}"),
-            )
-        })?;
-        if wf.has_approval_gate() || wf.has_placed_step() {
-            return Err(LaunchError::new(
-                "generation_failed",
-                "generated workflow cannot run as a child: it uses an approval gate or \
-                 host/distribute placement",
-            ));
-        }
-        let missing: Vec<String> = wf
-            .dispatched_agents()
-            .into_iter()
-            .filter(|a| !id.launch.agents.contains(a))
-            .collect();
-        if !missing.is_empty() {
-            let place = if id.launch.pool.is_some() {
-                "not in this flow's pool"
-            } else {
-                "you may not dispatch"
+        rupu_runtime::managed_operation::run_bounded("definition_generation", async {
+            let id = &from.identity;
+            if id.depth >= MAX_LAUNCH_DEPTH {
+                return Err(LaunchError::new(
+                    "max_dispatch_depth_exceeded",
+                    format!("workflows.generate refused: maximum dispatch depth ({MAX_LAUNCH_DEPTH}) reached"),
+                ));
+            }
+            let Some(dir) = id.launch.children_dir.clone() else {
+                return Err(LaunchError::new(
+                    "no_parent_run_id",
+                    "this run has no run directory to save a workflow under",
+                ));
             };
-            return Err(LaunchError::new(
-                "generation_failed",
-                format!("generated workflow dispatches agents {place}: {missing:?}"),
-            ));
-        }
-        if let Some(why) = connector_actions_not_granted(&wf, id) {
-            return Err(LaunchError::new("generation_failed", why));
-        }
-        let dir = dir.join("generated");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| LaunchError::new("io", format!("could not create generated/ dir: {e}")))?;
-        let file = dir.join(format!("{}-{}.yaml", slug(&wf.name), ulid::Ulid::new()));
-        std::fs::write(&file, &outcome.content).map_err(|e| {
-            LaunchError::new("io", format!("could not write generated workflow: {e}"))
-        })?;
-        Ok(GeneratedWorkflow {
-            file,
-            name: wf.name.clone(),
-            steps: wf.steps.len(),
-            input_keys: wf.inputs.keys().cloned().collect(),
+            let Some(generation) = self.generation(from).await else {
+                return Err(LaunchError::new(
+                    "generation_unavailable",
+                    "workflow generation is unavailable: no credential for a generating provider",
+                ));
+            };
+            let req = rupu_orchestrator::generate::GenerateRequest {
+                kind: rupu_orchestrator::generate::GenKind::Workflow,
+                description: format!("{description}{GENERATE_CONSTRAINT}"),
+                provider: generation.provider.clone(),
+                model: generation.model.clone(),
+                available_agents: id.launch.agents.clone(),
+                available_skills: rupu_orchestrator::generate::installed_skill_names(
+                    self.global(),
+                    self.project_rupu().as_deref(),
+                ),
+            };
+            let mut provider = (generation.factory)();
+            let outcome =
+                rupu_orchestrator::generate::generate_definition_with_provider(&req, provider.as_mut())
+                    .await
+                    .map_err(|e| {
+                        LaunchError::new(
+                            "generation_failed",
+                            format!("workflow generation failed: {e}"),
+                        )
+                    })?;
+            let wf = Workflow::parse(&outcome.content).map_err(|e| {
+                LaunchError::new(
+                    "generation_failed",
+                    format!("generated workflow did not parse: {e}"),
+                )
+            })?;
+            if wf.has_approval_gate() || wf.has_placed_step() {
+                return Err(LaunchError::new(
+                    "generation_failed",
+                    "generated workflow cannot run as a child: it uses an approval gate or \
+                     host/distribute placement",
+                ));
+            }
+            let missing: Vec<String> = wf
+                .dispatched_agents()
+                .into_iter()
+                .filter(|a| !id.launch.agents.contains(a))
+                .collect();
+            if !missing.is_empty() {
+                let place = if id.launch.pool.is_some() {
+                    "not in this flow's pool"
+                } else {
+                    "you may not dispatch"
+                };
+                return Err(LaunchError::new(
+                    "generation_failed",
+                    format!("generated workflow dispatches agents {place}: {missing:?}"),
+                ));
+            }
+            if let Some(why) = connector_actions_not_granted(&wf, id) {
+                return Err(LaunchError::new("generation_failed", why));
+            }
+            let dir = dir.join("generated");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| LaunchError::new("io", format!("could not create generated/ dir: {e}")))?;
+            let file = dir.join(format!("{}-{}.yaml", slug(&wf.name), ulid::Ulid::new()));
+            std::fs::write(&file, &outcome.content).map_err(|e| {
+                LaunchError::new("io", format!("could not write generated workflow: {e}"))
+            })?;
+            Ok(GeneratedWorkflow {
+                file,
+                name: wf.name.clone(),
+                steps: wf.steps.len(),
+                input_keys: wf.inputs.keys().cloned().collect(),
+            })
         })
+        .await
+        .map_err(|error| LaunchError::new("managed_generation", error.to_string()))?
     }
 }
 

@@ -52,9 +52,10 @@ impl DefinitionGenerator for RuntimeDefinitionGenerator {
     async fn generate(&self, req: GenerateDefRequest) -> Result<GeneratedDef, GenDefError> {
         // Admission precedes credential resolution and provider setup. Keep
         // typed generation errors while the journal records execution return.
-        crate::managed_producer::run_cancellable("definition_generation", async {
-            Ok(self.generate_inner(req).await)
-        })
+        rupu_runtime::managed_operation::run_bounded(
+            "definition_generation",
+            self.generate_inner(req),
+        )
         .await
         .map_err(|error| GenDefError::Failed(error.to_string()))?
     }

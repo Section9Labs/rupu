@@ -121,6 +121,7 @@ fn cancellation_mode(kind: &str) -> &'static str {
         | "workflow_process"
         | "agentiflow_process"
         | "definition_generation"
+        | "mcp_call"
         | "command_supervisor"
         | "session_compaction_process" => "cooperative",
         _ => "wait_only",
@@ -602,6 +603,7 @@ fn cancel_exact(context: &Context, owner: OwnerStamp) -> ApiResult<CancelRespons
         | "workflow_process"
         | "agentiflow_process"
         | "definition_generation"
+        | "mcp_call"
         | "command_supervisor"
         | "session_compaction_process" => {
             // Actual execution monitors this exact durable intent (and its

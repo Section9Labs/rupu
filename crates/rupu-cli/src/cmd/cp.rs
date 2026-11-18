@@ -268,6 +268,16 @@ impl CliContextFactory {
 }
 
 impl rupu_mcp::ContextFactory for CliContextFactory {
+    fn context_task(
+        self: Arc<Self>,
+        workspace: Option<String>,
+    ) -> Box<dyn FnOnce() -> Result<rupu_tools::ToolContext, String> + Send> {
+        let captured = rupu_runtime::managed_work::Context::current();
+        Box::new(move || {
+            let context = captured.map_err(|error| error.to_string())?;
+            rupu_runtime::managed_work::scope_sync(context, || self.context(workspace.as_deref()))
+        })
+    }
     fn catalog_context(&self) -> Result<rupu_tools::ToolContext, String> {
         Ok(self.global_assembler.call_site_context(
             rupu_tools::RunIdentity {
@@ -446,7 +456,8 @@ pub async fn handle(action: Action) -> ExitCode {
                     }
                 };
                 let unavailable = catalog.unavailable().to_vec();
-                let catalog: Arc<dyn rupu_mcp::ToolSource> = Arc::new(catalog);
+                let catalog: Arc<dyn rupu_mcp::ToolSource> =
+                    Arc::new(crate::cp_managed_mcp::ManagedCatalog::new(catalog));
                 // Only tools no source serves: an operator tool covers a
                 // catalog tool the catalog could not build.
                 let served = rupu_cp::mcp::served_names(Some(&catalog));
@@ -5371,6 +5382,40 @@ mod build_cache_tests {
 
 #[cfg(test)]
 mod catalog_context_tests {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_task_keeps_call_owner_across_blocking_pool() {
+        crate::test_support::ensure_crypto_provider();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = rupu_runtime::managed_work::Context::activate(
+            tmp.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        let admitted = root.begin("mcp_call", "call_fixture").unwrap();
+        let context = admitted.context();
+        let expected = context.parent_intent.clone();
+        drop(admitted);
+        let factory = Arc::new(factory(&root.global_dir));
+        let build =
+            rupu_runtime::managed_work::scope(Some(context), async { factory.context_task(None) })
+                .await;
+        let tool_context = tokio::task::spawn_blocking(build).await.unwrap().unwrap();
+        let mut command = std::process::Command::new("unused-test-command");
+        tool_context
+            .services
+            .subprocess_environment
+            .apply(&mut command, "call_fixture")
+            .unwrap();
+        let value = command
+            .get_envs()
+            .find(|(key, _)| *key == rupu_runtime::managed_work::MANAGED_CONTEXT_ENV)
+            .and_then(|(_, value)| value)
+            .unwrap();
+        let handed: rupu_runtime::managed_work::Context =
+            serde_json::from_str(value.to_str().unwrap()).unwrap();
+        assert_eq!(handed.parent_intent, expected);
+    }
+
     use super::CliContextFactory;
     use rupu_mcp::ContextFactory;
     use rupu_workspace::{CustomerStore, NewCustomer, ProjectRef, WorkspaceStore};

@@ -9,6 +9,8 @@ pub struct AppState {
     /// Managed CP process identity only. No run, worker or session ownership
     /// follows from this value; it grants no drain or shutdown authority.
     pub(crate) managed_runtime: Option<crate::managed_runtime::ManagedProcessIdentity>,
+    /// None means no catalog installed; custom sources must opt into admission.
+    pub(crate) managed_mcp_catalog: Option<bool>,
     /// Explicitly bootstrapped local producer scope. A process identity alone
     /// never creates this authority, and remote hosts never inherit it.
     pub(crate) managed_work: Option<rupu_runtime::managed_work::Context>,
@@ -197,6 +199,9 @@ impl AppState {
         {
             uncovered.push("automation_producers");
         }
+        if self.managed_mcp_catalog == Some(false) {
+            uncovered.push("mcp_catalog");
+        }
         // TranscriptMutator only archives/deletes already-recorded artifacts.
         // Metadata/configuration ports likewise create no inference work.
         uncovered
@@ -244,6 +249,7 @@ impl AppState {
 
         Self {
             managed_runtime: None,
+            managed_mcp_catalog: None,
             managed_work: None,
             managed_shutdown: None,
             #[cfg(unix)]
@@ -492,6 +498,17 @@ mod managed_producer_contract_tests {
         state.launcher = Some(Arc::new(LegacyLauncher));
         assert_eq!(state.uncovered_managed_producers(), ["workflow_launcher"]);
         state.launcher = Some(Arc::new(AdmittingLauncher));
+        assert!(state.uncovered_managed_producers().is_empty());
+    }
+
+    #[test]
+    fn custom_mcp_catalog_requires_its_own_admission_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(tmp.path().to_owned(), Default::default());
+        state.launcher = Some(Arc::new(AdmittingLauncher));
+        state.managed_mcp_catalog = Some(false);
+        assert_eq!(state.uncovered_managed_producers(), ["mcp_catalog"]);
+        state.managed_mcp_catalog = Some(true);
         assert!(state.uncovered_managed_producers().is_empty());
     }
 

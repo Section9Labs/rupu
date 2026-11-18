@@ -432,6 +432,11 @@ async fn serve_on_with_presentation(
     spawn_prewarm(&app_state);
 
     let token = opts.token.clone();
+    app_state.managed_mcp_catalog = opts
+        .mcp
+        .as_ref()
+        .and_then(|mcp| mcp.catalog.as_ref())
+        .map(|catalog| catalog.supports_managed_admission());
     let mcp = match &opts.mcp {
         Some(m) => Some(mcp::build_server(&app_state, m).context("building the MCP server")?),
         None => None,

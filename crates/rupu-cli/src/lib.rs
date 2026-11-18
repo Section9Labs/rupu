@@ -16,6 +16,7 @@ pub mod cp_inventory;
 pub mod cp_issues;
 pub mod cp_forge_writer;
 pub mod cp_launcher;
+pub(crate) mod cp_managed_mcp;
 pub mod cp_model_catalog;
 pub mod cp_repos;
 mod cp_review_detail;
