@@ -246,9 +246,12 @@ impl Store {
     }
 
     pub(super) fn hydrate_parent(&self, journal: &mut Journal, id: &str) -> io::Result<()> {
-        let proof = self
-            .read_proof(id)?
-            .ok_or_else(|| denied("managed ownership proof is missing"))?;
+        let proof = self.read_proof(id)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "managed ownership proof is missing",
+            )
+        })?;
         self.hydrate_owner(journal, &proof.owner)
     }
 
