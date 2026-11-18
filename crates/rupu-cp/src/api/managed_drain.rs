@@ -21,7 +21,7 @@ use super::managed_drain_scan::{Cache, Phase};
 pub(crate) const FEATURE: &str = "runtime.managed_drain.v1";
 
 /// Negotiate only the complete local contract, never process identity alone.
-/// The coverage gate stays closed while combined acceptance is pending.
+/// Every installed producer must explicitly implement managed admission.
 pub(crate) fn enabled(state: &AppState) -> bool {
     uncovered_producers(state).is_empty()
         && state.launcher.is_some()
@@ -134,19 +134,8 @@ const EXCLUDED_SCOPES: &[&str] = &[
     "untracked_escaped_background_work",
 ];
 
-// Keep these limitations explicit until each producer and its cancellation
-// boundary has independent acceptance evidence. No full-drain host capability
-// is published while this list is nonempty.
-const UNCOVERED_PRODUCERS: &[&str] = &[
-    "supervised_command_lifetime",
-    "exclusive_agent_execution",
-    "local_scope_inventory",
-];
-
 fn uncovered_producers(state: &AppState) -> Vec<&'static str> {
-    let mut uncovered = UNCOVERED_PRODUCERS.to_vec();
-    uncovered.extend(state.uncovered_managed_producers());
-    uncovered
+    state.uncovered_managed_producers()
 }
 
 fn require_managed_producers(state: &AppState) -> ApiResult<()> {
@@ -1011,6 +1000,13 @@ mod tests {
     #[tokio::test]
     async fn fence_stops_admission_but_empty_journal_does_not_authorize_service_stop() {
         let (_temp, state, context) = fixture();
+        let transcripts = context.global_dir.join("transcripts");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(
+            transcripts.join("run_unknown.meta.json"),
+            br#"{"run_id":"run_unknown"}"#,
+        )
+        .unwrap();
         let before = context.snapshot(10).unwrap();
         let Json(result) = fence(
             State(state),
@@ -1024,8 +1020,144 @@ mod tests {
         .unwrap();
         assert!(result.inventory.fenced);
         assert!(!result.safe_to_stop);
-        assert!(!result.producer_coverage_complete);
+        assert!(result.producer_coverage_complete);
         assert!(context.begin("agent_process", "run_late").is_err());
+    }
+
+    #[test]
+    fn only_instrumented_authenticated_local_runtime_advertises_drain() {
+        let (_temp, mut state, _context) = fixture();
+        assert!(!enabled(&state));
+        state.managed_shutdown = Some(tokio_util::sync::CancellationToken::new());
+        assert!(enabled(&state));
+        state.managed_mcp_catalog = Some(false);
+        assert!(!enabled(&state));
+        state.managed_mcp_catalog = Some(true);
+        assert!(enabled(&state));
+        state.token_set = false;
+        assert!(!enabled(&state));
+        state.token_set = true;
+        state.bind = "0.0.0.0:12345".into();
+        assert!(!enabled(&state));
+        state.bind = "127.0.0.1:12345".into();
+        state.launcher = None;
+        assert!(!enabled(&state));
+    }
+
+    #[tokio::test]
+    async fn authenticated_fence_cancel_and_fresh_proof_requests_only_this_shutdown() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+        async fn request(
+            app: &Router,
+            method: &str,
+            uri: &str,
+            body: Value,
+        ) -> (StatusCode, Value) {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("Authorization", "Bearer managed-test-token")
+                        .header("Content-Type", "application/json")
+                        .body(if method == "GET" {
+                            Body::empty()
+                        } else {
+                            Body::from(serde_json::to_vec(&body).unwrap())
+                        })
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let (_temp, mut state, context) = fixture();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        state.managed_shutdown = Some(shutdown.clone());
+        assert!(enabled(&state));
+        let app = crate::server::router(state, Some("managed-test-token".into()));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = entered.clone();
+        let task = tokio::spawn(rupu_runtime::managed_work::scope(
+            Some(context.clone()),
+            rupu_runtime::managed_operation::run_bounded("mcp_call", async move {
+                signal.notify_one();
+                std::future::pending::<()>().await;
+            }),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        let snapshot = context.snapshot(256).unwrap();
+        let owner = snapshot.entries[0].owner.clone();
+        let binding = json!({"expected_instance_id":context.instance_id,
+            "expected_generation":context.generation,"expected_launch_id":context.launch_id});
+        let (code, fenced) = request(
+            &app,
+            "POST",
+            "/api/managed-runtime/drain/fence",
+            json!({"binding":binding,"expected_revision":snapshot.revision}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(fenced["safe_to_stop"], false);
+        assert!(context.begin("agent_run", "run_after_fence").is_err());
+        let (code, _) = request(
+            &app,
+            "POST",
+            "/api/managed-runtime/drain/cancel",
+            json!({"binding":binding,"owner":owner}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(ended.kind(), std::io::ErrorKind::Interrupted);
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let (code, value) =
+                    request(&app, "GET", "/api/managed-runtime/drain", Value::Null).await;
+                assert_eq!(code, StatusCode::OK);
+                if value["safe_to_stop"] == true {
+                    break value;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!shutdown.is_cancelled());
+        let (code, _) = request(
+            &app,
+            "POST",
+            "/api/managed-runtime/drain/stop",
+            json!({"binding":binding,"expected_revision":snapshot.revision}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(!shutdown.is_cancelled());
+        let (code, stopped) = request(
+            &app,
+            "POST",
+            "/api/managed-runtime/drain/stop",
+            json!({"binding":binding,"expected_revision":ready["inventory"]["revision"]}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(stopped["shutdown_requested"], true);
+        assert_eq!(stopped["scope"], "recorded_local_managed_work");
+        assert!(shutdown.is_cancelled());
     }
 
     #[test]

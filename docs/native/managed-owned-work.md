@@ -83,9 +83,12 @@ A server with a superseded launch cannot review a newer launch as its own.
 
 Fencing is not completion. Cancellation acknowledgement is not completion.
 The response keeps journal completeness, storage observation, producer coverage,
-and `safe_to_stop` separate. The current implementation candidate deliberately
-keeps `safe_to_stop` false and publishes no full-drain capability until the
-combined producer and cancellation acceptance suite passes.
+and `safe_to_stop` separate. The isolated acceptance candidate negotiates the
+full-drain capability only for an authenticated managed local runtime whose
+installed adapters all support the ownership contract. `safe_to_stop` additionally
+requires a closed fence and complete current terminal observation. This candidate
+must pass the combined producer, cancellation, and actual service-exit checks
+before release; enabling it in the candidate does not update an installed service.
 
 ## Cancellation and observation
 
