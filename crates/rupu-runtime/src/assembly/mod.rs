@@ -348,11 +348,15 @@ fn managed_transcript_directory(path: &std::path::Path) -> std::io::Result<PathB
 }
 
 /// The agent's durable lifecycle, independent from its process or parent turn.
-/// Dropping it only stops the monitor; the intent remains unresolved.
+/// While ready but not started, dropping it proves only cancellation before
+/// execution. During assembly/provider work, the bounded future wrapper owns
+/// the receipt and destroys that work before finalizing this coordinator.
 struct ManagedAgentRun {
     context: crate::managed_work::Context,
     stamp: crate::managed_work::OwnerStamp,
     monitor: tokio::task::JoinHandle<()>,
+    finish_on_drop: bool,
+    drop_outcome: &'static str,
 }
 
 impl ManagedAgentRun {
@@ -385,20 +389,22 @@ impl ManagedAgentRun {
             context,
             stamp,
             monitor,
+            finish_on_drop: true,
+            drop_outcome: "cancelled_before_execution",
         })
-    }
-
-    async fn finish(&self) -> std::io::Result<()> {
-        self.monitor.abort();
-        self.context
-            .finish_observed(&self.stamp, "execution_returned")
-            .await
     }
 }
 
 impl Drop for ManagedAgentRun {
     fn drop(&mut self) {
         self.monitor.abort();
+        if self.finish_on_drop {
+            // No provider future exists in this phase. The assembly/provider
+            // wrappers disable this path while they own destruction ordering.
+            if let Err(error) = self.context.finish(&self.stamp, self.drop_outcome) {
+                tracing::warn!(%error, "unstarted agent ended but ownership remains unresolved");
+            }
+        }
     }
 }
 
@@ -520,21 +526,35 @@ impl AdmittedRun {
             managed,
             execution_lease,
         } = self;
-        let context = managed.as_ref().map(|owned| owned.context.clone());
-        let exit = crate::managed_work::scope(context, rupu_agent::run_agent_full(opts)).await;
-        drop(permit);
-        if let Some(n) = netflow {
-            n.finish().await;
-        }
-        if let Some(owned) = managed {
-            if let Err(error) = owned.finish().await {
-                // Preserve the actual model result. The journal remains
-                // unresolved, so the drain view cannot claim this run ended.
-                tracing::warn!(error = %error, "managed runtime could not record agent completion");
+        if let Some(mut owned) = managed {
+            let context = owned.context.clone();
+            let stamp = owned.stamp.clone();
+            owned.finish_on_drop = false;
+            // Keep the lease, monitor and capacity permit outside the inner
+            // future. Its explicit owner destroys all provider/tool work first,
+            // records only this coordinator, then releases these resources.
+            crate::managed_operation::run_existing(
+                context,
+                stamp,
+                async move {
+                    let exit = rupu_agent::run_agent_full(opts).await;
+                    if let Some(n) = netflow {
+                        n.finish().await;
+                    }
+                    exit
+                },
+                (owned, execution_lease, permit),
+            )
+            .await
+        } else {
+            let exit = crate::managed_work::scope(None, rupu_agent::run_agent_full(opts)).await;
+            drop(permit);
+            if let Some(n) = netflow {
+                n.finish().await;
             }
+            drop(execution_lease);
+            exit
         }
-        drop(execution_lease);
-        exit
     }
 }
 
@@ -905,6 +925,7 @@ impl RunAssembler {
                 let transcript_root = managed_transcript_directory(transcript_parent)?;
                 admitted.record_storage_root("transcripts", &transcript_root)?;
                 admitted.record_storage_root("execution", &owner_path)?;
+                admitted.record_storage_root("runs", &parent.global_dir.join("runs"))?;
                 crate::managed_execution::write_owner(&owner_path, Some(admitted.stamp()))?;
                 admitted.set_running(Some(std::process::id()))?;
                 Ok(lease)
@@ -923,34 +944,56 @@ impl RunAssembler {
         let stamp = admitted.stamp().clone();
         let context = admitted.context();
         drop(admitted);
-        let result =
-            crate::managed_work::scope(Some(context.clone()), self.assemble_inner(spec)).await;
+        let cancel = spec
+            .services
+            .active_run_cancel
+            .as_ref()
+            .map(tokio_util::sync::CancellationToken::child_token)
+            .unwrap_or_default();
+        let mut owned = match ManagedAgentRun::new(context.clone(), stamp.clone(), cancel.clone()) {
+            Ok(owned) => owned,
+            Err(error) => {
+                let _ = context.finish_observed(&stamp, "failed").await;
+                return Err(AssembleError::ManagedAdmission(error));
+            }
+        };
+        owned.finish_on_drop = false;
+        let cancel_during_assembly = cancel.clone();
+        let (result, (mut owned, lease)) = crate::managed_operation::handoff_existing(
+            context.clone(), stamp.clone(),
+            async {
+                tokio::select! {
+                    biased;
+                    _ = cancel_during_assembly.cancelled() => Err(AssembleError::ManagedAdmission(
+                        std::io::Error::new(std::io::ErrorKind::Interrupted, "agent cancelled before execution"))),
+                    assembled = self.assemble_inner(spec) => assembled,
+                }
+            },
+            (owned, lease),
+        ).await;
         match result {
             Ok(mut assembled) => {
+                // The assembly future is gone. This ready/admission-wait phase
+                // has no provider work; the execution wrapper takes over later.
+                owned.finish_on_drop = true;
                 assembled.execution_lease = lease;
-                // This exact admitted run owns its cancellation token. An
-                // existing session Stop reaches this run; cancelling this run
-                // never cancels that source token. Descendant drain uses each
-                // admitted run's durable ancestry watch, not implicit token
-                // propagation. Workflow pause remains a separate request.
-                let cancel = assembled
-                    .opts
-                    .tool_context
-                    .services
-                    .active_run_cancel
-                    .as_ref()
-                    .map(tokio_util::sync::CancellationToken::child_token)
-                    .unwrap_or_default();
-                assembled.opts.tool_context.services.active_run_cancel = Some(cancel.clone());
-                assembled.managed = Some(
-                    ManagedAgentRun::new(context, stamp, cancel)
-                        .map_err(AssembleError::ManagedAdmission)?,
-                );
+                assembled.opts.tool_context.services.active_run_cancel = Some(cancel);
+                assembled.managed = Some(owned);
                 Ok(assembled)
             }
             Err(error) => {
-                if let Err(observation) = context.finish_observed(&stamp, "failed").await {
-                    tracing::warn!(error = %observation, "managed failed assembly remains unresolved");
+                let outcome = if cancel.is_cancelled() {
+                    "cancelled_before_execution"
+                } else {
+                    "failed"
+                };
+                owned.finish_on_drop = true;
+                owned.drop_outcome = outcome;
+                match context.finish_observed(&stamp, outcome).await {
+                    Ok(()) => owned.finish_on_drop = false,
+                    Err(observation) => {
+                        tracing::warn!(error = %observation, "managed failed assembly remains unresolved");
+                    }
                 }
                 Err(error)
             }
@@ -1970,6 +2013,99 @@ mod cyber_config_tests {
 mod managed_agent_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn agent_abort_and_cooperative_cancel_end_only_coordinator_after_inner_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct InnerDrop {
+            context: crate::managed_work::Context,
+            owner: crate::managed_work::OwnerStamp,
+            witnessed: Arc<AtomicBool>,
+        }
+        impl Drop for InnerDrop {
+            fn drop(&mut self) {
+                let still_running = self
+                    .context
+                    .lock_owner(&self.owner)
+                    .is_ok_and(|guard| guard.state() == crate::managed_work::IntentState::Running);
+                let lease_held = crate::managed_execution::ExecutionLease::claim(
+                    &self.context.global_dir.join("runs"),
+                    &self.owner.target,
+                )
+                .is_err();
+                self.witnessed
+                    .store(still_running && lease_held, Ordering::SeqCst);
+            }
+        }
+        for abort in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = crate::managed_work::Context::activate(
+                temp.path(),
+                "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+            )
+            .unwrap();
+            let mut guard = root.begin("agent_run", "run_drop").unwrap();
+            let stamp = guard.stamp().clone();
+            let context = guard.context();
+            guard.set_running(Some(std::process::id())).unwrap();
+            drop(guard);
+            let mut child = context.begin("tool_process", "child_independent").unwrap();
+            let child_stamp = child.stamp().clone();
+            child.set_running(Some(std::process::id())).unwrap();
+            drop(child);
+            let lease = crate::managed_execution::ExecutionLease::claim(
+                &root.global_dir.join("runs"),
+                "run_drop",
+            )
+            .unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut owned =
+                ManagedAgentRun::new(context.clone(), stamp.clone(), cancel.clone()).unwrap();
+            owned.finish_on_drop = false;
+            let witnessed = Arc::new(AtomicBool::new(false));
+            let evidence = InnerDrop {
+                context: context.clone(),
+                owner: stamp.clone(),
+                witnessed: witnessed.clone(),
+            };
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let work_entered = entered.clone();
+            let task = tokio::spawn(crate::managed_operation::run_existing(
+                context,
+                stamp.clone(),
+                async move {
+                    let _evidence = evidence;
+                    work_entered.notify_one();
+                    cancel.cancelled().await;
+                    42
+                },
+                (owned, lease),
+            ));
+            entered.notified().await;
+            if abort {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                root.request_cancel(&stamp).unwrap();
+                assert_eq!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    42
+                );
+            }
+            assert!(witnessed.load(Ordering::SeqCst));
+            let snapshot = root.snapshot(100).unwrap();
+            assert_eq!(snapshot.total_unresolved, 1);
+            assert_eq!(snapshot.entries[0].owner, child_stamp);
+            let _released = crate::managed_execution::ExecutionLease::claim(
+                &root.global_dir.join("runs"),
+                "run_drop",
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     fn execution_claim_prevents_competing_publication_and_preserves_sidecar() {
         let temp = tempfile::tempdir().unwrap();
@@ -2066,7 +2202,7 @@ mod managed_agent_tests {
     }
 
     #[tokio::test]
-    async fn exact_managed_cancel_pauses_only_the_target_and_drop_is_not_completion() {
+    async fn exact_cancel_keeps_parent_live_and_ready_drop_records_no_execution() {
         let temp = tempfile::tempdir().unwrap();
         let context = crate::managed_work::Context::activate(
             temp.path(),
@@ -2087,6 +2223,6 @@ mod managed_agent_tests {
             .unwrap();
         assert!(!upstream.is_cancelled());
         drop(owner);
-        assert_eq!(context.snapshot(100).unwrap().total_unresolved, 1);
+        assert_eq!(context.snapshot(100).unwrap().total_unresolved, 0);
     }
 }
