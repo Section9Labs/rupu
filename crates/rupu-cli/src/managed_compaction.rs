@@ -131,16 +131,18 @@ mod tests {
     async fn wrong_or_pre_cancelled_identity_never_polls_provider() {
         let temp = tempfile::tempdir().unwrap();
         let (context, owner) = owned(temp.path());
+        let dir = temp.path().join("session");
+        std::fs::create_dir(&dir).unwrap();
         let polled = AtomicBool::new(false);
         managed_work::scope(Some(context.clone()), async {
-            assert!(run(temp.path(), "another_compaction", async {
+            assert!(run(&dir, "another_compaction", async {
                 polled.store(true, Ordering::SeqCst);
                 Ok(())
             })
             .await
             .is_err());
             context.request_cancel(&owner).unwrap();
-            assert!(run(temp.path(), "compact_test", async {
+            assert!(run(&dir, "compact_test", async {
                 polled.store(true, Ordering::SeqCst);
                 Ok(())
             })
