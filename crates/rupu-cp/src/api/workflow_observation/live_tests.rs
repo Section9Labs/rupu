@@ -176,6 +176,7 @@ fn member_fixture() -> (tempfile::TempDir, AppState, PathBuf, member::Selector) 
         step_id: Some("same-step".into()),
         position: 0,
         record_id: "result:0".into(),
+        expected_child_run_id: None,
     };
     (tmp, s, transcript, selector)
 }
@@ -478,6 +479,7 @@ fn cancelled_initial_member_proof_stops_before_capture_or_filesystem_lookup() {
         step_id: None,
         position: 0,
         record_id: "missing".into(),
+        expected_child_run_id: None,
     };
     let error = member::initial_with_cancel(&s, ID, WS, &selector, &cancel)
         .err()
@@ -734,3 +736,6 @@ fn typed_event_access_requires_exact_persisted_unit_attempt_and_refuses_remote()
         );
     }
 }
+
+#[path = "legacy_transcript_tests.rs"]
+mod legacy_transcript;

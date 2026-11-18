@@ -41,6 +41,7 @@ pub(crate) const EVENT_EMITTER_FEATURE: &str = "workflow.observation.event_emitt
 pub(crate) const EXECUTING_STEPS_FEATURE: &str = "workflow.observation.executing_steps.v1";
 pub(crate) const LIVE_FEATURE: &str = "workflow.observation.live.v1";
 pub(crate) const DESCENDANT_FEATURE: &str = "workflow.observation.descendants.v1";
+pub(crate) const LEGACY_TRANSCRIPT_FEATURE: &str = "workflow.observation.legacy_transcript.v1";
 pub(crate) const LATEST_PAGE_FEATURE: &str = "workflow.observation.latest_page.v1";
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
