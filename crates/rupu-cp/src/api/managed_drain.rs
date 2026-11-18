@@ -18,6 +18,17 @@ use serde::{Deserialize, Serialize};
 use super::managed_drain_observation::Observation;
 use super::managed_drain_scan::{Cache, Phase};
 
+pub(crate) const FEATURE: &str = "runtime.managed_drain.v1";
+
+/// Negotiate only the complete local contract, never process identity alone.
+/// The coverage gate stays closed while combined acceptance is pending.
+pub(crate) fn enabled(state: &AppState) -> bool {
+    UNCOVERED_PRODUCERS.is_empty()
+        && state.launcher.is_some()
+        && state.managed_shutdown.is_some()
+        && context(state, None).is_ok()
+}
+
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/managed-runtime/drain", get(status))
