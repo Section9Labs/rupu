@@ -32,6 +32,7 @@ pub mod findings_opts;
 pub mod fleet_unit_dispatcher;
 pub mod logging;
 pub(crate) mod managed_compaction;
+pub mod managed_command_supervisor;
 pub(crate) mod managed_producer;
 pub mod netflow_sink;
 pub mod output;

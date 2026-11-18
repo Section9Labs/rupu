@@ -33,11 +33,66 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 
 /// Run in a separate CLI process. No protocol is written to stdout.
 pub async fn supervise(args: impl IntoIterator<Item = OsString>) -> io::Result<ExitStatus> {
+    supervise_with_observer(args, &mut UnobservedSupervisor).await
+}
+
+/// Durable lifetime observation supplied by the embedding CLI. This module
+/// knows only actual child spawn/reap facts, never runtime journals or PIDs
+/// supplied by an operator. Implementations must not infer terminal completion
+/// from dropping this observer.
+pub trait SupervisorObserver {
+    /// Called after the private control lease is validated, before target
+    /// spawn. May attach a validated per-command handoff to the target env.
+    fn before_spawn(&mut self, command: &mut Command) -> io::Result<()>;
+    /// The actual unreaped target and this supervisor's kernel-issued PIDs.
+    fn spawned(&mut self, supervisor_pid: u32, target_pid: u32) -> io::Result<()>;
+    /// Spawn definitely did not occur. No execution is inferred from this.
+    fn spawn_failed(&mut self) -> io::Result<()>;
+    /// Invoked only after target wait/reap returned its observed exit status.
+    fn reaped(&mut self, status: ExitStatus) -> io::Result<()>;
+    /// An optional exact execution cancellation channel. A read failure closes
+    /// execution fail-closed; the retained child still must be killed/reaped.
+    fn cancel_requested(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+struct UnobservedSupervisor;
+impl SupervisorObserver for UnobservedSupervisor {
+    fn before_spawn(&mut self, _: &mut Command) -> io::Result<()> {
+        Ok(())
+    }
+    fn spawned(&mut self, _: u32, _: u32) -> io::Result<()> {
+        Ok(())
+    }
+    fn spawn_failed(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn reaped(&mut self, _: ExitStatus) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The observer is not admitted at all when the private parent lease is
+/// already closed. Metadata publication failure after spawn stops and reaps
+/// the target before returning, preserving unknown state if reap is unproven.
+pub async fn supervise_with_observer(
+    args: impl IntoIterator<Item = OsString>,
+    observer: &mut impl SupervisorObserver,
+) -> io::Result<ExitStatus> {
+    let mut control = Control::new()?;
+    supervise_active(args, observer, control.closed()).await
+}
+
+async fn supervise_active(
+    args: impl IntoIterator<Item = OsString>,
+    observer: &mut impl SupervisorObserver,
+    lease_closed: impl Future<Output = io::Result<()>>,
+) -> io::Result<ExitStatus> {
     let mut args = args.into_iter();
     let program = args
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing supervised command"))?;
-    let mut control = Control::new()?;
     let registry = Arc::new(Registry::default());
     let mut command = Command::new(program);
     command
@@ -45,20 +100,68 @@ pub async fn supervise(args: impl IntoIterator<Item = OsString>) -> io::Result<E
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = registry.spawn(&mut command)?;
-    tokio::select! {
-        result = child.stream_to_parent() => {
-            if result.is_err() {
-                let _ = child.kill_and_reap().await;
-            }
-            result
-        },
-        // Only EOF is sent by the parent. Any unexpected control input or
-        // read failure also closes the lease rather than extending execution.
-        _ = control.closed() => {
-            child.kill_and_reap().await
-        }
+    if let Err(error) = observer.before_spawn(&mut command) {
+        let _ = observer.spawn_failed();
+        return Err(error);
     }
+    let child = match registry.spawn(&mut command) {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = observer.spawn_failed();
+            return Err(error);
+        }
+    };
+    // The registry has not polled/reaped this child yet.
+    let Some(target_pid) = child.id() else {
+        if let Ok(status) = child.kill_and_reap().await {
+            let _ = observer.reaped(status);
+        }
+        return Err(io::Error::other("spawned command identity unavailable"));
+    };
+    if let Err(error) = observer.spawned(std::process::id(), target_pid) {
+        if let Ok(status) = child.kill_and_reap().await {
+            let _ = observer.reaped(status);
+        }
+        return Err(error);
+    }
+    enum Completion {
+        Output(io::Result<ExitStatus>),
+        LeaseClosed,
+        Cancelled(io::Result<()>),
+    }
+    let completion = {
+        let cancelled = async {
+            loop {
+                if observer.cancel_requested()? {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {
+            result = child.stream_to_parent() => Completion::Output(result),
+            // Only EOF is sent by the parent. Unexpected control input or a
+            // read failure closes the lease instead of extending execution.
+            _ = lease_closed => Completion::LeaseClosed,
+            result = cancelled => Completion::Cancelled(result),
+        }
+    };
+    let result = match completion {
+        Completion::Output(Ok(status)) => Ok(status),
+        Completion::Output(Err(error)) | Completion::Cancelled(Err(error)) => {
+            // Delivery or cancellation-channel failure is distinct from
+            // independently observed cleanup. Preserve the original error.
+            if let Ok(status) = child.kill_and_reap().await {
+                let _ = observer.reaped(status);
+            }
+            return Err(error);
+        }
+        Completion::LeaseClosed | Completion::Cancelled(Ok(())) => child.kill_and_reap().await,
+    };
+    if let Ok(status) = result.as_ref() {
+        observer.reaped(*status)?;
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -371,6 +474,106 @@ fn signal(owner: &mut OwnedChild, force: bool) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[derive(Default)]
+    struct LifetimeObserver {
+        events: Vec<&'static str>,
+        reject_spawn_publication: bool,
+        cancel_now: bool,
+    }
+
+    impl super::SupervisorObserver for LifetimeObserver {
+        fn before_spawn(&mut self, command: &mut super::Command) -> std::io::Result<()> {
+            self.events.push("admitted");
+            command.env("RUPU_TEST_ADMITTED", "yes");
+            Ok(())
+        }
+        fn spawned(&mut self, supervisor: u32, target: u32) -> std::io::Result<()> {
+            assert!(supervisor > 0 && target > 0);
+            self.events.push("spawned");
+            if self.reject_spawn_publication {
+                return Err(std::io::Error::other("fixture publication failure"));
+            }
+            Ok(())
+        }
+        fn spawn_failed(&mut self) -> std::io::Result<()> {
+            self.events.push("spawn_failed");
+            Ok(())
+        }
+        fn reaped(&mut self, _status: std::process::ExitStatus) -> std::io::Result<()> {
+            self.events.push("reaped");
+            Ok(())
+        }
+        fn cancel_requested(&self) -> std::io::Result<bool> {
+            Ok(self.cancel_now)
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_observer_admits_before_target_and_finishes_after_reap() {
+        let mut observer = LifetimeObserver::default();
+        let args =
+            ["/bin/sh", "-c", "test \"$RUPU_TEST_ADMITTED\" = yes"].map(std::ffi::OsString::from);
+        let result = super::supervise_active(args, &mut observer, std::future::pending())
+            .await
+            .unwrap();
+        assert!(result.success());
+        assert_eq!(observer.events, ["admitted", "spawned", "reaped"]);
+    }
+
+    #[tokio::test]
+    async fn supervisor_spawn_failure_is_never_reported_as_reaped_work() {
+        let mut observer = LifetimeObserver::default();
+        let args = [std::ffi::OsString::from(
+            "/definitely-missing-rupu-command-fixture",
+        )];
+        assert!(
+            super::supervise_active(args, &mut observer, std::future::pending())
+                .await
+                .is_err()
+        );
+        assert_eq!(observer.events, ["admitted", "spawn_failed"]);
+    }
+
+    #[tokio::test]
+    async fn supervisor_persistence_failure_after_spawn_kills_and_observes_reap() {
+        let mut observer = LifetimeObserver {
+            reject_spawn_publication: true,
+            ..Default::default()
+        };
+        let args = ["/bin/sh", "-c", "sleep 30"].map(std::ffi::OsString::from);
+        let result = super::supervise_active(args, &mut observer, std::future::pending()).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "fixture publication failure"
+        );
+        assert_eq!(observer.events, ["admitted", "spawned", "reaped"]);
+    }
+
+    #[tokio::test]
+    async fn supervisor_closed_lease_records_only_observed_cleanup() {
+        let mut observer = LifetimeObserver::default();
+        let args = ["/bin/sh", "-c", "sleep 30"].map(std::ffi::OsString::from);
+        let result = super::supervise_active(args, &mut observer, async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!result.success());
+        assert_eq!(observer.events, ["admitted", "spawned", "reaped"]);
+    }
+
+    #[tokio::test]
+    async fn supervisor_exact_cancel_stops_retained_target_before_terminal_observation() {
+        let mut observer = LifetimeObserver {
+            cancel_now: true,
+            ..Default::default()
+        };
+        let args = ["/bin/sh", "-c", "sleep 30"].map(std::ffi::OsString::from);
+        let result = super::supervise_active(args, &mut observer, std::future::pending())
+            .await
+            .unwrap();
+        assert!(!result.success());
+        assert_eq!(observer.events, ["admitted", "spawned", "reaped"]);
+    }
+
     use super::*;
     use std::process::Stdio;
     use std::time::Instant;

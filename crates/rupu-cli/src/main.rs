@@ -17,7 +17,9 @@ fn main() -> ExitCode {
             .build()
             .and_then(|runtime| {
                 // A blocked stdio forwarding task must not delay process exit.
-                let result = runtime.block_on(rupu_tools::command_process::supervise(private_args));
+                let result = runtime.block_on(rupu_cli::managed_command_supervisor::supervise(
+                    private_args,
+                ));
                 runtime.shutdown_background();
                 result
             });
