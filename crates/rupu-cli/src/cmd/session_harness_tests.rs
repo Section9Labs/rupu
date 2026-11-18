@@ -783,3 +783,92 @@ async fn tool_ceiling_freezes_at_creation_without_starting_provider_or_worker() 
     assert!(record.worker_pid.is_none() && record.runs.is_empty());
     assert!(!global.join("sessions").join(&record.session_id).exists());
 }
+
+#[tokio::test]
+async fn named_account_effort_idle_creation_uses_project_kind_and_preserves_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global = tmp.path().join("global");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&global).unwrap();
+    fs::create_dir_all(project.join(".rupu")).unwrap();
+    fs::write(
+        global.join("config.toml"),
+        "[providers.review]\nkind = 'anthropic'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join(".rupu/config.toml"),
+        "[providers.review]\nkind = 'openai'\n",
+    )
+    .unwrap();
+    start_in(
+        idle_args(&[
+            "--provider",
+            "review",
+            "--model",
+            "gpt-6.1-sol",
+            "--effort",
+            "low",
+            "--skill-preset",
+            "none",
+            "--mcp-tools",
+            "[]",
+        ])
+        .unwrap(),
+        global.clone(),
+        project,
+    )
+    .await
+    .unwrap();
+    let sessions =
+        rupu_runtime::sessions::load_sessions_in_scope(&global, SessionScope::Active).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let record = sessions[0].record();
+    assert_eq!(record.provider_name, "review");
+    assert_eq!(
+        record.effort,
+        Some(rupu_providers::model_tier::ThinkingLevel::Low)
+    );
+    assert!(record.runs.is_empty());
+    assert!(record.worker_pid.is_none());
+    let saved = rupu_runtime::session_settings::SessionSettings::read(&session_dir(
+        &global,
+        SessionScope::Active,
+        &record.session_id,
+    ))
+    .unwrap();
+    assert_eq!(saved.provider.as_deref(), Some("review"));
+    assert_eq!(saved.effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn named_account_effort_unknown_alias_rejected_before_session_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global = tmp.path().join("global");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&global).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let error = start_in(
+        idle_args(&[
+            "--provider",
+            "openai-unknown",
+            "--model",
+            "gpt-6.1-sol",
+            "--effort",
+            "low",
+        ])
+        .unwrap(),
+        global.clone(),
+        project,
+    )
+    .await
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("reasoning effort is unsupported"));
+    assert!(
+        rupu_runtime::sessions::load_sessions_in_scope(&global, SessionScope::Active)
+            .unwrap()
+            .is_empty()
+    );
+}
