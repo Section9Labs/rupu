@@ -8966,6 +8966,41 @@ pub(crate) async fn execute_autoflow_cycle(
     shared_printer: Option<Arc<Mutex<LineStreamPrinter>>>,
     live_cycle_recorder: Option<Arc<crate::cmd::autoflow_runtime::LiveCycleRecorder>>,
 ) -> anyhow::Result<()> {
+    crate::managed_producer::run(
+        "autoflow_cycle",
+        execute_autoflow_cycle_inner(
+            global,
+            claim_store,
+            resolved,
+            subject,
+            issue_ref_text,
+            mode_override,
+            attach_ui,
+            inputs,
+            contenders,
+            worker,
+            shared_printer,
+            live_cycle_recorder,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_autoflow_cycle_inner(
+    global: &Path,
+    claim_store: &AutoflowClaimStore,
+    resolved: &ResolvedAutoflowWorkflow,
+    subject: &AutoflowSubject,
+    issue_ref_text: &str,
+    mode_override: Option<&str>,
+    attach_ui: bool,
+    inputs: BTreeMap<String, String>,
+    contenders: Vec<AutoflowContender>,
+    worker: Option<ExecutionWorkerContext>,
+    shared_printer: Option<Arc<Mutex<LineStreamPrinter>>>,
+    live_cycle_recorder: Option<Arc<crate::cmd::autoflow_runtime::LiveCycleRecorder>>,
+) -> anyhow::Result<()> {
     let autoflow = resolved.autoflow()?;
     let workspace_strategy = resolve_workspace_strategy(&resolved.cfg.autoflow, autoflow);
     // Entity-specific dispatch context: the run-context payload (`issue:` vs
@@ -9771,6 +9806,43 @@ pub(crate) fn workflow_declares_autoflow_for_repo(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_pending_dispatch_workflow(
+    global: &Path,
+    repo_store: &RepoRegistryStore,
+    claim_store: &AutoflowClaimStore,
+    base_resolved: &ResolvedAutoflowWorkflow,
+    claim: &mut AutoflowClaimRecord,
+    subject: &AutoflowSubject,
+    issue_ref_text: &str,
+    workflow_name: &str,
+    inputs: BTreeMap<String, String>,
+    attach_ui: bool,
+    worker: Option<ExecutionWorkerContext>,
+    shared_printer: Option<Arc<Mutex<LineStreamPrinter>>>,
+    live_cycle_recorder: Option<Arc<crate::cmd::autoflow_runtime::LiveCycleRecorder>>,
+) -> anyhow::Result<()> {
+    crate::managed_producer::run(
+        "autoflow_dispatch",
+        execute_pending_dispatch_workflow_inner(
+            global,
+            repo_store,
+            claim_store,
+            base_resolved,
+            claim,
+            subject,
+            issue_ref_text,
+            workflow_name,
+            inputs,
+            attach_ui,
+            worker,
+            shared_printer,
+            live_cycle_recorder,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_pending_dispatch_workflow_inner(
     global: &Path,
     repo_store: &RepoRegistryStore,
     claim_store: &AutoflowClaimStore,

@@ -116,6 +116,8 @@ pub enum AssembleError {
     ApprovalUnavailable,
     #[error("cannot read workflow approval policy: {0}")]
     ApprovalPolicy(#[source] std::io::Error),
+    #[error("managed runtime admission: {0}")]
+    ManagedAdmission(#[source] std::io::Error),
     #[error("tool grant: {0}")]
     Grant(#[from] GrantError),
     /// The run's skills (the agent's and the launch's) don't resolve, or
@@ -147,7 +149,10 @@ impl AssembleError {
             AssembleError::Grant(e) => rupu_agent::RunError::ToolGrant(e.to_string()),
             AssembleError::Skills { .. }
             | AssembleError::ApprovalUnavailable
-            | AssembleError::ApprovalPolicy(_) => rupu_agent::RunError::Preflight(self.to_string()),
+            | AssembleError::ApprovalPolicy(_)
+            | AssembleError::ManagedAdmission(_) => {
+                rupu_agent::RunError::Preflight(self.to_string())
+            }
             other => rupu_agent::RunError::Provider(other.to_string()),
         }
     }
@@ -174,7 +179,8 @@ impl AssembleError {
             AssembleError::UnknownProvider(_)
             | AssembleError::Skills { .. }
             | AssembleError::ApprovalUnavailable
-            | AssembleError::ApprovalPolicy(_) => {
+            | AssembleError::ApprovalPolicy(_)
+            | AssembleError::ManagedAdmission(_) => {
                 ProviderError::Preflight(self.to_string())
             }
             AssembleError::ProviderBuild {
@@ -222,6 +228,102 @@ impl PreparedProvider {
     }
 }
 
+/// Resolve intentional existing aliases once, then create only the missing
+/// normal components without following links. The journal records the actual
+/// transcript directory, including project roots outside RUPU_HOME.
+fn managed_transcript_directory(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    while !ancestor.try_exists()? {
+        if missing.len() >= 64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "transcript directory nesting exceeds limit",
+            ));
+        }
+        let name = ancestor.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid transcript directory",
+            )
+        })?;
+        missing.push(name.to_os_string());
+        ancestor = ancestor.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid transcript directory",
+            )
+        })?;
+    }
+    let root = ancestor.canonicalize()?;
+    let mut directory = root.clone();
+    for name in missing.into_iter().rev() {
+        directory.push(name);
+    }
+    crate::managed_execution::ensure_directory(&root, &directory)?;
+    Ok(directory)
+}
+
+/// The agent's durable lifecycle, independent from its process or parent turn.
+/// Dropping it only stops the monitor; the intent remains unresolved.
+struct ManagedAgentRun {
+    context: crate::managed_work::Context,
+    stamp: crate::managed_work::OwnerStamp,
+    monitor: tokio::task::JoinHandle<()>,
+}
+
+impl ManagedAgentRun {
+    fn new(
+        context: crate::managed_work::Context,
+        stamp: crate::managed_work::OwnerStamp,
+        pause: tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<Self> {
+        let watch = context.cancellation_watch(&stamp)?;
+        let monitor = tokio::spawn(async move {
+            loop {
+                match watch.is_requested() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        pause.cancel();
+                        break;
+                    }
+                    Err(error) => {
+                        // Fail closed on lost ownership evidence; never carry on
+                        // inference after the exact cancellation channel is lost.
+                        tracing::warn!(error = %error, "managed cancellation observation failed");
+                        pause.cancel();
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        });
+        Ok(Self {
+            context,
+            stamp,
+            monitor,
+        })
+    }
+
+    async fn finish(&self) -> std::io::Result<()> {
+        self.monitor.abort();
+        self.context
+            .finish_observed(&self.stamp, "execution_returned")
+            .await
+    }
+}
+
+impl Drop for ManagedAgentRun {
+    fn drop(&mut self) {
+        self.monitor.abort();
+    }
+}
+
 /// A run ready to start: its options, and what the assembler opened for it.
 pub struct AssembledRun {
     pub opts: AgentRunOpts,
@@ -234,6 +336,7 @@ pub struct AssembledRun {
     admission: bool,
     /// The ledger the run's usage hook appends to, for the record.
     pub usage_ledger: Option<PathBuf>,
+    managed: Option<ManagedAgentRun>,
 }
 
 impl AssembledRun {
@@ -257,13 +360,21 @@ impl AssembledRun {
             netflow,
             parent_run_id,
             admission,
+            managed,
             ..
         } = self;
         let permit = if admission {
-            Some(
-                crate::admission::acquire_run(&opts.identity().run_id, parent_run_id.as_deref())
-                    .await,
-            )
+            let acquire =
+                crate::admission::acquire_run(&opts.identity().run_id, parent_run_id.as_deref());
+            if let Some(pause) = opts.pause.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = pause.cancelled() => None,
+                    permit = acquire => Some(permit),
+                }
+            } else {
+                Some(acquire.await)
+            }
         } else {
             None
         };
@@ -280,6 +391,7 @@ impl AssembledRun {
             opts,
             netflow,
             permit,
+            managed,
         }
     }
 }
@@ -289,6 +401,7 @@ pub struct AdmittedRun {
     opts: AgentRunOpts,
     netflow: Option<crate::netflow::RunNetflow>,
     permit: Option<crate::admission::JobPermit>,
+    managed: Option<ManagedAgentRun>,
 }
 
 impl AdmittedRun {
@@ -318,11 +431,20 @@ impl AdmittedRun {
             opts,
             netflow,
             permit,
+            managed,
         } = self;
-        let exit = rupu_agent::run_agent_full(opts).await;
+        let context = managed.as_ref().map(|owned| owned.context.clone());
+        let exit = crate::managed_work::scope(context, rupu_agent::run_agent_full(opts)).await;
         drop(permit);
         if let Some(n) = netflow {
             n.finish().await;
+        }
+        if let Some(owned) = managed {
+            if let Err(error) = owned.finish().await {
+                // Preserve the actual model result. The journal remains
+                // unresolved, so the drain view cannot claim this run ended.
+                tracing::warn!(error = %error, "managed runtime could not record agent completion");
+            }
         }
         exit
     }
@@ -607,8 +729,104 @@ impl RunAssembler {
         resolved
     }
 
-    /// Build the run `spec` describes.
-    pub async fn assemble(&self, mut spec: LaunchSpec) -> Result<AssembledRun, AssembleError> {
+    /// Build the run `spec` describes. Managed admission precedes resources and
+    /// is retained through the memory/concurrency wait and the provider loop.
+    pub async fn assemble(&self, spec: LaunchSpec) -> Result<AssembledRun, AssembleError> {
+        if std::path::Path::new(&spec.run_id)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(spec.run_id.as_str())
+        {
+            return Err(AssembleError::ManagedAdmission(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "managed run ID must be one path component",
+            )));
+        }
+        let current =
+            crate::managed_work::Context::current().map_err(AssembleError::ManagedAdmission)?;
+        let Some(parent) = current else {
+            // A later external entry must not inherit an earlier managed
+            // sidecar merely because it reuses the same run identity.
+            let prior = self.ctx.global.join("runs").join(&spec.run_id);
+            if prior
+                .join(crate::managed_execution::FILE_NAME)
+                .try_exists()
+                .map_err(AssembleError::ManagedAdmission)?
+            {
+                crate::managed_execution::write_owner(&prior, None)
+                    .map_err(AssembleError::ManagedAdmission)?;
+            }
+            return crate::managed_work::scope(None, self.assemble_inner(spec)).await;
+        };
+        let actual_global = self
+            .ctx
+            .global
+            .canonicalize()
+            .map_err(AssembleError::ManagedAdmission)?;
+        if actual_global != parent.global_dir {
+            return Err(AssembleError::ManagedAdmission(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "managed run's storage scope differs from its admitted parent",
+            )));
+        }
+        let mut admitted = parent
+            .begin("agent_run", &spec.run_id)
+            .map_err(AssembleError::ManagedAdmission)?;
+        let transcript_parent = spec.transcript_path.parent().ok_or_else(|| {
+            AssembleError::ManagedAdmission(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "transcript has no parent directory",
+            ))
+        })?;
+        let transcript_root = managed_transcript_directory(transcript_parent)
+            .map_err(AssembleError::ManagedAdmission)?;
+        admitted
+            .record_storage_root("transcripts", &transcript_root)
+            .map_err(AssembleError::ManagedAdmission)?;
+        let stamp = admitted.stamp().clone();
+        let context = admitted.context();
+        admitted
+            .set_running(Some(std::process::id()))
+            .map_err(AssembleError::ManagedAdmission)?;
+        drop(admitted);
+        let owner_path = parent.global_dir.join("runs").join(&spec.run_id);
+        if let Err(error) = crate::managed_execution::write_owner_within(
+            &parent.global_dir,
+            &owner_path,
+            Some(&stamp),
+        ) {
+            let _ = context.finish_observed(&stamp, "failed").await;
+            return Err(AssembleError::ManagedAdmission(error));
+        }
+        let result =
+            crate::managed_work::scope(Some(context.clone()), self.assemble_inner(spec)).await;
+        match result {
+            Ok(mut assembled) => {
+                // A private child token preserves an upstream pause while an
+                // exact cancellation of this child cannot pause its parent.
+                let pause = assembled
+                    .opts
+                    .pause
+                    .as_ref()
+                    .map(tokio_util::sync::CancellationToken::child_token)
+                    .unwrap_or_default();
+                assembled.opts.pause = Some(pause.clone());
+                assembled.managed = Some(
+                    ManagedAgentRun::new(context, stamp, pause)
+                        .map_err(AssembleError::ManagedAdmission)?,
+                );
+                Ok(assembled)
+            }
+            Err(error) => {
+                if let Err(observation) = context.finish_observed(&stamp, "failed").await {
+                    tracing::warn!(error = %observation, "managed failed assembly remains unresolved");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn assemble_inner(&self, mut spec: LaunchSpec) -> Result<AssembledRun, AssembleError> {
         let workflow_strict = match &spec.origin {
             Origin::WorkflowStep {
                 workflow_run_id, ..
@@ -1089,7 +1307,9 @@ impl RunAssembler {
             }
             collectors.extend(crate::services::messaging::collectors(bus));
             if let Some(queue) = work_queue {
-                collectors.push(Arc::new(crate::services::work_queue::QueueCollector { queue }));
+                collectors.push(Arc::new(crate::services::work_queue::QueueCollector {
+                    queue,
+                }));
             }
         }
         // A run that can launch hears about its unfinished children every
@@ -1125,6 +1345,7 @@ impl RunAssembler {
             parent_run_id,
             admission: d.admission,
             usage_ledger,
+            managed: None,
         })
     }
 }
@@ -1595,9 +1816,45 @@ mod cyber_config_tests {
         assert_eq!(config_model_cyber(&p, "anthropic", "gpt-5.6-cyber"), None);
         // An invalid token is ignored (logged), not a panic.
         let bad = providers("gpt-5.6-cyber", Some("daybreak_rad"));
-        assert_eq!(config_model_cyber(&bad, "openai-codex", "gpt-5.6-cyber"), None);
+        assert_eq!(
+            config_model_cyber(&bad, "openai-codex", "gpt-5.6-cyber"),
+            None
+        );
         // No cyber configured → None.
         let none = providers("gpt-5.6-cyber", None);
-        assert_eq!(config_model_cyber(&none, "openai-codex", "gpt-5.6-cyber"), None);
+        assert_eq!(
+            config_model_cyber(&none, "openai-codex", "gpt-5.6-cyber"),
+            None
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod managed_agent_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exact_managed_cancel_pauses_only_the_target_and_drop_is_not_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = crate::managed_work::Context::activate(
+            temp.path(),
+            "352b0b5b-8851-4c1c-9c91-5c347bdc2f18",
+        )
+        .unwrap();
+        let mut admission = context.begin("agent_run", "run_one").unwrap();
+        let stamp = admission.stamp().clone();
+        let child_context = admission.context();
+        admission.set_running(Some(std::process::id())).unwrap();
+        drop(admission);
+        let upstream = tokio_util::sync::CancellationToken::new();
+        let target = upstream.child_token();
+        let owner = ManagedAgentRun::new(child_context, stamp.clone(), target.clone()).unwrap();
+        context.request_cancel(&stamp).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), target.cancelled())
+            .await
+            .unwrap();
+        assert!(!upstream.is_cancelled());
+        drop(owner);
+        assert_eq!(context.snapshot(100).unwrap().total_unresolved, 1);
     }
 }
