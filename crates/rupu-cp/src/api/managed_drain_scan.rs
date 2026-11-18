@@ -311,6 +311,7 @@ struct Scan {
     proof_jobs: VecDeque<OwnerStamp>,
     parked: BTreeMap<String, Option<PathBuf>>,
     remote_mirrors: BTreeMap<String, Option<PathBuf>>,
+    sidecar_agents: BTreeMap<String, Option<PathBuf>>,
     cursor: Option<Cursor>,
     visited: BTreeSet<(PathBuf, String)>,
     proofs: Vec<(PathBuf, Fingerprint)>,
@@ -336,6 +337,7 @@ impl Scan {
             proof_jobs: VecDeque::new(),
             parked: BTreeMap::new(),
             remote_mirrors: BTreeMap::new(),
+            sidecar_agents: BTreeMap::new(),
             cursor: None,
             visited: BTreeSet::new(),
             proofs: Vec::new(),
@@ -465,6 +467,7 @@ impl Scan {
             .into_iter()
             .chain(leaf.parked_owners)
             .chain(leaf.remote_owners)
+            .chain(leaf.sidecar_agents)
         {
             self.proof_jobs.push_back(owner);
         }
@@ -613,6 +616,12 @@ impl Scan {
                 .sum::<usize>();
         let pending_bytes = pending_bytes
             + self
+                .sidecar_agents
+                .iter()
+                .map(|(id, path)| id.len() + path.as_ref().map_or(0, |p| p.as_os_str().len()))
+                .sum::<usize>();
+        let pending_bytes = pending_bytes
+            + self
                 .external_mutable
                 .iter()
                 .map(|p| p.as_os_str().len())
@@ -709,6 +718,23 @@ impl Scan {
                                 "remote_mirrors",
                                 Some(&owner.target),
                                 "remote_origin_not_proven",
+                            );
+                        }
+                    } else if let Some(directory) =
+                        self.sidecar_agents.get(&owner.intent_id).cloned()
+                    {
+                        let valid = directory.as_ref().is_some_and(|directory| {
+                            record
+                                .storage_roots
+                                .iter()
+                                .any(|root| root.kind == "execution" && &root.path == directory)
+                                && ended_sidecar_agent_current(directory, owner)
+                        });
+                        if !valid {
+                            self.block(
+                                "agent_executions",
+                                Some(&owner.target),
+                                "ended_agent_execution_not_proven",
                             );
                         }
                     } else if let Some(directory) = self.parked.get(&owner.intent_id).cloned() {
@@ -855,6 +881,19 @@ impl Scan {
                     },
                     snapshot,
                 );
+                for owner in &leaf.sidecar_agents {
+                    match self.sidecar_agents.entry(owner.intent_id.clone()) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(Some(path.clone()));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry)
+                            if entry.get().as_ref() != Some(&path) =>
+                        {
+                            entry.insert(None);
+                        }
+                        _ => (),
+                    }
+                }
                 for owner in &leaf.remote_owners {
                     match self.remote_mirrors.entry(owner.intent_id.clone()) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1005,6 +1044,29 @@ impl Scan {
             observation,
         }
     }
+}
+
+fn ended_sidecar_agent_current(directory: &Path, owner: &OwnerStamp) -> bool {
+    if owner.kind != "agent_run" {
+        return false;
+    }
+    let Ok(dir) = observe::open_absolute(directory) else {
+        return false;
+    };
+    if !matches!(observe::read_file(&dir, "run.json"), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    observe::read_file(&dir, "managed-execution.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|sidecar| {
+            sidecar["schema"] == "rupu.managed_execution.v1"
+                && serde_json::from_value::<OwnerStamp>(sidecar["owner"].clone())
+                    .ok()
+                    .as_ref()
+                    == Some(owner)
+        })
 }
 
 fn remote_mirror_current(directory: &Path, owner: &OwnerStamp) -> bool {
@@ -1574,5 +1636,136 @@ mod tests {
             result.observation.blockers
         );
         assert_eq!(context.snapshot(1000).unwrap().total_remote_unresolved, 1);
+    }
+    fn sidecar_agent_fixture(
+        context: &Context,
+        kind: &str,
+        outcome: &str,
+        bind: bool,
+    ) -> OwnerStamp {
+        let directory = context.global_dir.join("runs/run_assembled");
+        let transcripts = context.global_dir.join("transcripts");
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir_all(&transcripts).unwrap();
+        let mut guard = context.begin(kind, "run_assembled").unwrap();
+        let owner = guard.stamp().clone();
+        guard
+            .record_storage_root("transcripts", &transcripts)
+            .unwrap();
+        if bind {
+            guard.record_storage_root("execution", &directory).unwrap();
+        }
+        write(
+            &directory.join("managed-execution.json"),
+            json!({"schema":"rupu.managed_execution.v1","owner":owner}),
+        );
+        write(
+            &transcripts.join("run_assembled.meta.json"),
+            json!({"run_id":"run_assembled"}),
+        );
+        guard.terminal(outcome).unwrap();
+        drop(guard);
+        context.compact_settled().unwrap();
+        owner
+    }
+
+    #[test]
+    fn ended_assembled_agent_without_business_record_covers_its_transcript_metadata() {
+        for outcome in ["execution_returned", "cancelled", "failed"] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            sidecar_agent_fixture(&context, "agent_run", outcome, true);
+            let snapshot = context.fence().unwrap();
+            let (result, _) = drive(&Cache::default(), &context, &snapshot);
+            assert_eq!(
+                result.phase,
+                Phase::Complete,
+                "{:?}",
+                result.observation.blockers
+            );
+            assert!(result.observation.owned.is_empty());
+            assert!(!context
+                .global_dir
+                .join("runs/run_assembled/run.json")
+                .exists());
+        }
+    }
+
+    #[test]
+    fn sidecar_agent_without_exact_execution_root_remains_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        sidecar_agent_fixture(&context, "agent_run", "execution_returned", false);
+        let snapshot = context.fence().unwrap();
+        let (result, _) = drive(&Cache::default(), &context, &snapshot);
+        assert_eq!(result.phase, Phase::Blocked);
+        assert!(result
+            .observation
+            .blockers
+            .iter()
+            .any(|b| b.reason == "ended_agent_execution_not_proven"));
+    }
+
+    #[test]
+    fn sidecar_only_workflow_or_agentiflow_cannot_inherit_agent_completion() {
+        for kind in ["workflow_run", "agentiflow_run"] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            sidecar_agent_fixture(&context, kind, "execution_returned", true);
+            let snapshot = context.fence().unwrap();
+            let (result, _) = drive(&Cache::default(), &context, &snapshot);
+            assert_eq!(result.phase, Phase::Blocked);
+            assert!(result.receipt.is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_or_active_business_record_is_not_sidecar_only_completion() {
+        for contents in [
+            b"{malformed".as_slice(),
+            br#"{"id":"run_assembled","status":"running"}"#.as_slice(),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            sidecar_agent_fixture(&context, "agent_run", "execution_returned", true);
+            fs::write(
+                context.global_dir.join("runs/run_assembled/run.json"),
+                contents,
+            )
+            .unwrap();
+            let snapshot = context.fence().unwrap();
+            let (result, _) = drive(&Cache::default(), &context, &snapshot);
+            assert_eq!(result.phase, Phase::Blocked);
+            assert!(result.receipt.is_none());
+        }
+    }
+
+    #[test]
+    fn ended_agent_never_hides_unsettled_command_or_nested_workflow() {
+        for child_kind in ["command_supervisor", "workflow_run"] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            let directory = context.global_dir.join("runs/run_assembled");
+            fs::create_dir_all(&directory).unwrap();
+            let mut agent = context.begin("agent_run", "run_assembled").unwrap();
+            agent.record_storage_root("execution", &directory).unwrap();
+            write(
+                &directory.join("managed-execution.json"),
+                json!({"schema":"rupu.managed_execution.v1","owner":agent.stamp()}),
+            );
+            let child = agent.context().begin(child_kind, "run_child").unwrap();
+            let child_owner = child.stamp().clone();
+            drop(child);
+            agent.terminal("cancelled").unwrap();
+            drop(agent);
+            let snapshot = context.fence().unwrap();
+            assert!(snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.owner == child_owner));
+            let result = Cache::default().advance(&context, &snapshot);
+            assert_eq!(result.phase, Phase::WaitingForSettlement);
+            assert!(result.receipt.is_none());
+        }
     }
 }

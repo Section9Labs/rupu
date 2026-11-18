@@ -66,6 +66,7 @@ struct Scan<'a> {
     terminal_owners: Vec<OwnerStamp>,
     parked_owners: Vec<OwnerStamp>,
     remote_owners: Vec<OwnerStamp>,
+    sidecar_agents: Vec<OwnerStamp>,
 }
 
 pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
@@ -90,6 +91,7 @@ pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
         terminal_owners: Vec::new(),
         parked_owners: Vec::new(),
         remote_owners: Vec::new(),
+        sidecar_agents: Vec::new(),
     };
     if !snapshot.complete || snapshot.truncated {
         scan.block("journal", None, "incomplete_journal");
@@ -463,6 +465,7 @@ impl Scan<'_> {
             self.block(collection, Some(id), "descendant_depth_limit");
             return;
         }
+        let mut record_missing = false;
         let mut value = match read_file(dir, record) {
             Ok(bytes) => {
                 self.out.inspected_records += 1;
@@ -477,7 +480,10 @@ impl Scan<'_> {
             // Agent execution entry is published before run.json, which the
             // standalone CLI currently writes only on completion. An exact
             // entry sidecar may classify that admitted work, never its result.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                record_missing = true;
+                None
+            }
             Err(_) => {
                 self.block(collection, Some(id), "unreadable_or_unsafe_record");
                 None
@@ -561,7 +567,22 @@ impl Scan<'_> {
             } else {
                 None
             };
-            if let Some(owner) = remote {
+            let sidecar_agent = if self.incremental && record_missing && collection == "executions"
+            {
+                current
+                    .get("managed_owner")
+                    .cloned()
+                    .and_then(|raw| serde_json::from_value::<OwnerStamp>(raw).ok())
+                    .filter(|owner| owner.kind == "agent_run" && owner.target == id)
+            } else {
+                None
+            };
+            if let Some(owner) = sidecar_agent {
+                // Assembled agents need not publish a business run record. Only
+                // their exact private terminal receipt may qualify this entry.
+                self.sidecar_agents.push(owner);
+                self.covered_runs.insert(id.to_owned());
+            } else if let Some(owner) = remote {
                 // Only exact child/parent private provenance can exclude this
                 // mirror. Its process IDs and backend labels are not evidence.
                 self.remote_owners.push(owner);
@@ -1054,6 +1075,7 @@ pub(super) struct Leaf {
     pub terminal_owners: Vec<OwnerStamp>,
     pub parked_owners: Vec<OwnerStamp>,
     pub remote_owners: Vec<OwnerStamp>,
+    pub sidecar_agents: Vec<OwnerStamp>,
     pub next_offset: Option<usize>,
 }
 
@@ -1084,6 +1106,7 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
         terminal_owners: Vec::new(),
         parked_owners: Vec::new(),
         remote_owners: Vec::new(),
+        sidecar_agents: Vec::new(),
     };
     let mut next_offset = None;
     if let Ok(dir) = open_absolute(path) {
@@ -1210,6 +1233,7 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
         terminal_owners: scan.terminal_owners,
         parked_owners: scan.parked_owners,
         remote_owners: scan.remote_owners,
+        sidecar_agents: scan.sidecar_agents,
         next_offset,
     }
 }
