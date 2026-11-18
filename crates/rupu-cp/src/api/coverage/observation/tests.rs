@@ -1,7 +1,9 @@
 use super::*;
 use std::io::Write;
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn setup(count: usize) -> (tempfile::TempDir, Owner) {
+fn setup(count: usize) -> (tempfile::TempDir, Owner, std::sync::MutexGuard<'static, ()>) {
+    let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(".rupu/coverage/target");
     std::fs::create_dir_all(&root).unwrap();
@@ -18,7 +20,7 @@ fn setup(count: usize) -> (tempfile::TempDir, Owner) {
         ws_id: "ws_test".into(),
         target: "target".into(),
     };
-    (dir, owner)
+    (dir, owner, guard)
 }
 fn request(section: &str) -> Request {
     Request {
@@ -33,7 +35,7 @@ fn request(section: &str) -> Request {
 }
 #[test]
 fn pages_are_bounded_and_snapshot_reuses_section_data() {
-    let (_dir, owner) = setup(103);
+    let (_dir, owner, _guard) = setup(103);
     let first = read(owner.clone(), request("assertions"), 40).unwrap();
     assert_eq!(first["rows"].as_array().unwrap().len(), 40);
     assert_eq!(first["matching_rows"], 103);
@@ -52,7 +54,7 @@ fn pages_are_bounded_and_snapshot_reuses_section_data() {
 }
 #[test]
 fn cursor_cannot_change_owner_section_query_or_limit() {
-    let (_dir, owner) = setup(60);
+    let (_dir, owner, _guard) = setup(60);
     let first = read(owner.clone(), request("assertions"), 40).unwrap();
     for field in ["owner", "section", "query", "limit", "token"] {
         let mut req = request("assertions");
@@ -74,7 +76,7 @@ fn cursor_cannot_change_owner_section_query_or_limit() {
 }
 #[test]
 fn append_invalidates_existing_observation_instead_of_mixing_pages() {
-    let (dir, owner) = setup(60);
+    let (dir, owner, _guard) = setup(60);
     let first = read(owner.clone(), request("assertions"), 40).unwrap();
     std::fs::OpenOptions::new()
         .append(true)
@@ -91,7 +93,7 @@ fn append_invalidates_existing_observation_instead_of_mixing_pages() {
 }
 #[test]
 fn malformed_and_partial_tail_stay_qualified_at_eof() {
-    let (dir, owner) = setup(2);
+    let (dir, owner, _guard) = setup(2);
     std::fs::OpenOptions::new()
         .append(true)
         .open(dir.path().join(".rupu/coverage/target/concerns.jsonl"))
@@ -108,7 +110,7 @@ fn malformed_and_partial_tail_stay_qualified_at_eof() {
 }
 #[test]
 fn query_is_literal_and_does_not_count_nonmatching_rows() {
-    let (_dir, owner) = setup(103);
+    let (_dir, owner, _guard) = setup(103);
     let mut req = request("assertions");
     req.q = "src/10".into();
     let page = read(owner, req, 40).unwrap();
@@ -118,7 +120,7 @@ fn query_is_literal_and_does_not_count_nonmatching_rows() {
 #[cfg(unix)]
 #[test]
 fn symlink_sources_are_refused() {
-    let (dir, owner) = setup(0);
+    let (dir, owner, _guard) = setup(0);
     let path = dir.path().join(".rupu/coverage/target/concerns.jsonl");
     std::fs::remove_file(&path).unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();
@@ -130,7 +132,7 @@ fn symlink_sources_are_refused() {
 }
 #[test]
 fn oversized_source_row_is_explicit_not_successful_empty() {
-    let (dir, owner) = setup(0);
+    let (dir, owner, _guard) = setup(0);
     std::fs::write(
         dir.path().join(".rupu/coverage/target/concerns.jsonl"),
         vec![b'x'; 70 * 1024],
@@ -146,7 +148,7 @@ fn oversized_source_row_is_explicit_not_successful_empty() {
 
 #[test]
 fn file_events_fold_duplicate_ranges_and_preserve_contribution_counts() {
-    let (dir, owner) = setup(0);
+    let (dir, owner, _guard) = setup(0);
     let path = dir.path().join(".rupu/coverage/target/files.jsonl");
     let row = json!({"kind":"read","path":"src/a.rs","line_range":[1,10],"tool":"read","run_id":"run_file","model":"test","surface":"session","at":"2026-11-18T00:00:00Z"});
     std::fs::write(path, (row.to_string() + "\n").repeat(300)).unwrap();
@@ -163,7 +165,7 @@ fn file_events_fold_duplicate_ranges_and_preserve_contribution_counts() {
 
 #[test]
 fn replaced_catalog_invalidates_cross_section_snapshot() {
-    let (dir, owner) = setup(1);
+    let (dir, owner, _guard) = setup(1);
     let first = read(owner.clone(), request("overview"), 40).unwrap();
     let path = dir.path().join(".rupu/coverage/target/catalog.yaml");
     std::fs::remove_file(&path).unwrap();
@@ -179,6 +181,7 @@ fn replaced_catalog_invalidates_cross_section_snapshot() {
 #[test]
 #[ignore = "explicit copied real-recorded dataset acceptance; no service or provider"]
 fn copied_recorded_target_has_bounded_pages() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let root = std::env::var("C18_COVERAGE_WORKSPACE").expect("explicit copied workspace");
     assert!(root.starts_with("/private/tmp/"));
     let target = std::env::var("C18_COVERAGE_TARGET").expect("explicit target");
@@ -214,7 +217,7 @@ fn copied_recorded_target_has_bounded_pages() {
 
 #[test]
 fn snapshot_reuse_rejects_changed_query() {
-    let (_dir, owner) = setup(10);
+    let (_dir, owner, _guard) = setup(10);
     let page = read(owner.clone(), request("overview"), 40).unwrap();
     let mut req = request("assertions");
     req.snapshot = page["snapshot"].as_str().map(str::to_string);
@@ -226,7 +229,7 @@ fn snapshot_reuse_rejects_changed_query() {
 }
 #[test]
 fn path_query_scans_past_earlier_file_projection_limit() {
-    let (dir, owner) = setup(0);
+    let (dir, owner, _guard) = setup(0);
     let path = dir.path().join(".rupu/coverage/target/files.jsonl");
     let mut output = std::fs::File::create(path).unwrap();
     for i in 0..20_010 {
