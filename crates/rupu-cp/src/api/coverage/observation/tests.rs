@@ -365,6 +365,10 @@ async fn observation_route_requires_local_registered_owner_and_valid_bounds() {
             404,
         ),
         (
+            "/api/coverage/missing/observation?ws_id=ws_test&section=assertions",
+            404,
+        ),
+        (
             "/api/coverage/target/observation?ws_id=ws_test&section=assertions&host=remote",
             501,
         ),
