@@ -9590,7 +9590,13 @@ impl ClaimedTurn {
                 transcript_path: header.transcript_path,
             });
         }
-        Ok(ClaimedTurn::Request(serde_json::from_slice(bytes)?))
+        let request: SessionTurnRequest = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(
+            request.version >= 5
+                || (!request.managed_ownership_recorded && request.managed_owner.is_none()),
+            "managed turn provenance requires request version 5"
+        );
+        Ok(ClaimedTurn::Request(request))
     }
 
     fn execution_context(
@@ -10226,6 +10232,12 @@ mod tests {
         let (stored, _) = read_session(root.path(), &session.session_id).unwrap();
         assert_eq!(stored.version, 9);
         assert_eq!(stored.runs[0].managed_owner.as_ref(), Some(&owner));
+        let mut downgraded = serde_json::to_value(&stored).unwrap();
+        downgraded["version"] = serde_json::json!(8);
+        assert!(parse_session_record(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+        let mut downgraded = request;
+        downgraded["version"] = serde_json::json!(4);
+        assert!(ClaimedTurn::parse(&serde_json::to_vec(&downgraded).unwrap()).is_err());
     }
 
     #[cfg(unix)]

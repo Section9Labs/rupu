@@ -468,6 +468,14 @@ pub fn parse_session_record(bytes: &[u8]) -> anyhow::Result<SessionRecord> {
     match parse_stored_session(bytes)? {
         StoredSession::Current(record) => {
             anyhow::ensure!(
+                record.version >= 9
+                    || !record
+                        .runs
+                        .iter()
+                        .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some()),
+                "managed turn provenance requires session record version 9"
+            );
+            anyhow::ensure!(
                 record.exact_global_agent.is_none() || record.version >= 8,
                 "exact global conversation requires session record version 8"
             );
