@@ -171,7 +171,7 @@ fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
         && observation.complete
         && observation.blockers.is_empty()
         && qualified.receipt.is_some();
-    let actions = inventory
+    let mut actions: Vec<IntentAction> = inventory
         .entries
         .iter()
         .map(|entry| IntentAction {
@@ -179,6 +179,21 @@ fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
             cancellation: cancellation_mode(&entry.owner.kind),
         })
         .collect();
+    // A parked workflow's execution has returned, so it is intentionally
+    // absent from unresolved journal entries. The observer qualifies its
+    // exact archived owner against the current parked business record.
+    for work in &observation.owned {
+        if work.collection == "parked_workflows"
+            && !actions
+                .iter()
+                .any(|action| action.intent_id == work.owner.intent_id)
+        {
+            actions.push(IntentAction {
+                intent_id: work.owner.intent_id.clone(),
+                cancellation: "parked_workflow",
+            });
+        }
+    }
     DrainView {
         schema: "rupu.managed_drain.v1",
         scope: "recorded_local_managed_work",
