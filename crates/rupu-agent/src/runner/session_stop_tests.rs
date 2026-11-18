@@ -107,3 +107,108 @@ async fn session_stop_interrupts_bash_preserves_effects_and_does_not_infer_again
     assert_eq!(results[0].0, "call_wait");
     assert!(*results[0].2);
 }
+
+#[tokio::test]
+async fn session_stop_before_dispatch_never_polls_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut opts = super::pause_tests::opts_for(
+        Box::new(MockProvider::new(vec![ScriptedTurn::Panic(
+            "stopped run must not poll provider".into(),
+        )])),
+        None,
+        tmp.path(),
+        tmp.path().join("run.jsonl"),
+        Vec::new(),
+        "already stopped",
+    );
+    opts.tool_context.services.active_run_cancel = Some(cancel);
+    let result = run_agent(opts).await.unwrap();
+    assert_eq!(result.status, RunStatus::Aborted);
+    assert_eq!(result.error.as_deref(), Some("cancelled by operator"));
+    assert_eq!(result.turns, 0);
+}
+
+struct WaitingApproval {
+    owner: rupu_tools::approval::ApprovalOwner,
+    cancel: CancellationToken,
+}
+#[async_trait::async_trait]
+impl rupu_tools::approval::CallAuthorizer for WaitingApproval {
+    fn root_owner(&self) -> rupu_tools::approval::ApprovalOwner {
+        self.owner.clone()
+    }
+    async fn check_owner(
+        &self,
+        _: &rupu_tools::approval::ApprovalOwner,
+    ) -> Result<(), rupu_tools::approval::ApprovalError> {
+        Ok(())
+    }
+    async fn authorize(
+        &self,
+        _: rupu_tools::approval::CallApprovalRequest,
+        _: &mut rupu_tools::approval::ApprovalObserver<'_>,
+    ) -> Result<rupu_tools::approval::ApprovalOutcome, rupu_tools::approval::ApprovalError> {
+        self.cancel.cancel();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn session_stop_awaiting_approval_pairs_call_without_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let transcript = tmp.path().join("run.jsonl");
+    let mut opts = super::pause_tests::opts_for(
+        Box::new(MockProvider::new(vec![
+            ScriptedTurn::AssistantToolUse {
+                text: None,
+                tool_id: "waiting_call".into(),
+                tool_name: "bash".into(),
+                tool_input: serde_json::json!({"command":"printf forbidden > must-not-exist"}),
+                stop: StopReason::ToolUse,
+            },
+            ScriptedTurn::Panic("must not infer after approval Stop".into()),
+        ])),
+        None,
+        tmp.path(),
+        transcript.clone(),
+        Vec::new(),
+        "bounded fixture",
+    );
+    let owner = rupu_tools::approval::ApprovalOwner {
+        session_id: "session_fixture".into(),
+        root_turn_run_id: "run_pause_test".into(),
+        run_id: "run_pause_test".into(),
+        parent_run_id: None,
+        root_run_id: "run_pause_test".into(),
+        workspace_id: opts.tool_context.workspace.id.clone(),
+        workspace_path: tmp.path().to_string_lossy().into_owned(),
+        settings_revision: 1,
+        orchestration_revision: 1,
+        host_mcp_registry_fingerprint: None,
+    };
+    opts.permission = rupu_tools::PermissionPolicy::unattended(PermissionMode::Ask)
+        .with_authorizer(Some(std::sync::Arc::new(WaitingApproval {
+            owner,
+            cancel: cancel.clone(),
+        })));
+    opts.tool_context.services.active_run_cancel = Some(cancel);
+    let result = tokio::time::timeout(Duration::from_secs(2), run_agent(opts))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, RunStatus::Aborted);
+    assert!(!tmp.path().join("must-not-exist").exists());
+    let events: Vec<Event> = std::fs::read_to_string(transcript)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|event| matches!(event, Event::ToolResult { call_id, structured: Some(value), .. }
+        if call_id == "waiting_call" && value["state"] == "not_started" && value["side_effects"] == "none")));
+    assert!(events.iter().any(|event| matches!(event, Event::ToolAudit { blocked: true, decision: Some(decision), .. } if decision == "not_dispatched:cancelled")));
+    assert!(result.final_messages.iter().flat_map(|message| &message.content).any(|block|
+        matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == "waiting_call")));
+}
