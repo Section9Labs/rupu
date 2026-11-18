@@ -51,6 +51,12 @@ fn exact_project_read_uses_slug_and_does_not_require_cp_cwd_visibility() {
     assert_eq!(result["scope_id"], "ws_project");
     assert_eq!(result["revision"], revision(&raw));
     assert_eq!(result["item"]["body"], raw);
+    assert_eq!(result["registered_project_root"], project.to_str().unwrap());
+    assert_eq!(result["source_path"], result["item"]["path"]);
+    assert_eq!(
+        result["item"]["project_root"],
+        project.canonicalize().unwrap().to_str().unwrap()
+    );
 }
 #[test]
 fn disabled_definition_remains_readable_and_missing_project_never_falls_back() {
@@ -317,6 +323,8 @@ async fn global_preview_keeps_selected_global_file_and_reports_missing_launcher(
         response["source_path"],
         s.global_dir
             .join("workflows/global-file.yaml")
+            .canonicalize()
+            .unwrap()
             .to_str()
             .unwrap()
     );
