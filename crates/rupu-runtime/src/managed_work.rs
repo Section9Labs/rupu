@@ -551,6 +551,44 @@ impl Context {
             .ok_or_else(|| denied("managed ownership proof is missing"))
     }
 
+    /// Batch exact receipt lookup with one active-journal read and a shared
+    /// in-memory archive ancestry cache. Preserve caller order; never enumerate
+    /// historical storage or turn a missing proof into a terminal result.
+    pub fn intent_records(&self, intent_ids: &[String]) -> io::Result<Vec<IntentRecord>> {
+        if intent_ids.len() > 256 || intent_ids.iter().any(|id| !valid_id(id)) {
+            return Err(invalid(
+                "managed receipt batch must contain at most 256 valid intent IDs",
+            ));
+        }
+        if intent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (store, mut journal) = self.journal()?;
+        let initial_entries = journal.entries.len();
+        let mut records = Vec::with_capacity(intent_ids.len());
+        for id in intent_ids {
+            if !journal.entries.contains_key(id) {
+                // Each individual hydration is separately bounded at 256
+                // proofs. This aggregate cap prevents a batch of unrelated
+                // long histories from doing unbounded archive I/O.
+                if journal.entries.len().saturating_sub(initial_entries) >= 4096 {
+                    return Err(invalid(
+                        "managed receipt batch ancestry exceeds bound; request a smaller batch",
+                    ));
+                }
+                store.hydrate_parent(&mut journal, id)?;
+            }
+            records.push(
+                journal
+                    .entries
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| denied("managed ownership proof is missing"))?,
+            );
+        }
+        Ok(records)
+    }
+
     /// Resolve an unambiguous active-journal target only. Historical resumes
     /// must supply their exact recorded sidecar stamp; archive directories are
     /// never enumerated to guess an old owner from a same-name target.
@@ -1894,6 +1932,37 @@ mod tests {
         assert_eq!(receipt.supervisor_pid, Some(101));
         let mut ordinary = context.begin("agent", "ordinary").unwrap();
         assert!(ordinary.set_running_supervised(100, 101).is_err());
+    }
+
+    #[test]
+    fn receipt_batches_preserve_order_and_refuse_missing_or_unbounded_inputs() {
+        let (_dir, context) = setup();
+        let first = context.begin("agent", "first").unwrap().stamp().clone();
+        let second = context.begin("agent", "second").unwrap().stamp().clone();
+        let records = context
+            .intent_records(&[
+                second.intent_id.clone(),
+                first.intent_id.clone(),
+                second.intent_id.clone(),
+            ])
+            .unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.owner.intent_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                second.intent_id.as_str(),
+                first.intent_id.as_str(),
+                second.intent_id.as_str()
+            ]
+        );
+        assert!(context
+            .intent_records(&vec![first.intent_id.clone(); 257])
+            .is_err());
+        assert!(context.intent_records(&["../escape".into()]).is_err());
+        assert!(context.intent_records(&["missing_proof".into()]).is_err());
+        assert!(context.intent_records(&[]).unwrap().is_empty());
     }
 
     #[test]

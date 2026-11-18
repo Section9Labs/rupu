@@ -656,6 +656,22 @@ mod tests {
     }
 
     #[test]
+    fn receipt_batches_mix_active_and_archived_exact_owners() {
+        let (_dir, context) = setup();
+        let archived = context.begin("agent", "archived").unwrap().stamp().clone();
+        context.finish(&archived, "completed").unwrap();
+        context.compact_settled().unwrap();
+        let active = context.begin("agent", "active").unwrap().stamp().clone();
+        let receipts = context
+            .intent_records(&[archived.intent_id.clone(), active.intent_id.clone()])
+            .unwrap();
+        assert_eq!(receipts[0].owner, archived);
+        assert_eq!(receipts[0].state, IntentState::Terminal);
+        assert_eq!(receipts[1].owner, active);
+        assert_eq!(receipts[1].state, IntentState::Admitted);
+    }
+
+    #[test]
     fn missing_or_corrupt_archive_cannot_authorize_continuation() {
         let (dir, context) = setup();
         let owner = context
