@@ -43,6 +43,8 @@ Mutations additionally require the existing writable-deployment gate.
 | `GET /api/managed-runtime/drain` | Bounded journal and storage observation, with exact intent actions and completeness limitations. |
 | `POST /api/managed-runtime/drain/fence` | Close admission after checking the reviewed instance, launch, generation, and journal revision. |
 | `POST /api/managed-runtime/drain/cancel` | Request cancellation for one exact recorded owner; never signal an arbitrary PID. |
+| `GET /api/managed-runtime/drain/intents/:id` | Read an exact retained or archived ownership receipt. Missing is unknown, never terminal. |
+| `POST /api/managed-runtime/drain/stop` | Request this authenticated service to stop after a complete, revision-bound local drain proof. |
 
 Mutation binding:
 
@@ -97,7 +99,28 @@ claim/cancel races, warm-worker owner switching, crash windows, generation
 restart, exact continuation, filesystem boundaries, terminal observation,
 operator-only routing, and cancelled inference using a mock provider.
 
-Native integration must wait for the negotiated full-drain feature. It must
-still verify the exact managed process identity and obtain a fresh authoritative
-safe-to-stop result before using the app's separate local service-stop action.
-There is no arbitrary process-stop endpoint in this protocol.
+Native integration must wait for the negotiated full-drain feature. The stop
+route accepts the same exact binding and reviewed revision as fencing. Under
+the cross-process journal lease it checks the completed qualification receipt,
+closed admission, complete local inventory, and producer coverage before
+signalling this process's graceful server-shutdown token. It never sends a
+signal to a caller-supplied or remembered PID.
+
+A successful stop acknowledgement contains `shutdown_requested`, `launch_id`
+and `generation`; it confirms the request, not process exit. The native client
+must observe the original process identity disappear. An HTTP disconnect is
+not proof. Streaming response bodies close on shutdown so existing event
+subscriptions do not indefinitely prevent graceful exit. An ambiguous stop
+request must be observed before any retry.
+
+Large histories are qualified incrementally. Each poll performs bounded work
+and exposes `qualification.phase`, progress counts, and a receipt once storage
+and immutable terminal proofs are checked. The receipt binds the exact fenced
+instance, launch, generation, revision, and root catalog. Filesystem fingerprints
+help detect changed evidence; they do not grant ownership or prove that arbitrary
+external writers have stopped. Unknown observed local records remain blockers.
+
+Remote execution stays outside local shutdown. Routing names alone are not
+remote proof: a named host can resolve to a local transport. Only an exact
+resolved remote connector may classify an intent as remote. Local dispatch
+coordinators must still terminate, and unknown routing remains unresolved.
