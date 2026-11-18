@@ -310,6 +310,7 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
         evidence.partial("run_projection_work_limit");
         Vec::new()
     };
+    let agreement = rupu_coverage::audit::generate::agreement_records(&assertions);
     let mut audit_catalog = catalog.clone();
     let mut audit_assertions = assertions.clone();
     if concern_query {
@@ -417,6 +418,14 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
         query,
     )?;
     insert(&mut sections, "runs", runs, &mut used, &mut evidence, query)?;
+    insert(
+        &mut sections,
+        "agreement",
+        agreement,
+        &mut used,
+        &mut evidence,
+        query,
+    )?;
     if let Some(audit) = audit {
         insert(
             &mut sections,
@@ -434,16 +443,8 @@ pub(super) fn capture(owner: Owner, query: &str) -> ApiResult<Snapshot> {
             &mut evidence,
             query,
         )?;
-        insert(
-            &mut sections,
-            "agreement",
-            audit.cross_model,
-            &mut used,
-            &mut evidence,
-            query,
-        )?;
     } else {
-        for key in ["gaps", "audit", "agreement"] {
+        for key in ["gaps", "audit"] {
             sections.insert(key.into(), Vec::new());
         }
     }

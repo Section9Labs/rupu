@@ -179,6 +179,12 @@ fn file_coverage(
         .collect()
 }
 
+/// Agreement from a caller-owned assertion capture, independent of the
+/// potentially much larger concern/file audit. Completeness belongs to the caller.
+pub fn agreement_records(assertions: &[ConcernAssertion]) -> Vec<CrossModelEntry> {
+    cross_model(assertions)
+}
+
 fn cross_model(assertions: &[ConcernAssertion]) -> Vec<CrossModelEntry> {
     let mut cells: BTreeMap<(String, String), BTreeMap<String, AssertionStatus>> = BTreeMap::new();
     for a in assertions {

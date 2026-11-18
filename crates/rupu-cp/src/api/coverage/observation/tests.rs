@@ -315,6 +315,16 @@ fn concern_query_excludes_unrelated_assertions_from_audit_work() {
 fn audit_bounds_duplicated_path_bytes_before_joining() {
     let (dir, owner, _guard) = setup(0);
     let root = dir.path().join(".rupu/coverage/target");
+    let mut assertion = json!({"concern_id":"concern-0","file_path":"src/assessed.rs","status":"clean","evidence":{"summary":"reviewed"},"declared_by":{"run_id":"run_one","model":"one","surface":"session"},"declared_at":"2026-11-18T00:00:00Z"});
+    let first = assertion.to_string();
+    assertion["declared_by"]["model"] = json!("two");
+    assertion["declared_by"]["run_id"] = json!("run_two");
+    assertion["status"] = json!("finding");
+    std::fs::write(
+        root.join("concerns.jsonl"),
+        format!("{first}\n{assertion}\n"),
+    )
+    .unwrap();
     let concerns = (0..20).map(|i| format!("- id: concern-{i}\n  name: Concern\n  description: Review\n  applicable_globs: ['**']\n")).collect::<String>();
     std::fs::write(
         root.join("catalog.yaml"),
@@ -327,7 +337,12 @@ fn audit_bounds_duplicated_path_bytes_before_joining() {
         writeln!(output, "{row}").unwrap();
     }
     drop(output);
-    let page = read(owner, request("audit"), 40).unwrap();
+    let page = read(owner.clone(), request("audit"), 40).unwrap();
+    let mut req = request("agreement");
+    req.snapshot = page["snapshot"].as_str().map(str::to_string);
+    let agreement = read(owner, req, 40).unwrap();
+    assert_eq!(agreement["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(agreement["rows"][0]["disagreement"], true);
     assert!(page["rows"].as_array().unwrap().is_empty());
     assert!(page["evidence"]["reasons"]
         .as_array()
