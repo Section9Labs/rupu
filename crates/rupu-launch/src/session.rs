@@ -160,8 +160,16 @@ impl Launcher for SessionLauncher {
     ) -> Vec<ChildStatus> {
         self.inner.join(from, which, timeout, until).await
     }
-    async fn finish(&self, from: &RunIdentity, _how: ParentEnd) {
-        self.inner.finish(from, ParentEnd::Paused).await;
+    async fn finish(&self, from: &RunIdentity, how: ParentEnd) {
+        // Ordinary turn completion checkpoints unfinished work. An explicit
+        // operator Stop must remain terminal: the next message cannot resume
+        // a child whose effects the operator has not reviewed.
+        let how = if how == ParentEnd::Stopped {
+            ParentEnd::Stopped
+        } else {
+            ParentEnd::Paused
+        };
+        self.inner.finish(from, how).await;
     }
     fn children(&self, from: &RunIdentity) -> Vec<ChildStatus> {
         self.inner.children(from)

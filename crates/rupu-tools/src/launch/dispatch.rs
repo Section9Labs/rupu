@@ -151,7 +151,26 @@ impl Tool for DispatchTool {
                     prompt: Some(prompt.to_string()),
                     inputs: BTreeMap::new(),
                 };
+                if super::stop::requested(ctx) {
+                    return Ok(super::stop::output(
+                        &launcher,
+                        ctx,
+                        &JoinSet::Handles(Vec::new()),
+                        &[],
+                        vec![json!({"name":req.target.label()})],
+                        None,
+                    )
+                    .timed(started));
+                }
                 match launcher.launch(req, ctx).await {
+                    Ok(h) if super::stop::requested(ctx) => super::stop::output(
+                        &launcher,
+                        ctx,
+                        &JoinSet::Handles(vec![h.handle.clone()]),
+                        &[h],
+                        Vec::new(),
+                        None,
+                    ),
                     Ok(h) => participant_json(&h),
                     Err(e) => failed(format!("dispatch refused: {}", e.message)),
                 }
@@ -166,7 +185,26 @@ impl Tool for DispatchTool {
                     prompt: None,
                     inputs,
                 };
+                if super::stop::requested(ctx) {
+                    return Ok(super::stop::output(
+                        &launcher,
+                        ctx,
+                        &JoinSet::Handles(Vec::new()),
+                        &[],
+                        vec![json!({"name":req.target.label()})],
+                        None,
+                    )
+                    .timed(started));
+                }
                 match launcher.launch(req, ctx).await {
+                    Ok(h) if super::stop::requested(ctx) => super::stop::output(
+                        &launcher,
+                        ctx,
+                        &JoinSet::Handles(vec![h.handle.clone()]),
+                        &[h],
+                        Vec::new(),
+                        None,
+                    ),
                     Ok(h) => participant_json(&h),
                     Err(e) => failed(e.message),
                 }
@@ -183,7 +221,7 @@ fn participant_json(h: &ChildHandle) -> ToolOutput {
 }
 
 /// `{handle, kind, name, run_id, codename?, address?, transcript?}`.
-fn handle_json(h: &ChildHandle) -> Map<String, Value> {
+pub(super) fn handle_json(h: &ChildHandle) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("handle".into(), json!(h.handle));
     m.insert("kind".into(), json!(h.kind.as_str()));
@@ -266,20 +304,25 @@ async fn new_form(
         prompt,
         inputs,
     };
-    let handle = match launcher.launch(req, ctx).await {
+    let handle = match super::stop::launch(launcher, ctx, req).await {
         Ok(h) => h,
-        Err(e) => return Ok(failed(e.to_string())),
+        Err(out) => return Ok(out),
     };
     let mut body = handle_json(&handle);
-    if wait {
-        let status = launcher
-            .join(
-                &ctx.identity,
-                JoinSet::Handles(vec![handle.handle.clone()]),
-                timeout,
-                Until::All,
-            )
-            .await;
+    if wait || super::stop::requested(ctx) {
+        let which = JoinSet::Handles(vec![handle.handle.clone()]);
+        let Some(status) =
+            super::stop::join(launcher, ctx, which.clone(), timeout, Until::All).await
+        else {
+            return Ok(super::stop::output(
+                launcher,
+                ctx,
+                &which,
+                &[handle],
+                Vec::new(),
+                None,
+            ));
+        };
         if let Some(s) = status.first() {
             body.insert("result".into(), s.to_json());
         }
@@ -348,18 +391,22 @@ async fn dispatch_agent(
 ) -> Result<ToolOutput, ToolError> {
     let req: AgentRequest =
         serde_json::from_value(input).map_err(|e| ToolError::InvalidInput(e.to_string()))?;
-    let handle = match launcher.launch(req.child()?, ctx).await {
+    let handle = match super::stop::launch(launcher, ctx, req.child()?).await {
         Ok(h) => h,
-        Err(e) => return Ok(failed(e.to_string())),
+        Err(out) => return Ok(out),
     };
-    let status = launcher
-        .join(
-            &ctx.identity,
-            JoinSet::Handles(vec![handle.handle]),
-            SYNC_WAIT,
-            Until::All,
-        )
-        .await;
+    let which = JoinSet::Handles(vec![handle.handle.clone()]);
+    let Some(status) = super::stop::join(launcher, ctx, which.clone(), SYNC_WAIT, Until::All).await
+    else {
+        return Ok(super::stop::output(
+            launcher,
+            ctx,
+            &which,
+            &[handle],
+            Vec::new(),
+            None,
+        ));
+    };
     let Some(s) = status.into_iter().next() else {
         return Ok(failed("dispatch failed: the child was lost"));
     };
@@ -415,6 +462,7 @@ async fn dispatch_agents_parallel(
 
     let max_parallel = i.max_parallel.unwrap_or(i.agents.len()).max(1);
     let mut in_flight: Vec<(String, String)> = Vec::new();
+    let mut launched_handles = Vec::new();
     let mut done: BTreeMap<String, Value> = BTreeMap::new();
     let mut all_succeeded = true;
     let agent_of: BTreeMap<String, String> = i
@@ -429,12 +477,15 @@ async fn dispatch_agents_parallel(
         done.insert(id, entry);
     };
     loop {
-        while in_flight.len() < max_parallel {
+        while in_flight.len() < max_parallel && !super::stop::requested(ctx) {
             let Some((id, child)) = pending.pop_front() else {
                 break;
             };
             match launcher.launch(child, ctx).await {
-                Ok(h) => in_flight.push((id, h.handle)),
+                Ok(h) => {
+                    in_flight.push((id, h.handle.clone()));
+                    launched_handles.push(h);
+                }
                 Err(e) => {
                     let agent = agent_of.get(&id).cloned().unwrap_or_default();
                     record(
@@ -445,18 +496,47 @@ async fn dispatch_agents_parallel(
                 }
             }
         }
+        let which = JoinSet::Handles(launched_handles.iter().map(|h| h.handle.clone()).collect());
+        if super::stop::requested(ctx) {
+            let not_started = pending
+                .iter()
+                .map(|(id, req)| json!({"request_id":id,"name":req.target.label()}))
+                .collect();
+            return Ok(super::stop::output(
+                launcher,
+                ctx,
+                &which,
+                &launched_handles,
+                not_started,
+                Some(json!(done)),
+            ));
+        }
         if in_flight.is_empty() {
             break;
         }
         let handles: Vec<String> = in_flight.iter().map(|(_, h)| h.clone()).collect();
-        let statuses = launcher
-            .join(
-                &ctx.identity,
-                JoinSet::Handles(handles),
-                SYNC_WAIT,
-                Until::Any,
-            )
-            .await;
+        let Some(statuses) = super::stop::join(
+            launcher,
+            ctx,
+            JoinSet::Handles(handles),
+            SYNC_WAIT,
+            Until::Any,
+        )
+        .await
+        else {
+            let not_started = pending
+                .iter()
+                .map(|(id, req)| json!({"request_id":id,"name":req.target.label()}))
+                .collect();
+            return Ok(super::stop::output(
+                launcher,
+                ctx,
+                &which,
+                &launched_handles,
+                not_started,
+                Some(json!(done)),
+            ));
+        };
         for s in statuses.into_iter().filter(|s| s.state.is_terminal()) {
             let Some(pos) = in_flight.iter().position(|(_, h)| *h == s.handle) else {
                 continue;
