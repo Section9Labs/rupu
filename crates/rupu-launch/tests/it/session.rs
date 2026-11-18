@@ -404,7 +404,17 @@ async fn session_explicit_stop_terminates_exact_child_and_does_not_relaunch_next
         )
         .await
         .unwrap();
-    l1.finish(&ctx1.identity, ParentEnd::Stopped).await;
+    // Model the persisted checkpoint of a racing signal reaper without
+    // changing process-global signal state in this parallel test binary.
+    ledger::append(
+        &h.runs().join("turn_one"),
+        &ledger::LedgerLine::Finished(ledger::Finished::new(
+            &child.handle,
+            ChildState::Interrupted,
+            Some("process shutdown checkpoint".into()),
+        )),
+    );
+    l1.finish(&ctx1.identity, ParentEnd::OperatorStopped).await;
     // Actual production scheduler calls its process backend with this child's
     // exact run ID; a terminal enum alone would not establish termination.
     assert_eq!(backend.terminated(), vec![child.run_id.clone()]);

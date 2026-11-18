@@ -95,6 +95,10 @@ pub(crate) fn parse_session_id(stdout: &str) -> Option<String> {
 
 #[async_trait::async_trait]
 impl SessionStarter for SubprocessSessionStarter {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     #[cfg(unix)]
     fn approval_broker(
         &self,
@@ -254,6 +258,18 @@ impl SubprocessSessionStarter {
             }
         }
 
+        // The child admits the actual turn under the shared gate; do not
+        // hold a parent admission lock across its output wait.
+        cmd.env_remove(rupu_runtime::managed_work::MANAGED_CONTEXT_ENV);
+        if let Some(context) = rupu_runtime::managed_work::Context::current()
+            .map_err(|e| SessionStartError::Spawn(format!("managed admission: {e}")))?
+        {
+            cmd.envs(
+                context
+                    .child_env()
+                    .map_err(|e| SessionStartError::Spawn(format!("managed handoff: {e}")))?,
+            );
+        }
         let out = cmd
             .output()
             .await

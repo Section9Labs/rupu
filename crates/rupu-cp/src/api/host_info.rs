@@ -100,6 +100,10 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             if s.managed_runtime.is_some() {
                 features.push(crate::managed_runtime::FEATURE.to_string());
             }
+            #[cfg(unix)]
+            if super::managed_drain::enabled(&s) {
+                features.push(super::managed_drain::FEATURE.to_owned());
+            }
             features.push(super::coverage::observation::FEATURE.to_string());
             features.push(super::autoflows::SCOPED_FEATURE.into());
             #[cfg(unix)]

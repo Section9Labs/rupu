@@ -1359,6 +1359,8 @@ fn reattach_blocks(global: &Path, session_id: &str) -> Vec<String> {
 
 fn compact_request(record: &SessionRecord, run_id: &str) -> SessionTurnRequest {
     SessionTurnRequest {
+        managed_ownership_recorded: false,
+        managed_owner: None,
         version: SessionTurnRequest::VERSION,
         request_id: format!("req_{run_id}"),
         run_id: run_id.into(),

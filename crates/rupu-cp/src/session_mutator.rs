@@ -40,6 +40,13 @@ pub enum SessionMutateError {
 
 #[async_trait]
 pub trait SessionMutator: Send + Sync {
+    /// Explicit contract for managed-local drain: every work-producing path
+    /// durably admits before acceptance and preserves ownership in descendants.
+    /// Merely installing an adapter does not establish this guarantee.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
     fn supports_commands(&self) -> bool {
         false
     }

@@ -2056,7 +2056,7 @@ pub async fn run_agent_full(opts: AgentRunOpts) -> RunExit {
             // Explicit Stop is terminal for this run's unjoined children. A
             // later user message must not silently continue interrupted work.
             _ if is_paused(&opts.tool_context.services.active_run_cancel) => {
-                rupu_tools::ParentEnd::Stopped
+                rupu_tools::ParentEnd::OperatorStopped
             }
             _ if rupu_providers::credential_writes::stopped_by_signal() => {
                 rupu_tools::ParentEnd::Paused

@@ -670,6 +670,68 @@ impl LeadDriver for RecordingLead<'_> {
 /// the `run_stopped` event and the final record carry the totals. Reading the
 /// meter never fails a round or the run.
 pub fn run_agentiflow(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, AgentiflowError> {
+    validate_run_id(&opts.run_id)?;
+    let run_dir = agentiflow_dir(&opts.global).join(&opts.run_id);
+    #[cfg(unix)]
+    let _unowned_lease = if rupu_runtime::managed_work::Context::current()?.is_none() {
+        Some(rupu_runtime::managed_execution::ExecutionLease::claim(
+            &agentiflow_dir(&opts.global),
+            &opts.run_id,
+        )?)
+    } else {
+        None
+    };
+    let entry = rupu_runtime::managed_execution::Entry::begin(
+        "agentiflow_run",
+        &opts.run_id,
+        &run_dir,
+        false,
+    )?;
+    let context = entry.as_ref().map(|entry| entry.context.clone());
+    let monitor = entry.as_ref().map(|entry| {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = stopped.clone();
+        let watch = entry.context.cancellation_watch(&entry.owner)?;
+        let run_dir = run_dir.clone();
+        std::thread::Builder::new().name("managed-flow-cancel".into()).spawn(move || {
+            while !signal.load(std::sync::atomic::Ordering::Acquire) {
+                if watch.is_requested().unwrap_or(true) {
+                    if let Err(error) = OperatorQueue::new(&run_dir).request_stop() {
+                        tracing::warn!(%error, "managed agentiflow stop request could not be observed as queued");
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }).map(|thread| ManagedFlowCancel { stopped, thread: Some(thread) })
+    }).transpose()?;
+    let result = rupu_runtime::managed_work::scope_sync(context, || run_agentiflow_inner(opts));
+    drop(monitor);
+    if let Some(entry) = entry {
+        entry.finish(if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        })?;
+    }
+    result
+}
+
+struct ManagedFlowCancel {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for ManagedFlowCancel {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_agentiflow_inner(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, AgentiflowError> {
     let RunAgentiflowOpts {
         def,
         workspace,
@@ -689,8 +751,10 @@ pub fn run_agentiflow(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, Agenti
     // A thread-scoped tracing subscriber (a test's, say) does not follow the
     // flow to its worker thread, so carry the caller's dispatcher over.
     let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+    let managed_context = rupu_runtime::managed_work::Context::current()?;
     std::thread::scope(|s| {
         s.spawn(move || -> Result<EnvelopeOutcome, AgentiflowError> {
+            rupu_runtime::managed_work::scope_sync(managed_context, || {
             let _log_scope = tracing::dispatcher::set_default(&dispatch);
             // The injected clock is shared: the envelope's round checks read it
             // and so does the lead's `budget.status` tool.
@@ -853,6 +917,11 @@ pub fn run_agentiflow(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, Agenti
                 }
                 AgentiflowError::Io(e)
             };
+            if rupu_runtime::managed_work::Context::current()?.is_none() {
+                if let Err(error) = rupu_runtime::managed_execution::write_owner(&run_dir, None) {
+                    return Err(fail(&mut record, error));
+                }
+            }
 
             // ---- envelope and lead ----------------------------------------------------
             let paths = CoveragePaths::new(&workspace, &target_id(&workspace, &id));
@@ -1098,6 +1167,7 @@ pub fn run_agentiflow(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, Agenti
                 );
             }
             Ok(outcome)
+            })
         })
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -1676,13 +1746,25 @@ mod tests {
             .iter()
             .map(|l| (l["t"].as_str().unwrap(), l["address"].as_str().unwrap()))
             .collect();
-        assert_eq!(events, [("joined", "lead"), ("joined", "lead"), ("joined", "lead"), ("left", "lead")], "{lines:?}");
+        assert_eq!(
+            events,
+            [
+                ("joined", "lead"),
+                ("joined", "lead"),
+                ("joined", "lead"),
+                ("left", "lead")
+            ],
+            "{lines:?}"
+        );
         assert!(lines[0].get("work_execution_id").is_none());
         let first = lines[1]["work_execution_id"].as_str().unwrap();
         let second = lines[2]["work_execution_id"].as_str().unwrap();
         assert!(first.starts_with("exec_"));
         assert!(second.starts_with("exec_"));
-        assert_ne!(first, second, "each round must have a fresh execution identity");
+        assert_ne!(
+            first, second,
+            "each round must have a fresh execution identity"
+        );
         assert_eq!(lines[3]["work_execution_id"], second);
         assert_eq!(lines[0]["kind"], "flow_lead");
         assert_eq!(lines[0]["pid"], std::process::id());

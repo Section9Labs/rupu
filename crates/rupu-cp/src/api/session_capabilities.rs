@@ -208,9 +208,20 @@ fn session_response(s: &AppState, id: &str, query: SessionQuery) -> ApiResult<Se
     let (dir, archived, record) = load_session(s, id)?;
     let settings = SessionSettings::read(&dir)
         .map_err(|e| ApiError::conflict(format!("cannot read session settings: {e}")))?;
-    settings
-        .validate()
-        .map_err(|e| ApiError::conflict(format!("invalid session settings: {e}")))?;
+    if settings.effort.is_some() {
+        let config = super::sessions::session_config(
+            s,
+            record.project_root.as_deref(),
+            record.launch_dir.as_deref(),
+            &record.workspace_path,
+        )?;
+        settings.validate_with_config(&config)
+    } else {
+        // Pure capability reads need no provider configuration when no effort
+        // override depends on it. Preserve inspection of broken projects.
+        settings.validate()
+    }
+    .map_err(|e| ApiError::conflict(format!("invalid session settings: {e}")))?;
     let orchestration = SessionOrchestration::read(&dir)
         .map_err(|e| ApiError::conflict(format!("cannot read session orchestration: {e}")))?;
     let mode = rupu_tools::PermissionMode::parse(&record.permission_mode)

@@ -303,6 +303,9 @@ pub struct ToolServices {
     /// The process-wide subprocess-capture backend the `bash` tool drives
     /// around each spawn. `None` = no capture (the exact pre-capture path).
     pub net_capture: Option<Arc<dyn rupu_netflow::SubprocessCapture>>,
+    /// Captured from this execution, including explicit unowned scope. Never
+    /// recovered from a warm worker's ambient process environment.
+    pub subprocess_environment: crate::SubprocessEnvironment,
     /// The customer this run is attributed to (resolved once, at launch).
     /// `None` = no customer.
     pub customer: Option<String>,

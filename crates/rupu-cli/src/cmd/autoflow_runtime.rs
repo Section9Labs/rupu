@@ -169,6 +169,13 @@ pub(crate) async fn tick_with_options(
     resolver: Arc<dyn CredentialResolver>,
     options: TickOptions,
 ) -> anyhow::Result<TickOutcome> {
+    crate::managed_producer::run("autoflow_tick", tick_with_options_inner(resolver, options)).await
+}
+
+async fn tick_with_options_inner(
+    resolver: Arc<dyn CredentialResolver>,
+    options: TickOptions,
+) -> anyhow::Result<TickOutcome> {
     let global = paths::global_dir()?;
     paths::ensure_dir(&global)?;
     let tick_started_at = chrono::Utc::now();

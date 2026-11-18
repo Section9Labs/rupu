@@ -7,6 +7,9 @@
 //! - **Environment is cleared** then repopulated with `PATH`, `HOME`,
 //!   `USER`, `TERM`, `LANG` (always allowed) plus `bash_env_allowlist`
 //!   names (per-workspace). Other inherited env vars are dropped.
+//! - **Runtime scope is per invocation**: managed ownership, RUPU_HOME and run
+//!   identity cannot be imported through that allowlist. The assembler's
+//!   trusted context applies them last, including explicit unowned scope.
 //! - **A call that ends early** — its timeout fires, or its future is
 //!   dropped (an MCP `notifications/cancelled`, a run stopping) — kills the
 //!   shell and its original process group ([`crate::command_process`]),
@@ -33,6 +36,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::process::Command;
 use tokio::time::timeout;
 
 #[derive(Deserialize)]
@@ -73,6 +77,28 @@ pub const RUN_ID_ENV: &str = "RUPU_RUN_ID";
 /// Always-forwarded environment variables (in addition to the
 /// workspace-configured allowlist).
 const ALWAYS_ALLOWED_ENV: &[&str] = &["PATH", "HOME", "USER", "TERM", "LANG", RUN_ID_ENV];
+
+fn configure_environment(
+    command: &mut Command,
+    ctx: &ToolContext,
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::io::Result<()> {
+    command.env_clear();
+    for key in ALWAYS_ALLOWED_ENV
+        .iter()
+        .copied()
+        .chain(ctx.workspace.bash.env_allowlist.iter().map(String::as_str))
+    {
+        if !crate::SubprocessEnvironment::is_reserved(key) {
+            if let Some(value) = inherited(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    ctx.services
+        .subprocess_environment
+        .apply(command.as_std_mut(), &ctx.identity.run_id)
+}
 
 /// Whether `word` is a `NAME=value` shell environment-assignment prefix.
 fn is_env_assignment(word: &str) -> bool {
@@ -228,16 +254,8 @@ impl Tool for BashTool {
         let mut cmd = crate::command_process::command("/bin/sh");
         cmd.arg("-c").arg(&script);
         cmd.current_dir(&ctx.workspace.path);
-        cmd.env_clear();
-        for key in ALWAYS_ALLOWED_ENV
-            .iter()
-            .copied()
-            .chain(ctx.workspace.bash.env_allowlist.iter().map(|s| s.as_str()))
-        {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
-            }
-        }
+        configure_environment(&mut cmd, ctx, |key| std::env::var_os(key))
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.kill_on_drop(true);
 
@@ -332,6 +350,55 @@ mod tests {
     use super::*;
     use rupu_netflow::{CallAttribution, CaptureCall, MemorySink, SubprocessCapture};
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn reserved_allowlist_names_never_restore_a_warm_workers_original_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut context = ToolContext::in_workspace(temp.path());
+        context.workspace.bash.env_allowlist = vec![
+            crate::subprocess_environment::MANAGED_CONTEXT_ENV.into(),
+            "RUPU_HOME".into(),
+            RUN_ID_ENV.into(),
+            "VISIBLE_FIXTURE".into(),
+        ];
+        for (owner, run) in [
+            (Some("first-owner"), "first-run"),
+            (None, "external-run"),
+            (Some("next-owner"), "next-run"),
+        ] {
+            context.identity_mut().run_id = run.into();
+            context.services.subprocess_environment = crate::SubprocessEnvironment::captured(
+                temp.path().to_path_buf(),
+                owner.map(Into::into),
+            );
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(format!(
+                "printf '%s|%s|%s|%s' \"${{{}:-unset}}\" \"$RUPU_HOME\" \"${{{RUN_ID_ENV}}}\" \"$VISIBLE_FIXTURE\"",
+                crate::subprocess_environment::MANAGED_CONTEXT_ENV,
+            ));
+            configure_environment(&mut command, &context, |key| {
+                Some(
+                    match key {
+                        "RUPU_HOME" => "/stale-root",
+                        "VISIBLE_FIXTURE" => "kept",
+                        _ => "stale-owner",
+                    }
+                    .into(),
+                )
+            })
+            .unwrap();
+            let result = command.output().await.unwrap();
+            assert!(result.status.success());
+            assert_eq!(
+                String::from_utf8(result.stdout).unwrap(),
+                format!(
+                    "{}|{}|{run}|kept",
+                    owner.unwrap_or("unset"),
+                    temp.path().display(),
+                )
+            );
+        }
+    }
 
     #[derive(Default)]
     struct Log {

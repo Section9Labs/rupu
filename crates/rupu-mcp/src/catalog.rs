@@ -25,6 +25,18 @@ pub trait ContextFactory: Send + Sync {
     /// blocking pool, where it may block on the runtime (`Handle::block_on`).
     fn context(&self, workspace: Option<&str>) -> Result<ToolContext, String>;
 
+    /// Capture call-site state before moving context construction to the
+    /// blocking pool. Ordinary factories preserve their existing behavior.
+    fn context_task(
+        self: Arc<Self>,
+        workspace: Option<String>,
+    ) -> Box<dyn FnOnce() -> Result<ToolContext, String> + Send>
+    where
+        Self: 'static,
+    {
+        Box::new(move || self.context(workspace.as_deref()))
+    }
+
     /// Services that may become available during this server's lifetime.
     /// This builds schemas only; every call still obtains and validates its
     /// own current context. Default retains existing factories' behavior.
@@ -184,10 +196,8 @@ impl ToolSource for CatalogSource {
         };
         // Building a context reads config and may discover SCM accounts:
         // blocking work, kept off the runtime.
-        let factory = Arc::clone(&self.factory);
-        let ctx = match tokio::task::spawn_blocking(move || factory.context(workspace.as_deref()))
-            .await
-        {
+        let build_context = Arc::clone(&self.factory).context_task(workspace);
+        let ctx = match tokio::task::spawn_blocking(build_context).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => return Some(ToolResult::Error(e)),
             Err(e) => {

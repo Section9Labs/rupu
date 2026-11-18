@@ -25,9 +25,11 @@ pub struct SessionSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<crate::session_mcp::FrozenSelection>,
 }
-/// Conservative adapter-supported controls. Unknown/custom models retain provider defaults.
+/// Conservative adapter-supported controls. Use dispatchable factory kinds,
+/// not display labels (e.g. `openai-codex` is not a factory kind).
+/// Unknown/custom providers and models retain provider defaults.
 pub fn reasoning_levels(provider: &str, model: &str) -> &'static [&'static str] {
-    if matches!(provider, "openai" | "openai-codex")
+    if matches!(provider, "openai" | "openai_codex" | "codex")
         && rupu_providers::openai_codex::model_supports_reasoning(model)
     {
         &["auto", "low", "medium", "high"]
@@ -38,6 +40,18 @@ pub fn reasoning_levels(provider: &str, model: &str) -> &'static [&'static str] 
     } else {
         &[]
     }
+}
+/// Resolve the configured account vendor without changing the account identity.
+/// Explicit kinds override builtin-looking names; unknown/custom vendors remain
+/// conservative even if their account name resembles a supported provider.
+pub fn reasoning_levels_with_config(
+    config: &rupu_config::Config,
+    provider: &str,
+    model: &str,
+) -> &'static [&'static str] {
+    crate::provider_factory::resolve_kind(provider, &config.providers)
+        .map(|kind| reasoning_levels(&kind, model))
+        .unwrap_or(&[])
 }
 impl SessionSettings {
     pub fn read(dir: &Path) -> anyhow::Result<Self> {
@@ -50,9 +64,19 @@ impl SessionSettings {
     pub fn validate(&self) -> anyhow::Result<()> {
         self.validate_with_catalog(&rupu_tools::ToolCatalog::builtin())
     }
+    pub fn validate_with_config(&self, config: &rupu_config::Config) -> anyhow::Result<()> {
+        self.validate_in(&rupu_tools::ToolCatalog::builtin(), Some(config))
+    }
     /// Validate against the exact snapshot a caller will use for assembly.
     /// Existing HTTP/settings paths continue to use the builtin-only contract.
     pub fn validate_with_catalog(&self, catalog: &rupu_tools::ToolCatalog) -> anyhow::Result<()> {
+        self.validate_in(catalog, None)
+    }
+    fn validate_in(
+        &self,
+        catalog: &rupu_tools::ToolCatalog,
+        config: Option<&rupu_config::Config>,
+    ) -> anyhow::Result<()> {
         for (name, value) in [("provider", &self.provider), ("model", &self.model)] {
             if let Some(value) = value {
                 anyhow::ensure!(
@@ -72,7 +96,13 @@ impl SessionSettings {
             selection.validate()?;
         }
         if let Some(effort) = &self.effort {
-            anyhow::ensure!(reasoning_levels(self.provider.as_deref().unwrap_or(""), self.model.as_deref().unwrap_or("")).contains(&effort.as_str()),
+            let provider = self.provider.as_deref().unwrap_or("");
+            let model = self.model.as_deref().unwrap_or("");
+            let levels = match config {
+                Some(config) => reasoning_levels_with_config(config, provider, model),
+                None => reasoning_levels(provider, model),
+            };
+            anyhow::ensure!(levels.contains(&effort.as_str()),
                 "reasoning effort is unsupported for this provider/model; choose an advertised level or use the default");
         }
         if let Some(tools) = &self.tools {
@@ -83,6 +113,18 @@ impl SessionSettings {
     }
     pub fn save(&self, dir: &Path) -> anyhow::Result<Self> {
         self.validate()?;
+        self.save_validated(dir)
+    }
+    /// Save against the same merged configuration the owning session will use.
+    pub fn save_with_config(
+        &self,
+        dir: &Path,
+        config: &rupu_config::Config,
+    ) -> anyhow::Result<Self> {
+        self.validate_with_config(config)?;
+        self.save_validated(dir)
+    }
+    fn save_validated(&self, dir: &Path) -> anyhow::Result<Self> {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -171,6 +213,90 @@ impl SessionSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn named_account_effort_preserves_identity_and_revision_across_turns() {
+        let config: rupu_config::Config =
+            toml::from_str("[providers.review_account]\nkind = 'openai'\n").unwrap();
+        let settings = SessionSettings {
+            provider: Some("review_account".into()),
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        assert!(
+            settings.validate().is_err(),
+            "unresolved aliases stay conservative"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let saved = settings.save_with_config(dir.path(), &config).unwrap();
+        assert_eq!(saved.provider.as_deref(), Some("review_account"));
+        assert!(
+            settings.save_with_config(dir.path(), &config).is_err(),
+            "CAS retained"
+        );
+        let next_turn = SessionSettings::read(dir.path()).unwrap();
+        next_turn.validate_with_config(&config).unwrap();
+        let mut agent = rupu_agent::AgentSpec::parse(
+            "---\nname: reviewer\nprovider: review_account\nmodel: gpt-6.1-sol\n---\nReview.",
+        )
+        .unwrap();
+        next_turn.apply(&mut agent);
+        assert_eq!(agent.provider.as_deref(), Some("review_account"));
+        assert_eq!(
+            agent.effort,
+            Some(rupu_providers::model_tier::ThinkingLevel::High)
+        );
+        assert!(
+            next_turn
+                .validate_with_config(&rupu_config::Config::default())
+                .is_err(),
+            "removed account must not inherit a stale vendor assumption"
+        );
+        assert!(next_turn
+            .save_with_config(dir.path(), &rupu_config::Config::default())
+            .is_err());
+        assert_eq!(SessionSettings::read(dir.path()).unwrap(), saved);
+    }
+
+    #[test]
+    fn account_effort_uses_declared_kind_not_account_spelling() {
+        let config: rupu_config::Config = toml::from_str(
+            "[providers.review]\nkind = 'anthropic'\n[providers.codex_account]\nkind = 'openai_codex'\n[providers.invalid_kind]\nkind = 'openai-codex'\n[providers.openai]\nkind = 'openai-compatible'\ndefault_model = 'gpt-6.1-sol'\nbase_url = 'http://localhost'\n",
+        ).unwrap();
+        assert!(
+            reasoning_levels_with_config(&config, "review", "claude-sonnet-4-6").contains(&"high")
+        );
+        assert!(reasoning_levels_with_config(&config, "openai", "gpt-6.1-sol").is_empty());
+        assert!(reasoning_levels_with_config(&config, "openai-unknown", "gpt-6.1-sol").is_empty());
+        assert!(reasoning_levels_with_config(&config, "review", "unknown-model").is_empty());
+        for provider in ["codex_account", "openai_codex", "codex"] {
+            assert_eq!(
+                reasoning_levels_with_config(&config, provider, "gpt-6.1-sol"),
+                reasoning_levels("openai", "gpt-6.1-sol")
+            );
+            SessionSettings {
+                provider: Some(provider.into()),
+                model: Some("gpt-6.1-sol".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            }
+            .validate_with_config(&config)
+            .unwrap();
+        }
+        for unsupported in ["openai-codex", "invalid_kind"] {
+            assert!(reasoning_levels_with_config(&config, unsupported, "gpt-6.1-sol").is_empty());
+            assert!(SessionSettings {
+                provider: Some(unsupported.into()),
+                model: Some("gpt-6.1-sol".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            }
+            .validate_with_config(&config)
+            .is_err());
+        }
+        assert!(reasoning_levels("openai-codex", "gpt-6.1-sol").is_empty());
+    }
+
     #[test]
     fn reasoning_override_is_validated_persisted_and_applied_per_turn() {
         let dir = tempfile::tempdir().unwrap();

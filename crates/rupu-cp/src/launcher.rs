@@ -60,6 +60,13 @@ pub struct LaunchWatch {
 /// subprocess-spawning adapter. Returns the new run id.
 #[async_trait::async_trait]
 pub trait RunLauncher: Send + Sync {
+    /// Explicit contract for managed-local drain: every work-producing path
+    /// durably admits before acceptance and preserves ownership in descendants.
+    /// Merely installing an adapter does not establish this guarantee.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
     async fn launch(&self, req: LaunchRequest) -> Result<String, LaunchError>;
 
     /// Whether the adapter can honor an ID durably reserved by the session

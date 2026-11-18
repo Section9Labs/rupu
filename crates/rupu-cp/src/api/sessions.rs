@@ -2848,6 +2848,40 @@ async fn put_settings(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
 }
+/// The same strict layer selection as session run_turn_inner: customer follows
+/// the recorded launch directory, with project-root fallback, never CP cwd.
+pub(super) fn session_config(
+    s: &AppState,
+    project_root: Option<&std::path::Path>,
+    launch_dir: Option<&std::path::Path>,
+    workspace_path: &std::path::Path,
+) -> ApiResult<rupu_config::Config> {
+    if !workspace_path.is_absolute()
+        || project_root.is_some_and(|path| !path.is_absolute())
+        || launch_dir.is_some_and(|path| !path.is_absolute())
+    {
+        return Err(ApiError::conflict(
+            "session configuration scope is missing or invalid",
+        ));
+    }
+    let paths = rupu_workspace::config_paths(
+        &s.global_dir,
+        project_root,
+        launch_dir.unwrap_or(workspace_path),
+    )
+    .map_err(|e| ApiError::conflict(format!("session configuration unavailable: {e}")))?;
+    rupu_config::layer_files_locked(paths.layers())
+        .map_err(|e| ApiError::conflict(format!("session configuration unavailable: {e}")))
+}
+
+#[derive(Deserialize)]
+struct SettingsScope {
+    session_id: String,
+    workspace_path: std::path::PathBuf,
+    project_root: Option<std::path::PathBuf>,
+    launch_dir: Option<std::path::PathBuf>,
+}
+
 fn settings_response(
     s: &AppState,
     id: &str,
@@ -2865,26 +2899,37 @@ fn settings_response(
     }
     let dto = active_session(s, id, "settings")?;
     let dir = s.global_dir.join("sessions").join(id);
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("session.json")).map_err(|e| ApiError::internal(e.to_string()))?,
+    )
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let settings = if let Some(mut settings) = update {
+        let scope: SettingsScope = serde_json::from_value(record.clone())
+            .map_err(|_| ApiError::conflict("session configuration scope is missing or invalid"))?;
+        if scope.session_id != id {
+            return Err(ApiError::conflict("session record identity mismatch"));
+        }
+        let config = session_config(
+            s,
+            scope.project_root.as_deref(),
+            scope.launch_dir.as_deref(),
+            &scope.workspace_path,
+        )?;
         // This existing endpoint edits builtin settings only. Older editors
         // cannot clear or replace a frozen MCP override by omitting its field.
         settings.mcp = rupu_runtime::session_settings::SessionSettings::read(&dir)
             .map_err(|e| ApiError::internal(e.to_string()))?
             .mcp;
         settings
-            .validate()
+            .validate_with_config(&config)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         settings
-            .save(&dir)
+            .save_with_config(&dir, &config)
             .map_err(|e| ApiError::conflict(e.to_string()))?
     } else {
         rupu_runtime::session_settings::SessionSettings::read(&dir)
             .map_err(|e| ApiError::internal(e.to_string()))?
     };
-    let record: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir.join("session.json")).map_err(|e| ApiError::internal(e.to_string()))?,
-    )
-    .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(serde_json::json!({
         "session_id": id, "host_id": "local", "settings": settings,
         "defaults": { "provider": dto.provider_name, "model": dto.model, "effort": record["effort"], "tools": record["agent_tools"] },
@@ -2912,7 +2957,7 @@ mod settings_tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("sessions/ses_settings");
         std::fs::create_dir_all(&dir).unwrap();
-        let record = serde_json::json!({"session_id":"ses_settings","provider_name":"anthropic","model":"original","status":"idle","agent_tools":["read_file"],"message_history":[{"private":"retained"}]});
+        let record = serde_json::json!({"session_id":"ses_settings","workspace_path":tmp.path(),"provider_name":"anthropic","model":"original","status":"idle","agent_tools":["read_file"],"message_history":[{"private":"retained"}]});
         let bytes = serde_json::to_vec(&record).unwrap();
         std::fs::write(dir.join("session.json"), &bytes).unwrap();
         let state = AppState::new(tmp.path().to_owned(), Default::default());
@@ -2974,6 +3019,122 @@ mod settings_tests {
                 .unwrap_err()
                 .0,
             axum::http::StatusCode::CONFLICT
+        );
+    }
+    #[test]
+    fn account_effort_settings_use_exact_project_layer_and_reject_invalid_scope_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".rupu")).unwrap();
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            "[providers.review]\nkind='anthropic'\n",
+        )
+        .unwrap();
+        let project_config = project.join(".rupu/config.toml");
+        std::fs::write(&project_config, "[providers.review]\nkind='openai_codex'\n").unwrap();
+        let dir = tmp.path().join("sessions/ses_account");
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({"session_id":"ses_account","provider_name":"review","model":"gpt-6.1-sol","status":"idle","workspace_path":project,"project_root":project,"launch_dir":project,"message_history":[{"text":"retained"}]});
+        let original = serde_json::to_vec(&record).unwrap();
+        std::fs::write(dir.join("session.json"), &original).unwrap();
+        let state = AppState::new(tmp.path().into(), Default::default())
+            .with_launcher(Some(std::sync::Arc::new(SettingsLauncher)));
+        let edit = rupu_runtime::session_settings::SessionSettings {
+            provider: Some("review".into()),
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let saved = settings_response(&state, "ses_account", None, Some(edit.clone()))
+            .unwrap()
+            .0;
+        assert_eq!(saved["settings"]["provider"], "review");
+        assert_eq!(saved["settings"]["effort"], "high");
+        assert_eq!(std::fs::read(dir.join("session.json")).unwrap(), original);
+        let stored = std::fs::read(dir.join("settings.json")).unwrap();
+        let next = rupu_runtime::session_settings::SessionSettings {
+            revision: 1,
+            ..edit
+        };
+        std::fs::write(&project_config, "invalid=[").unwrap();
+        assert_eq!(
+            settings_response(&state, "ses_account", None, Some(next.clone()))
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), stored);
+        // An invalid explicit account vendor never inherits a provider-looking name.
+        std::fs::write(&project_config, "[providers.review]\nkind='openai-compatible'\ndefault_model='gpt-6.1-sol'\nbase_url='http://localhost'\n").unwrap();
+        assert_eq!(
+            settings_response(&state, "ses_account", None, Some(next.clone()))
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        let mut missing = record.clone();
+        missing.as_object_mut().unwrap().remove("workspace_path");
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&missing).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings_response(&state, "ses_account", None, Some(next))
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), stored);
+    }
+
+    #[test]
+    fn account_effort_configuration_uses_launch_directory_customer_before_project_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global");
+        let project = tmp.path().join("project");
+        let launch = tmp.path().join("launch");
+        for path in [&global, &project, &launch] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let store = rupu_workspace::CustomerStore::new(&global);
+        for (slug, path, kind) in [
+            ("project-owner", &project, "anthropic"),
+            ("launch-owner", &launch, "openai-codex"),
+        ] {
+            store
+                .create(
+                    slug,
+                    &rupu_workspace::NewCustomer {
+                        name: slug.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .assign(slug, rupu_workspace::ProjectRef::Path(path))
+                .unwrap();
+            std::fs::write(
+                store.config_path(slug),
+                format!("[providers.review]\nkind='{kind}'\n"),
+            )
+            .unwrap();
+        }
+        let state = AppState::new(global, Default::default());
+        let config = session_config(&state, Some(&project), Some(&launch), &project).unwrap();
+        assert!(
+            rupu_runtime::session_settings::reasoning_levels_with_config(
+                &config,
+                "review",
+                "gpt-6.1-sol"
+            )
+            .contains(&"high")
+        );
+        std::fs::write(store.config_path("launch-owner"), "invalid=[").unwrap();
+        assert!(
+            session_config(&state, Some(&project), Some(&launch), &project).is_err(),
+            "must not fall back to project/global config"
         );
     }
 }

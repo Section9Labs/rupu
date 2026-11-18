@@ -59,6 +59,10 @@ pub(crate) fn cli_failure(stderr: &[u8], fallback: &str) -> String {
 
 #[async_trait::async_trait]
 impl SessionSender for SubprocessSessionSender {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     async fn send(&self, req: SendMessageRequest) -> Result<String, SendError> {
         if req.prompt.as_deref().is_none_or(|p| p.trim().is_empty()) && req.skills.is_empty() {
             return Err(SendError::Invalid(
@@ -84,6 +88,18 @@ impl SessionSender for SubprocessSessionSender {
                 command.args(session_send_argv(&req).to_args().into_iter().skip(2));
                 command.stdin(crate::session_approval_channel::stdin_for_child(channel));
             }
+        }
+        // The child admits the actual turn under the shared gate; do not
+        // hold a parent admission lock across its output wait.
+        command.env_remove(rupu_runtime::managed_work::MANAGED_CONTEXT_ENV);
+        if let Some(context) = rupu_runtime::managed_work::Context::current()
+            .map_err(|e| SendError::Spawn(format!("managed admission: {e}")))?
+        {
+            command.envs(
+                context
+                    .child_env()
+                    .map_err(|e| SendError::Spawn(format!("managed handoff: {e}")))?,
+            );
         }
         let out = command
             .output()

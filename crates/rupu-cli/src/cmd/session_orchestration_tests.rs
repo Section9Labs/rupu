@@ -26,6 +26,8 @@ async fn orchestration_is_assembled_in_real_session_turns_and_survives_disable()
             SessionScope::Active,
             &record.session_id,
             SessionTurnRequest {
+                managed_ownership_recorded: false,
+                managed_owner: None,
                 version: 1,
                 request_id: format!("req_{index}"),
                 run_id: run_id.clone(),

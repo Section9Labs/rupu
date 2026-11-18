@@ -103,9 +103,20 @@ fn load(
             .map_err(|e| ApiError::conflict(e.to_string()))?;
     }
     let settings = SessionSettings::read(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
-    settings
-        .validate()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if settings.effort.is_some() {
+        let config = super::sessions::session_config(
+            s,
+            record.project_root.as_deref(),
+            record.launch_dir.as_deref(),
+            &record.workspace_path,
+        )?;
+        settings.validate_with_config(&config)
+    } else {
+        // Pure capability reads need no provider configuration when no effort
+        // override depends on it. Preserve inspection of broken projects.
+        settings.validate()
+    }
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok((record, settings))
 }
 fn identities(selection: &FrozenSelection) -> Vec<&ToolRef> {
@@ -154,7 +165,7 @@ async fn put_selection(
 ) -> ApiResult<Json<Value>> {
     gate(&s, q.host.as_deref())?;
     super::config::require_writable_to(&s, "changing session MCP tools")?;
-    let (record, mut settings) = load(&s, &id)?;
+    let (_record, mut settings) = load(&s, &id)?;
     if settings.revision != edit.revision {
         return Err(ApiError::conflict("settings changed; reload before saving"));
     }
@@ -175,11 +186,17 @@ async fn put_selection(
     };
     // Recheck active ownership after network discovery; save's shared lock/CAS
     // rejects a concurrent builtin-tools edit, including one made mid-discovery.
-    super::sessions::active_session(&s, &id, "MCP selection")?;
+    let (current_record, _) = load(&s, &id)?;
+    let config = super::sessions::session_config(
+        &s,
+        current_record.project_root.as_deref(),
+        current_record.launch_dir.as_deref(),
+        &current_record.workspace_path,
+    )?;
     let saved = settings
-        .save(&s.global_dir.join("sessions").join(&id))
+        .save_with_config(&s.global_dir.join("sessions").join(&id), &config)
         .map_err(|e| ApiError::conflict(e.to_string()))?;
-    Ok(response(&record, &saved))
+    Ok(response(&current_record, &saved))
 }
 
 #[cfg(test)]

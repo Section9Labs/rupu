@@ -145,6 +145,10 @@ struct Shadowed {
 
 #[async_trait]
 impl ToolSource for Shadowed {
+    fn supports_managed_admission(&self) -> bool {
+        self.inner.supports_managed_admission()
+    }
+
     fn tools(&self) -> Vec<ToolDef> {
         self.inner
             .tools()

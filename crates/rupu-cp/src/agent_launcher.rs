@@ -158,6 +158,12 @@ pub enum AgentLaunchError {
 /// the subprocess-spawning adapter. Returns the new run id.
 #[async_trait::async_trait]
 pub trait AgentLauncher: Send + Sync {
+    /// Opt-in only when every launch durably admits its own descendant before
+    /// any executor can escape the awaiting caller's lifetime.
+    fn independently_admits_managed_execution(&self) -> bool {
+        false
+    }
+
     async fn launch(&self, req: AgentLaunchRequest) -> Result<String, AgentLaunchError>;
 
     /// Explicit continuation-list clearing is opt-in. Legacy launch adapters

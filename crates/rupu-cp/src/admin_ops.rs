@@ -72,6 +72,13 @@ pub enum CronTickOutcome {
 
 #[async_trait]
 pub trait AdminOps: Send + Sync {
+    /// Explicit contract for managed-local drain: every work-producing path
+    /// durably admits before acceptance and preserves ownership in descendants.
+    /// Merely installing an adapter does not establish this guarantee.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
     fn supports_scoped_autoflow(&self) -> bool {
         false
     }

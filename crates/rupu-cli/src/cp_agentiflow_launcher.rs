@@ -16,6 +16,10 @@ pub struct SubprocessAgentiflowLauncher {
 
 #[async_trait::async_trait]
 impl AgentiflowLauncher for SubprocessAgentiflowLauncher {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     async fn launch(
         &self,
         req: AgentiflowLaunchRequest,

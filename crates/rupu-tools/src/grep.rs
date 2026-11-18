@@ -20,7 +20,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Instant;
-use tokio::process::Command;
 
 #[derive(Deserialize)]
 struct Input {
@@ -100,14 +99,24 @@ impl Tool for GrepTool {
             });
         };
 
-        let out = Command::new(rg)
+        let mut command = crate::command_process::command(rg);
+        ctx.services
+            .subprocess_environment
+            .apply(command.as_std_mut(), &ctx.identity.run_id)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        command
             .arg("--with-filename")
             .arg("--line-number")
             .arg("--no-heading")
             .arg(&i.pattern)
             .arg(&resolved)
+            .current_dir(&ctx.workspace.path)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = crate::command_process::spawn(&mut command)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let out = child
             .output()
             .await
             .map_err(|e| ToolError::Execution(e.to_string()))?;
@@ -186,6 +195,21 @@ mod tests {
 
     fn ctx_in(dir: &std::path::Path) -> ToolContext {
         ToolContext::in_workspace(dir)
+    }
+
+    #[tokio::test]
+    async fn supervised_search_with_no_matches_remains_successful() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.txt"), "present\n").unwrap();
+        let out = GrepTool
+            .invoke(
+                serde_json::json!({ "pattern": "absent" }),
+                &ctx_in(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.stdout.is_empty());
     }
 
     #[tokio::test]

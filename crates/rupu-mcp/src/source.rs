@@ -155,6 +155,12 @@ pub struct CallCx {
 
 #[async_trait]
 pub trait ToolSource: Send + Sync {
+    /// Explicitly covers bounded call lifetime and independent work admission.
+    /// Merely installing a custom tool source does not provide this contract.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
     fn tools(&self) -> Vec<ToolDef>;
     /// `None` when `name` is not this source's tool.
     async fn call(&self, name: &str, args: Value, cx: &CallCx) -> Option<ToolResult>;

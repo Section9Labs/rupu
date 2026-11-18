@@ -344,6 +344,10 @@ impl TunnelHostConnector {
 
 #[async_trait::async_trait]
 impl HostConnector for TunnelHostConnector {
+    fn managed_execution_is_external(&self) -> bool {
+        true
+    }
+
     async fn info(&self) -> Result<HostInfo, HostConnectorError> {
         Ok(HostInfo {
             reachable: self.registry.is_online(&self.node_id),

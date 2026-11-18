@@ -50,6 +50,10 @@ pub(crate) fn autoflow_run_spec(
 
 #[async_trait::async_trait]
 impl AdminOps for CliAdminOps {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     fn supports_scoped_autoflow(&self) -> bool {
         true
     }
@@ -94,11 +98,19 @@ impl AdminOps for CliAdminOps {
                     "a cron tick is already running; try again when it ends".into(),
                 )
             })?;
+        // Persist acceptance before acknowledging the API, and carry this exact
+        // parent across tokio::spawn (task-local ownership is not inherited).
+        let admitted = crate::managed_producer::AdmittedProducer::begin("cron_request")
+            .map_err(|e| AdminOpError::Failed(format!("managed cron admission: {e}")))?;
         tokio::spawn(async move {
             let _lock = lock;
-            if let Err(e) =
-                crate::cmd::cron::tick(false, req.skip_events, req.only_events, &mut |_| {}).await
-            {
+            let outcome = admitted
+                .run(async {
+                    crate::cmd::cron::tick(false, req.skip_events, req.only_events, &mut |_| {})
+                        .await
+                })
+                .await;
+            if let Err(e) = outcome {
                 tracing::warn!(error = %e, "cp serve: requested cron tick failed");
             }
         });
