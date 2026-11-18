@@ -107,25 +107,41 @@ pub async fn handoff_existing<F: Future, K>(
 /// Work that intentionally launches independent tasks must admit those tasks
 /// separately before they can escape this future's lifetime.
 pub async fn run_bounded<F: Future>(kind: &str, work: F) -> io::Result<F::Output> {
-    let owner = match Context::current()? {
-        None => None,
-        Some(parent) => {
-            let mut guard = parent.begin(kind, &format!("operation_{}", ulid::Ulid::new()))?;
-            guard.set_running(Some(std::process::id()))?;
-            Some((guard.context(), guard.stamp().clone()))
-        }
-    };
-    let context = owner.as_ref().map(|(context, _)| context.clone());
-    let watch = owner
-        .as_ref()
-        .map(|(context, owner)| context.cancellation_watch(owner))
+    run_bounded_with_watch(kind, work, Context::cancellation_watch).await
+}
+
+async fn run_bounded_with_watch<F: Future>(
+    kind: &str,
+    work: F,
+    make_watch: impl FnOnce(&Context, &OwnerStamp) -> io::Result<managed_work::CancellationWatch>,
+) -> io::Result<F::Output> {
+    let admission = Context::current()?
+        .map(|parent| parent.begin(kind, &format!("operation_{}", ulid::Ulid::new())))
         .transpose()?;
+    let owner = admission
+        .as_ref()
+        .map(|guard| (guard.context(), guard.stamp().clone()));
+    let context = owner.as_ref().map(|(context, _)| context.clone());
+    // Own the complete local lifetime immediately after durable admission,
+    // before either running-state publication or watch preparation can fail.
     let mut bounded = Bounded {
         future: Some(Box::pin(managed_work::scope(context, work))),
         owner,
-        outcome: "cancelled",
+        outcome: "cancelled_before_execution",
         keepalive: Some(()),
     };
+    if let Some(mut admission) = admission {
+        let published = admission.set_running(Some(std::process::id()));
+        // Release the journal lock before error unwinding finalizes the receipt.
+        drop(admission);
+        published?;
+    }
+    let watch = bounded
+        .owner
+        .as_ref()
+        .map(|(context, owner)| make_watch(context, owner))
+        .transpose()?;
+    bounded.outcome = "cancelled";
     let cancel = async move {
         let Some(watch) = watch else {
             return std::future::pending::<io::Result<()>>().await;
@@ -166,6 +182,35 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+
+    #[tokio::test]
+    async fn watch_setup_failure_closes_admission_without_polling_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let context =
+            Context::activate(temp.path(), "352b0b5b-8851-4c1c-9c91-5c347bdc2f18").unwrap();
+        let polled = AtomicBool::new(false);
+        let result = managed_work::scope(
+            Some(context.clone()),
+            run_bounded_with_watch(
+                "mcp_call",
+                async {
+                    polled.store(true, Ordering::SeqCst);
+                },
+                |_, _| {
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "controlled watch preparation failure",
+                    ))
+                },
+            ),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(!polled.load(Ordering::SeqCst));
+        let snapshot = context.snapshot(10).unwrap();
+        assert_eq!(snapshot.total_unresolved, 0);
+        assert_eq!(snapshot.terminal_count, 1);
+    }
 
     #[tokio::test]
     async fn fenced_operation_never_polls_its_future() {
