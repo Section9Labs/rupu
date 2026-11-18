@@ -30,17 +30,35 @@ pub fn audit(paths: &CoveragePaths) -> std::io::Result<AuditReport> {
         .unwrap_or("")
         .to_string();
 
-    let concerns = concern_coverage(&catalog, &views, &assertions);
-    let files = file_coverage(&catalog, &views, &assertions);
-    let cross_model = cross_model(&assertions);
-    let serendipitous = serendipitous(&findings);
+    Ok(audit_records(
+        &target_id,
+        &catalog,
+        &views,
+        &assertions,
+        &findings,
+    ))
+}
+
+/// Audit an already captured set of records. Callers own capture completeness
+/// and must not describe a partial input as a complete target audit.
+pub fn audit_records(
+    target_id: &str,
+    catalog: &FlatCatalog,
+    views: &[crate::ledger::views::FileView],
+    assertions: &[ConcernAssertion],
+    findings: &[FindingRecord],
+) -> AuditReport {
+    let concerns = concern_coverage(catalog, views, assertions);
+    let files = file_coverage(catalog, views, assertions);
+    let cross_model = cross_model(assertions);
+    let serendipitous = serendipitous(findings);
 
     let total_concerns = concerns.len();
     let complete_concerns = concerns.iter().filter(|c| c.is_complete()).count();
     let total_gap_files = concerns.iter().map(|c| c.gap_files.len()).sum();
 
-    Ok(AuditReport {
-        target_id,
+    AuditReport {
+        target_id: target_id.to_string(),
         concerns,
         files,
         cross_model,
@@ -48,7 +66,7 @@ pub fn audit(paths: &CoveragePaths) -> std::io::Result<AuditReport> {
         total_concerns,
         complete_concerns,
         total_gap_files,
-    })
+    }
 }
 
 fn glob_match(globs: &[String], path: &str) -> bool {
