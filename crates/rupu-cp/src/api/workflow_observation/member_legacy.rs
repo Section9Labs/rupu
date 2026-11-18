@@ -39,6 +39,9 @@ pub(super) fn child(
     let path = string(event, "transcript_path", 4096)?;
     let unit = event["index"].as_u64();
     let sub = event["sub_id"].as_str().filter(|v| !v.is_empty());
+    let mut units: std::collections::BTreeSet<u64> = unit.into_iter().collect();
+    let mut branches: std::collections::BTreeSet<String> =
+        sub.into_iter().map(str::to_owned).collect();
     // A truncated or malformed attribution log may hide a remote/conflicting
     // claim. Do not promote such a capture to this weaker legacy proof.
     let start = Instant::now();
@@ -101,11 +104,13 @@ pub(super) fn child(
             } else {
                 value["agent_run_id"].as_str()
             };
-            let recorded_unit = value.get(if section == "attempts" {
-                "unit_index"
-            } else {
-                "index"
-            });
+            let recorded_unit = value.get(
+                if section == "attempts" || value.get("unit_index").is_some() {
+                    "unit_index"
+                } else {
+                    "index"
+                },
+            );
             let recorded_sub = value.get("sub_id");
             let same_source = other_child == Some(child) || other_path == Some(path.as_str());
             if same_source
@@ -125,6 +130,22 @@ pub(super) fn child(
                 return Err(ApiError::conflict(
                     "legacy member unit or branch attribution conflicts",
                 ));
+            }
+            if same_source {
+                if let unit = recorded_unit.and_then(Value::as_u64) {
+                    units.insert(unit);
+                }
+                if let sub = recorded_sub
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                {
+                    branches.insert(sub.to_owned());
+                }
+                if units.len() > 1 || branches.len() > 1 {
+                    return Err(ApiError::conflict(
+                        "legacy member recorded identities disagree",
+                    ));
+                }
             }
             if other_step == Some(step.as_str()) && remote(value) {
                 return Err(ApiError::conflict(

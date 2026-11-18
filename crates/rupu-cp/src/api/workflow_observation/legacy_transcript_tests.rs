@@ -239,3 +239,24 @@ fn legacy_result_and_aggregate_attribution_cannot_contradict_selected_event() {
         assert!(member::initial(&s, ID, WS, &q).is_err(), "{mode}");
     }
 }
+
+#[test]
+fn legacy_unspecified_branch_cannot_hide_disagreeing_recorded_branches() {
+    let (_tmp, s, transcript, mut q) = legacy_fixture("step_working");
+    let rows: Vec<Value> = ["review", "fix"]
+        .into_iter()
+        .map(|sub| {
+            json!({
+                "v":1,"step_id":"same-step","started_at":"2026-11-09T10:00:00Z",
+                "agent_run_id":"run_agent","transcript_path":transcript,"sub_id":sub
+            })
+        })
+        .collect();
+    fs::write(
+        s.run_store.root.join(ID).join("attempts.jsonl"),
+        lines(&rows),
+    )
+    .unwrap();
+    recapture(&s, &mut q);
+    assert!(member::initial(&s, ID, WS, &q).is_err());
+}
