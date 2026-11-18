@@ -3258,6 +3258,13 @@ async fn run_agent_inner(
             // thinking, text, and tool_use land in the transcript exactly as
             // the model produced them (spec §3 emission-order contract).
             let tool_uses = emit_turn_content(&mut writer, &resp.content)?;
+            // Publish canonical calls before permission or execution can await.
+            // Otherwise small turns remain in the JSONL buffer for the entire
+            // command, leaving reconnecting readers blind to active work. A
+            // write failure still aborts before any tool is dispatched.
+            if !tool_uses.is_empty() {
+                writer.flush()?;
+            }
 
             // Dispatch tool calls in order.
             let mut tool_results: Vec<(String, String, Option<String>)> = Vec::new();
@@ -7211,6 +7218,65 @@ mod reasoning_tests {
                 v["type"].as_str().unwrap().to_string()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn active_tool_call_is_readable_before_result_and_stop() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let transcript = tmp.path().join("run.jsonl");
+        let marker = tmp.path().join("started");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let requested = cancel.clone();
+        let observed_transcript = transcript.clone();
+        let observer = tokio::spawn(async move {
+            let started = tokio::time::timeout(Duration::from_secs(5), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            // Read before cancellation, while the real command is held. Always
+            // cancel even if the regression fails, so the fixture cleans up.
+            let recorded = std::fs::read_to_string(observed_transcript);
+            requested.cancel();
+            started.expect("actual command reached its marker");
+            recorded.expect("read active transcript")
+        });
+        let provider = MockProvider::new(vec![
+            ScriptedTurn::AssistantBlocks {
+                content: vec![
+                    ContentBlock::Text { text: "Running the bounded check.".into() },
+                    ContentBlock::ToolUse {
+                        id: "active_command".into(), name: "bash".into(),
+                        input: serde_json::json!({"command":"printf started > started; sleep 20"}),
+                    },
+                ],
+                stop: StopReason::ToolUse,
+            },
+            ScriptedTurn::Panic("must not infer after Stop".into()),
+        ]);
+        let mut opts = opts_for(Box::new(provider), tmp.path(), transcript.clone());
+        opts.tool_context.services.active_run_cancel = Some(cancel);
+        let result = tokio::time::timeout(Duration::from_secs(7), run_agent(opts))
+            .await.expect("bounded Stop").unwrap();
+        let active: Vec<Event> = observer.await.unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert!(active.iter().any(|event| matches!(event,
+            Event::AssistantMessage { content, .. } if content == "Running the bounded check.")));
+        assert!(active.iter().any(|event| matches!(event,
+            Event::ToolCall { call_id, tool, input } if call_id == "active_command"
+                && tool == "bash" && input["command"] == "printf started > started; sleep 20")));
+        assert!(!active.iter().any(|event| matches!(event,
+            Event::ToolResult { .. } | Event::RunComplete { .. })), "no outcome is invented while running");
+        assert_eq!(result.status, RunStatus::Aborted);
+        let terminal: Vec<Event> = std::fs::read_to_string(transcript).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(terminal.iter().filter(|event| matches!(event,
+            Event::ToolCall { call_id, .. } if call_id == "active_command")).count(), 1);
+        assert!(terminal.iter().any(|event| matches!(event,
+            Event::ToolResult { call_id, structured: Some(value), .. }
+                if call_id == "active_command" && value["schema"] == "tool.interruption.v1"
+                && value["state"] == "interrupted")));
     }
 
     #[tokio::test]
