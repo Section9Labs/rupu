@@ -14,6 +14,15 @@ use std::time::{Duration, Instant};
 
 use crate::workflow::ParseMode;
 
+mod children;
+
+/// Close command admission and stop only unreaped command groups spawned by
+/// this process. Called by the CLI signal-exit thread, never a signal handler.
+/// This is not a global runtime drain or ownership inferred from disk.
+pub fn stop_command_children(grace: Duration) {
+    children::registry().stop(grace);
+}
+
 /// A `run:` step with every template already rendered.
 #[derive(Debug, Clone)]
 pub struct ResolvedRun {
@@ -107,18 +116,21 @@ pub async fn execute(r: &ResolvedRun) -> Result<RunStepOutput, RunStepError> {
         command.env(k, v);
     }
 
-    let child = command.spawn().map_err(|source| RunStepError::Spawn {
-        cmd: r.cmd.clone(),
-        source,
-    })?;
+    let child = children::registry()
+        .spawn(&mut command)
+        .map_err(|source| RunStepError::Spawn {
+            cmd: r.cmd.clone(),
+            source,
+        })?;
 
     let output = match r.timeout {
-        Some(t) => match tokio::time::timeout(t, child.wait_with_output()).await {
+        Some(t) => match tokio::time::timeout(t, child.output()).await {
             Ok(res) => res.map_err(|source| RunStepError::Spawn {
                 cmd: r.cmd.clone(),
                 source,
             })?,
-            // `kill_on_drop(true)` reaps the child when the future drops.
+            // Dropping the owned command kills its process group, including
+            // descendants holding inherited output pipes; Tokio reaps its leader.
             Err(_) => {
                 return Err(RunStepError::Timeout {
                     cmd: r.cmd.clone(),
@@ -126,13 +138,10 @@ pub async fn execute(r: &ResolvedRun) -> Result<RunStepOutput, RunStepError> {
                 })
             }
         },
-        None => child
-            .wait_with_output()
-            .await
-            .map_err(|source| RunStepError::Spawn {
-                cmd: r.cmd.clone(),
-                source,
-            })?,
+        None => child.output().await.map_err(|source| RunStepError::Spawn {
+            cmd: r.cmd.clone(),
+            source,
+        })?,
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

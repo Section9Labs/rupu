@@ -352,17 +352,27 @@ fn on_sigterm(drain: Duration) -> ! {
 /// on a thread of its own so the credential drain runs alongside. Each
 /// child sits in its own process group, so nothing else reaches it; its own
 /// SIGTERM handler stops its children in turn. `None` if no thread could be
-/// spawned: the children are then left for the orphan reaper.
+/// spawned: launch-ledger children are then left for the orphan reaper, while
+/// process-owned command groups are stopped synchronously before re-raise.
 fn stop_children_detached() -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("rupu-stop-children".into())
         .spawn(|| {
+            // Command steps are not members of the agent launch ledger. Fence
+            // their process-local admission and stop their owned groups too.
+            rupu_orchestrator::run_step::stop_command_children(Duration::from_millis(250));
             rupu_launch::reaper::stop_live_children(
                 CHILD_STOP_GRACE,
                 "its parent process was stopped by a signal",
             );
-        })
-        .ok()
+        });
+    if spawned.is_err() {
+        // This function runs on an ordinary signal-management thread, not in
+        // the async signal handler. Even if another thread cannot be created,
+        // process-local command handles can still be stopped before re-raise.
+        rupu_orchestrator::run_step::stop_command_children(Duration::ZERO);
+    }
+    spawned.ok()
 }
 
 /// SIGINT for a command that runs agents (`rupu run`, `rupu workflow
