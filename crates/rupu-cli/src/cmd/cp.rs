@@ -4715,7 +4715,7 @@ mod tests {
             let completed = Arc::new(AtomicUsize::new(0));
             let observed = completed.clone();
             let resolver: Arc<dyn rupu_auth::CredentialResolver> =
-                Arc::new(rupu_auth::InMemoryResolver::new());
+                Arc::new(rupu_auth::in_memory::InMemoryResolver::new());
             let periodic = run_periodic_tick(
                 "real-empty-autoflow",
                 true,
