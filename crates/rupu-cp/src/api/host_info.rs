@@ -100,6 +100,7 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             if s.managed_runtime.is_some() {
                 features.push(crate::managed_runtime::FEATURE.to_string());
             }
+            features.push(super::coverage::observation::FEATURE.to_string());
             features.push(super::workflows::validation_projection::FEATURE.to_string());
             if s.agent_launcher
                 .as_ref()
