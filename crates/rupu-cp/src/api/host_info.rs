@@ -148,6 +148,7 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             features.push(super::agentiflow_defs::VALIDATION_DEFINITION_FEATURE.to_string());
             features.push(super::netflow::LOCAL_RUN_GRAPH_FEATURE.to_string());
             features.push("config.scoped_revision.v1".to_string());
+            features.push(super::scm::rules::FEATURE.to_string());
             features.push("project.scm_context.v1".to_string());
             if super::transcripts::exact_delete_available(&s) {
                 features.push(super::transcripts::EXACT_DELETE_FEATURE.to_string());
