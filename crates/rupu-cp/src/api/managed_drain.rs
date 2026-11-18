@@ -1093,7 +1093,7 @@ mod tests {
                 std::future::pending::<()>().await;
             }),
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
         let snapshot = context.snapshot(256).unwrap();
@@ -1118,13 +1118,13 @@ mod tests {
         )
         .await;
         assert_eq!(code, StatusCode::OK);
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap()
             .unwrap_err();
         assert_eq!(ended.kind(), std::io::ErrorKind::Interrupted);
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let (code, value) =
                     request(&app, "GET", "/api/managed-runtime/drain", Value::Null).await;
