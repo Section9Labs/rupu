@@ -321,8 +321,8 @@ struct Scan {
     identifier_bytes: usize,
     processed: usize,
     validated: usize,
-    covered: BTreeSet<String>,
-    deferred: BTreeSet<String>,
+    covered: BTreeSet<observe::MetadataKey>,
+    deferred: BTreeSet<observe::MetadataKey>,
     observation: Observation,
     receipt: Option<String>,
     completed_at: Option<Instant>,
@@ -489,16 +489,8 @@ impl Scan {
         self.processed = self
             .processed
             .saturating_add(leaf.observation.scanned_entries);
-        for id in leaf.covered_runs {
-            if self.deferred.remove(&id) {
-                self.identifier_bytes = self.identifier_bytes.saturating_sub(id.len());
-            }
-            if !self.covered.contains(&id) {
-                if !self.reserve_identifier(&id) {
-                    break;
-                }
-                self.covered.insert(id);
-            }
+        for key in leaf.covered_runs {
+            self.cover_metadata(key);
         }
         for id in leaf.deferred_metadata {
             if !self.covered.contains(&id) && !self.deferred.contains(&id) {
@@ -510,15 +502,23 @@ impl Scan {
         }
         work
     }
-    fn reserve_identifier(&mut self, id: &str) -> bool {
-        if self.identifier_bytes.saturating_add(id.len()) > MAX_PATH_BYTES
+    fn cover_metadata(&mut self, key: observe::MetadataKey) {
+        if self.deferred.remove(&key) {
+            self.identifier_bytes = self.identifier_bytes.saturating_sub(key.stored_bytes());
+        }
+        if !self.covered.contains(&key) && self.reserve_identifier(&key) {
+            self.covered.insert(key);
+        }
+    }
+    fn reserve_identifier(&mut self, id: &observe::MetadataKey) -> bool {
+        if self.identifier_bytes.saturating_add(id.stored_bytes()) > MAX_PATH_BYTES
             || self.covered.len() + self.deferred.len() >= MAX_ITEMS
         {
             self.block("inventory", None, "qualification_capacity");
             self.phase = Phase::Blocked;
             return false;
         }
-        self.identifier_bytes += id.len();
+        self.identifier_bytes += id.stored_bytes();
         true
     }
     fn advance(&mut self, context: &Context, snapshot: &Snapshot) -> usize {
@@ -589,7 +589,11 @@ impl Scan {
                 }
                 for id in std::mem::take(&mut self.deferred) {
                     if !self.covered.contains(&id) {
-                        self.block("standalone_runs", Some(&id), "ownership_not_recorded");
+                        self.block(
+                            "standalone_runs",
+                            Some(&id.run_id),
+                            "ownership_not_recorded",
+                        );
                     }
                 }
                 self.phase = Phase::Revalidating;
@@ -723,19 +727,25 @@ impl Scan {
                     } else if let Some(directory) =
                         self.sidecar_agents.get(&owner.intent_id).cloned()
                     {
-                        let valid = directory.as_ref().is_some_and(|directory| {
-                            record
-                                .storage_roots
-                                .iter()
-                                .any(|root| root.kind == "execution" && &root.path == directory)
-                                && ended_sidecar_agent_current(directory, owner)
-                        });
-                        if !valid {
-                            self.block(
+                        let binding = directory
+                            .as_ref()
+                            .filter(|directory| {
+                                record.storage_roots.iter().any(|root| {
+                                    root.kind == "execution" && &root.path == *directory
+                                })
+                            })
+                            .ok_or(())
+                            .and_then(|directory| {
+                                ended_sidecar_agent_current(directory, owner, &record.storage_roots)
+                            });
+                        match binding {
+                            Ok(Some(key)) => self.cover_metadata(key),
+                            Ok(None) => (), // Different transcript filename; no metadata association inferred.
+                            Err(()) => self.block(
                                 "agent_executions",
                                 Some(&owner.target),
                                 "ended_agent_execution_not_proven",
-                            );
+                            ),
                         }
                     } else if let Some(directory) = self.parked.get(&owner.intent_id).cloned() {
                         let valid = directory.as_ref().is_some_and(|directory| {
@@ -1046,27 +1056,46 @@ impl Scan {
     }
 }
 
-fn ended_sidecar_agent_current(directory: &Path, owner: &OwnerStamp) -> bool {
+fn ended_sidecar_agent_current(
+    directory: &Path,
+    owner: &OwnerStamp,
+    roots: &[StorageRoot],
+) -> Result<Option<observe::MetadataKey>, ()> {
     if owner.kind != "agent_run" {
-        return false;
+        return Err(());
     }
-    let Ok(dir) = observe::open_absolute(directory) else {
-        return false;
-    };
+    let dir = observe::open_absolute(directory).map_err(|_| ())?;
     if !matches!(observe::read_file(&dir, "run.json"), Err(error) if error.kind() == io::ErrorKind::NotFound)
     {
-        return false;
+        return Err(());
     }
-    observe::read_file(&dir, "managed-execution.json")
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_some_and(|sidecar| {
-            sidecar["schema"] == "rupu.managed_execution.v1"
-                && serde_json::from_value::<OwnerStamp>(sidecar["owner"].clone())
-                    .ok()
-                    .as_ref()
-                    == Some(owner)
-        })
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &observe::read_file(&dir, "managed-execution.json").map_err(|_| ())?,
+    )
+    .map_err(|_| ())?;
+    if sidecar["schema"] != "rupu.managed_execution.v1"
+        || serde_json::from_value::<OwnerStamp>(sidecar["owner"].clone())
+            .ok()
+            .as_ref()
+            != Some(owner)
+    {
+        return Err(());
+    }
+    let transcript = Path::new(sidecar["transcript_path"].as_str().ok_or(())?);
+    let parent = transcript.parent().ok_or(())?;
+    if !transcript.is_absolute()
+        || !roots
+            .iter()
+            .any(|root| root.kind == "transcripts" && root.path == parent)
+    {
+        return Err(());
+    }
+    let key = observe::metadata_key_at(parent, &owner.target).ok_or(())?;
+    // Agentiflow rounds may use a different actual filename. That execution
+    // ended, but its path cannot prove the identity of runID.meta.json.
+    Ok((transcript.file_name().and_then(|name| name.to_str())
+        == Some(format!("{}.jsonl", owner.target).as_str()))
+    .then_some(key))
 }
 
 fn remote_mirror_current(directory: &Path, owner: &OwnerStamp) -> bool {
@@ -1657,7 +1686,7 @@ mod tests {
         }
         write(
             &directory.join("managed-execution.json"),
-            json!({"schema":"rupu.managed_execution.v1","owner":owner}),
+            json!({"schema":"rupu.managed_execution.v1","owner":owner,"transcript_path":transcripts.join("run_assembled.jsonl")}),
         );
         write(
             &transcripts.join("run_assembled.meta.json"),
@@ -1767,5 +1796,143 @@ mod tests {
             assert_eq!(result.phase, Phase::WaitingForSettlement);
             assert!(result.receipt.is_none());
         }
+    }
+    #[test]
+    fn same_run_id_in_another_transcript_root_is_not_suppressed() {
+        for source in ["session", "execution"] {
+            let temp = tempfile::tempdir().unwrap();
+            let context = Context::activate(temp.path(), LAUNCH).unwrap();
+            let known = context.global_dir.join("transcripts");
+            let unrelated = context.global_dir.join("other-project/transcripts");
+            fs::create_dir_all(&known).unwrap();
+            fs::create_dir_all(&unrelated).unwrap();
+            let mut registration = context.begin("agent_process", "root_registration").unwrap();
+            registration
+                .record_storage_root("transcripts", &unrelated)
+                .unwrap();
+            registration.terminal("process_exited").unwrap();
+            drop(registration);
+            if source == "session" {
+                write(
+                    &context.global_dir.join("sessions/ses_one/session.json"),
+                    json!({
+                        "session_id":"ses_one", "runs":[{"run_id":"run_shared", "status":"ok",
+                        "completed_at":"2026-11-18T00:00:00Z", "transcript_path":known.join("run_shared.jsonl")}]
+                    }),
+                );
+            } else {
+                write(
+                    &context.global_dir.join("runs/run_shared/run.json"),
+                    json!({
+                        "id":"run_shared", "status":"completed", "finished_at":"2026-11-18T00:00:00Z",
+                        "transcript_dir":known
+                    }),
+                );
+            }
+            write(
+                &known.join("run_shared.meta.json"),
+                json!({"run_id":"run_shared"}),
+            );
+            let snapshot = context.fence().unwrap();
+            assert!(observe::observe(&context.global_dir, &snapshot).complete);
+            assert_eq!(
+                drive(&Cache::default(), &context, &snapshot).0.phase,
+                Phase::Complete
+            );
+            write(
+                &unrelated.join("run_shared.meta.json"),
+                json!({"run_id":"run_shared"}),
+            );
+            let single = observe::observe(&context.global_dir, &snapshot);
+            assert!(!single.complete);
+            assert!(single
+                .blockers
+                .iter()
+                .any(|b| b.reason == "ownership_not_recorded"));
+            let (paged, _) = drive(&Cache::default(), &context, &snapshot);
+            assert_eq!(paged.phase, Phase::Blocked);
+            assert!(paged
+                .observation
+                .blockers
+                .iter()
+                .any(|b| b.reason == "ownership_not_recorded"));
+        }
+    }
+
+    #[test]
+    fn inherited_transcript_root_does_not_expand_exact_agent_metadata_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        let other = context.global_dir.join("other-project/transcripts");
+        fs::create_dir_all(&other).unwrap();
+        let mut parent = context.begin("workflow_run", "run_parent").unwrap();
+        parent.record_storage_root("transcripts", &other).unwrap();
+        sidecar_agent_fixture(&parent.context(), "agent_run", "execution_returned", true);
+        parent.terminal("execution_returned").unwrap();
+        drop(parent);
+        write(
+            &other.join("run_assembled.meta.json"),
+            json!({"run_id":"run_assembled"}),
+        );
+        let snapshot = context.fence().unwrap();
+        let (result, _) = drive(&Cache::default(), &context, &snapshot);
+        assert_eq!(result.phase, Phase::Blocked);
+        assert!(result
+            .observation
+            .blockers
+            .iter()
+            .any(|b| b.reason == "ownership_not_recorded"));
+    }
+
+    #[test]
+    fn sidecar_without_exact_transcript_path_never_uses_inherited_root_guessing() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        let owner = sidecar_agent_fixture(&context, "agent_run", "execution_returned", true);
+        write(
+            &context
+                .global_dir
+                .join("runs/run_assembled/managed-execution.json"),
+            json!({"schema":"rupu.managed_execution.v1", "owner":owner}),
+        );
+        let snapshot = context.fence().unwrap();
+        let (result, _) = drive(&Cache::default(), &context, &snapshot);
+        assert_eq!(result.phase, Phase::Blocked);
+        assert!(result
+            .observation
+            .blockers
+            .iter()
+            .any(|b| b.reason == "ended_agent_execution_not_proven"));
+    }
+    #[test]
+    fn ended_round_transcript_qualifies_execution_without_guessing_metadata_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = Context::activate(temp.path(), LAUNCH).unwrap();
+        let owner = sidecar_agent_fixture(&context, "agent_run", "execution_returned", true);
+        let transcripts = context.global_dir.join("transcripts");
+        write(
+            &context
+                .global_dir
+                .join("runs/run_assembled/managed-execution.json"),
+            json!({"schema":"rupu.managed_execution.v1", "owner":owner,
+                "transcript_path":transcripts.join("lead-round-2.jsonl")}),
+        );
+        fs::remove_file(transcripts.join("run_assembled.meta.json")).unwrap();
+        let snapshot = context.fence().unwrap();
+        assert_eq!(
+            drive(&Cache::default(), &context, &snapshot).0.phase,
+            Phase::Complete
+        );
+        write(
+            &transcripts.join("run_assembled.meta.json"),
+            json!({"run_id":"run_assembled"}),
+        );
+        let (result, _) = drive(&Cache::default(), &context, &snapshot);
+        assert_eq!(result.phase, Phase::Blocked);
+        assert!(result
+            .observation
+            .blockers
+            .iter()
+            .any(|b| b.reason == "ownership_not_recorded"));
     }
 }

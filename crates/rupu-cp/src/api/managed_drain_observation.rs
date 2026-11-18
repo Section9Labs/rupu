@@ -54,14 +54,52 @@ pub(crate) struct Blocker {
     pub reason: &'static str,
 }
 
+/// Transcript identity includes its actual directory, never only a run ID.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MetadataKey {
+    device: u64,
+    inode: u64,
+    pub run_id: String,
+}
+impl MetadataKey {
+    pub fn stored_bytes(&self) -> usize {
+        16 + self.run_id.len()
+    }
+}
+pub(super) fn metadata_key(dir: &File, id: &str) -> Option<MetadataKey> {
+    use std::os::unix::fs::MetadataExt;
+    if !safe_target(id) || id.contains('/') {
+        return None;
+    }
+    let metadata = dir.metadata().ok()?;
+    Some(MetadataKey {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        run_id: id.into(),
+    })
+}
+pub(super) fn metadata_key_at(root: &Path, id: &str) -> Option<MetadataKey> {
+    metadata_key(&open_absolute(root).ok()?, id)
+}
+fn recorded_metadata_key(record: &Value, id: &str) -> Option<MetadataKey> {
+    if let Some(path) = record.get("transcript_path").and_then(Value::as_str) {
+        let path = Path::new(path);
+        if path.file_name()?.to_str()? != format!("{id}.jsonl") {
+            return None;
+        }
+        return metadata_key_at(path.parent()?, id);
+    }
+    metadata_key_at(Path::new(record.get("transcript_dir")?.as_str()?), id)
+}
+
 struct Scan<'a> {
     snapshot: &'a Snapshot,
     out: Observation,
     started: Instant,
     stopped: bool,
-    covered_runs: BTreeSet<String>,
+    covered_runs: BTreeSet<MetadataKey>,
     visited_roots: BTreeSet<(u64, u64, &'static str)>,
-    deferred_metadata: BTreeSet<String>,
+    deferred_metadata: BTreeSet<MetadataKey>,
     incremental: bool,
     terminal_owners: Vec<OwnerStamp>,
     parked_owners: Vec<OwnerStamp>,
@@ -112,7 +150,11 @@ pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
     let _ = scan.budget("inventory");
     for id in std::mem::take(&mut scan.deferred_metadata) {
         if !scan.covered_runs.contains(&id) {
-            scan.block("standalone_runs", Some(&id), "ownership_not_recorded");
+            scan.block(
+                "standalone_runs",
+                Some(&id.run_id),
+                "ownership_not_recorded",
+            );
         }
     }
     scan.out
@@ -527,7 +569,9 @@ impl Scan<'_> {
                     Err(_) => self.block(collection, Some(id), "unreadable_terminal_ownership"),
                 }
             }
-            self.covered_runs.insert(id.to_owned());
+            if let Some(key) = value.as_ref().and_then(|v| recorded_metadata_key(v, id)) {
+                self.covered_runs.insert(key);
+            }
         } else {
             let current = value.get_or_insert_with(|| serde_json::json!({"id": id}));
             if current.get("managed_owner").is_none() {
@@ -581,12 +625,16 @@ impl Scan<'_> {
                 // Assembled agents need not publish a business run record. Only
                 // their exact private terminal receipt may qualify this entry.
                 self.sidecar_agents.push(owner);
-                self.covered_runs.insert(id.to_owned());
+                if let Some(key) = recorded_metadata_key(current, id) {
+                    self.covered_runs.insert(key);
+                }
             } else if let Some(owner) = remote {
                 // Only exact child/parent private provenance can exclude this
                 // mirror. Its process IDs and backend labels are not evidence.
                 self.remote_owners.push(owner);
-                self.covered_runs.insert(id.to_owned());
+                if let Some(key) = recorded_metadata_key(current, id) {
+                    self.covered_runs.insert(key);
+                }
             } else if let Some(owner) = parked {
                 // This is only a candidate. The incremental scanner must prove
                 // the exact archived receipt and storage binding before exposing
@@ -597,9 +645,13 @@ impl Scan<'_> {
                     Some(id),
                     "parked_workflow_requires_cancellation",
                 );
-                self.covered_runs.insert(id.to_owned());
+                if let Some(key) = recorded_metadata_key(current, id) {
+                    self.covered_runs.insert(key);
+                }
             } else if self.ownership(collection, id, current, kinds) {
-                self.covered_runs.insert(id.to_owned());
+                if let Some(key) = recorded_metadata_key(current, id) {
+                    self.covered_runs.insert(key);
+                }
             }
         }
         // Incremental traversal owns descendant enumeration in its queue.
@@ -646,7 +698,9 @@ impl Scan<'_> {
                     self.out.scanned_entries += 1;
                     if terminal_session_run(run) {
                         if let Some(id) = run.get("run_id").and_then(Value::as_str) {
-                            self.covered_runs.insert(id.to_owned());
+                            if let Some(key) = recorded_metadata_key(run, id) {
+                                self.covered_runs.insert(key);
+                            }
                         }
                         continue;
                     }
@@ -663,7 +717,9 @@ impl Scan<'_> {
                         run,
                         &["session_turn", "session_compaction"],
                     ) {
-                        self.covered_runs.insert(id.to_owned());
+                        if let Some(key) = recorded_metadata_key(run, id) {
+                            self.covered_runs.insert(key);
+                        }
                     }
                 }
             }
@@ -722,15 +778,17 @@ impl Scan<'_> {
                 self.block("standalone_runs", Some(id), "record_identity_mismatch");
                 continue;
             }
-            if self.covered_runs.contains(id) {
+            let Some(key) = metadata_key(dir, id) else {
+                self.block("standalone_runs", Some(id), "invalid_transcript_identity");
                 continue;
-            }
-            // Metadata has no durable completion field. Missing/dead/reused
-            // pids cannot manufacture a terminal execution result here.
-            if value.get("managed_owner").is_none() {
-                self.deferred_metadata.insert(id.to_owned());
-            } else {
+            };
+            // An owner field is not a transcript location binding. Require
+            // exact directory coverage even when metadata names a known owner.
+            if value.get("managed_owner").is_some() {
                 self.ownership("standalone_runs", id, &value, &["agent_run"]);
+            }
+            if !self.covered_runs.contains(&key) {
+                self.deferred_metadata.insert(key);
             }
         }
     }
@@ -1070,8 +1128,8 @@ pub(super) enum Unit<'a> {
 #[cfg(unix)]
 pub(super) struct Leaf {
     pub observation: Observation,
-    pub covered_runs: BTreeSet<String>,
-    pub deferred_metadata: BTreeSet<String>,
+    pub covered_runs: BTreeSet<MetadataKey>,
+    pub deferred_metadata: BTreeSet<MetadataKey>,
     pub terminal_owners: Vec<OwnerStamp>,
     pub parked_owners: Vec<OwnerStamp>,
     pub remote_owners: Vec<OwnerStamp>,
@@ -1178,14 +1236,18 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
                                         ),
                                     }
                                 }
-                                scan.covered_runs.insert(run_id.to_owned());
+                                if let Some(key) = recorded_metadata_key(run, run_id) {
+                                    scan.covered_runs.insert(key);
+                                }
                             } else if scan.ownership(
                                 "session_turns",
                                 &format!("{id}/{run_id}"),
                                 run,
                                 &["session_turn", "session_compaction"],
                             ) {
-                                scan.covered_runs.insert(run_id.to_owned());
+                                if let Some(key) = recorded_metadata_key(run, run_id) {
+                                    scan.covered_runs.insert(key);
+                                }
                             }
                         }
                         if end < runs.len() {
@@ -1215,10 +1277,15 @@ pub(super) fn observe_unit(path: &Path, unit: Unit<'_>, snapshot: &Snapshot) -> 
                 if let Some(value) = scan.json(&dir, file, "standalone_runs") {
                     if value["run_id"].as_str() != Some(id) {
                         scan.block("standalone_runs", Some(id), "record_identity_mismatch");
-                    } else if value.get("managed_owner").is_none() {
-                        scan.deferred_metadata.insert(id.into());
                     } else {
-                        scan.ownership("standalone_runs", id, &value, &["agent_run"]);
+                        if value.get("managed_owner").is_some() {
+                            scan.ownership("standalone_runs", id, &value, &["agent_run"]);
+                        }
+                        if let Some(key) = metadata_key(&dir, id) {
+                            scan.deferred_metadata.insert(key);
+                        } else {
+                            scan.block("standalone_runs", Some(id), "invalid_transcript_identity");
+                        }
                     }
                 }
             }
@@ -1413,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    fn actual_execution_sidecar_can_classify_entry_before_run_record_exists() {
+    fn actual_execution_sidecar_classifies_entry_but_not_unbound_metadata() {
         let tmp = tempfile::tempdir().unwrap();
         let owned = owner("agent_run", "run_one");
         sidecar(tmp.path(), "runs/run_one", Some(&owned));
@@ -1423,7 +1490,11 @@ mod tests {
             json!({"run_id":"run_one", "pid":42}),
         );
         let result = observe(tmp.path(), &snapshot(&[owned]));
-        assert!(result.complete, "{:?}", result.blockers);
+        assert!(!result.complete);
+        assert!(result
+            .blockers
+            .iter()
+            .any(|b| b.reason == "ownership_not_recorded"));
         assert_eq!(result.owned.len(), 1);
     }
 
@@ -1459,7 +1530,7 @@ mod tests {
             tmp.path(),
             "runs/run_one/run.json",
             json!({
-                "id":"run_one","status":"completed","finished_at":"2026-11-18T00:00:00Z"
+                "id":"run_one","status":"completed","finished_at":"2026-11-18T00:00:00Z", "transcript_dir":tmp.path().canonicalize().unwrap().join("transcripts")
             }),
         );
         write(
