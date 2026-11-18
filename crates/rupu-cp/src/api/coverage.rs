@@ -1,3 +1,4 @@
+pub(crate) mod observation;
 use crate::{
     api::local_only::LocalOnlyQuery,
     error::{ApiError, ApiResult},
@@ -26,6 +27,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/coverage/templates", get(list_templates))
         .route("/api/coverage/templates/:name", get(get_template))
         .route("/api/coverage/:target", get(get_coverage))
+        .route("/api/coverage/:target/observation", get(observation::get))
         .route("/api/coverage/:target/catalog", get(get_catalog))
         .route("/api/coverage/:target/audit", get(get_audit))
         .route("/api/coverage/:target/runs", get(get_runs))

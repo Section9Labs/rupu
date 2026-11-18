@@ -10,6 +10,8 @@
 //! there; the CP has no working directory to find a project by) and are
 //! local-only. No response carries any part of a credential.
 
+pub(crate) mod rules;
+
 use crate::{
     api::config::require_writable_to,
     config_write::{append_scm_rule, ConfigWriteError},
@@ -26,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(rules::routes())
         .route("/api/scm/accounts", get(list_accounts))
         .route("/api/scm/rules", get(list_rules).post(bind_rule))
 }

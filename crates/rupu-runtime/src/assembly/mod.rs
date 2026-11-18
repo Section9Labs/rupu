@@ -1125,6 +1125,9 @@ impl RunAssembler {
                 read_roots: skills.as_ref().map(|s| s.read_roots()).unwrap_or_default(),
             },
             services: ToolServices {
+                active_run_cancel: spec.services.active_run_cancel.clone().filter(|_| {
+                    matches!(&spec.origin, Origin::SessionTurn { .. }) && spec.link.is_none()
+                }),
                 tool_catalog: spec.services.tool_catalog.clone(),
                 session_reads: spec.services.session_reads.clone().filter(|_| {
                     matches!(&spec.origin, Origin::SessionTurn { .. }) && spec.link.is_none()

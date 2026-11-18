@@ -106,6 +106,8 @@ pub struct Overrides {
 /// Services the site provides (they belong to the root run, not this one).
 #[derive(Default)]
 pub struct LaunchServices {
+    /// Exact session turn Stop signal; ignored for other origins and children.
+    pub active_run_cancel: Option<tokio_util::sync::CancellationToken>,
     /// Explicit trusted owner handoff for in-process children, never inferred from a Bus path.
     pub work_queue_owner: Option<rupu_tools::work_queue::WorkOwnerBinding>,
     /// Exact Agentiflow lead round supplied by its launch site.

@@ -8944,6 +8944,7 @@ async fn run_turn_inner(args: RunTurnArgs) -> anyhow::Result<()> {
             hooks: Default::default(),
             pause: Some(cancellation.token.clone()),
             services: rupu_runtime::assembly::LaunchServices {
+                active_run_cancel: Some(cancellation.token.clone()),
                 authorizer: call_authorizer,
                 session_orchestration: orchestration.enabled,
                 session_reads,

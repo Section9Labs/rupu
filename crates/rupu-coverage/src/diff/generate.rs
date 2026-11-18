@@ -279,12 +279,22 @@ pub fn list_runs(paths: &CoveragePaths) -> Result<Vec<RunListEntry>, DiffError> 
     let files = read_file_events(paths)?;
     let assertions = read_concern_assertions(paths)?;
     let findings = read_findings(paths)?;
-    let ordered = ordered_runs(&files, &assertions, &findings);
+    Ok(list_runs_records(&files, &assertions, &findings))
+}
+
+/// Contribution rows for a caller-owned captured record set. Completeness is
+/// the caller's responsibility; no disk read or additional discovery occurs.
+pub fn list_runs_records(
+    files: &[FileTouchEvent],
+    assertions: &[ConcernAssertion],
+    findings: &[FindingRecord],
+) -> Vec<RunListEntry> {
+    let ordered = ordered_runs(files, assertions, findings);
 
     let mut out = Vec::with_capacity(ordered.len());
     for run_id in ordered {
         let single: BTreeSet<String> = [run_id.clone()].into_iter().collect();
-        let c = contribution(&single, &files, &assertions, &findings);
+        let c = contribution(&single, files, assertions, findings);
 
         // Identity (model, surface) and earliest timestamp from any of the
         // run's ledger rows. Every row for a run carries the same model +
@@ -304,11 +314,11 @@ pub fn list_runs(paths: &CoveragePaths) -> Result<Vec<RunListEntry>, DiffError> 
                 });
             }
         };
-        for f in &files {
+        for f in files {
             let a = f.attribution();
             consider(&a.run_id, &a.model, a.surface, f.at());
         }
-        for a in &assertions {
+        for a in assertions {
             consider(
                 &a.declared_by.run_id,
                 &a.declared_by.model,
@@ -316,7 +326,7 @@ pub fn list_runs(paths: &CoveragePaths) -> Result<Vec<RunListEntry>, DiffError> 
                 a.declared_at,
             );
         }
-        for f in &findings {
+        for f in findings {
             consider(
                 &f.declared_by.run_id,
                 &f.declared_by.model,
@@ -338,7 +348,7 @@ pub fn list_runs(paths: &CoveragePaths) -> Result<Vec<RunListEntry>, DiffError> 
             files_touched: c.touched.len(),
         });
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
