@@ -31,6 +31,7 @@ pub mod exit;
 pub mod findings_opts;
 pub mod fleet_unit_dispatcher;
 pub mod logging;
+pub(crate) mod managed_compaction;
 pub(crate) mod managed_producer;
 pub mod netflow_sink;
 pub mod output;
