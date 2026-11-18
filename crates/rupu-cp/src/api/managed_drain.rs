@@ -177,6 +177,7 @@ fn view(context: &Context, inventory: Snapshot, cache: &Cache) -> DrainView {
         && qualified.phase == Phase::Complete
         && observation.complete
         && observation.blockers.is_empty()
+        && observation.owned.is_empty()
         && qualified.receipt.is_some();
     let mut actions: Vec<IntentAction> = inventory
         .entries
