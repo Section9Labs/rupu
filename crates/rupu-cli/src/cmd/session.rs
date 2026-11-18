@@ -10275,6 +10275,12 @@ mod tests {
         .unwrap();
         let mut session = test_session_record();
         session.runs.clear();
+        // This fixture starts with one pending turn and no completed history.
+        // Persistence intentionally never lowers recorded cumulative counters.
+        session.total_turns = 0;
+        session.total_tokens_in = 0;
+        session.total_tokens_out = 0;
+        session.total_tokens_cached = 0;
         session.transcripts_dir = root.path().join("transcripts");
         session.status = SessionStatus::Idle;
         session.worker_pid = None;
