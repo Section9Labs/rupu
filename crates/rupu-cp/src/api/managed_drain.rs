@@ -420,19 +420,13 @@ async fn stop(
     let cache = state.managed_drain_scan.clone();
     let complete_producers = uncovered_producers(&state).is_empty();
     super::runs::blocking(move || {
-        context.with_fenced_revision(body.expected_revision, |snapshot| {
-            // The cross-process journal lock is held here. Only inspect the
-            // already-qualified cache; advancing it would reopen the journal
-            // while holding its lease and could deadlock or lose the proof.
-            if !stop_inventory_ready(snapshot, complete_producers)
-                || cache.completed_receipt(&context, snapshot).is_none()
-            {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                    "managed work has not been completely and authoritatively observed as drained"));
-            }
-            shutdown.cancel();
-            Ok(())
-        }).map_err(io_error)?;
+        request_shutdown(
+            &context,
+            body.expected_revision,
+            &cache,
+            complete_producers,
+            &shutdown,
+        )?;
         Ok(Json(StopResponse {
             shutdown_requested: true,
             scope: "recorded_local_managed_work",
@@ -440,7 +434,33 @@ async fn stop(
             launch_id: context.launch_id,
             generation: context.generation,
         }))
-    }).await
+    })
+    .await
+}
+
+fn request_shutdown(
+    context: &Context,
+    expected_revision: u64,
+    cache: &Cache,
+    complete_producers: bool,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> ApiResult<()> {
+    context
+        .with_fenced_revision(expected_revision, |snapshot| {
+            // No nested journal acquisition: a completed receipt is a pure cache
+            // read bound to this exact fenced revision and invalidation generation.
+            if !stop_inventory_ready(snapshot, complete_producers)
+                || cache.completed_receipt(context, snapshot).is_none()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "managed work has not been completely and authoritatively observed as drained",
+                ));
+            }
+            shutdown.cancel();
+            Ok(())
+        })
+        .map_err(io_error)
 }
 
 #[derive(Serialize)]
@@ -905,6 +925,34 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn only_current_complete_qualification_requests_process_shutdown() {
+        let (_temp, _state, context) = fixture();
+        let cache = Cache::default();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let snapshot = context.fence().unwrap();
+        assert!(request_shutdown(&context, snapshot.revision, &cache, true, &shutdown).is_err());
+        assert!(!shutdown.is_cancelled());
+        for _ in 0..100 {
+            let review = view(&context, snapshot.clone(), &cache, Vec::new());
+            if review.safe_to_stop {
+                break;
+            }
+        }
+        assert!(cache.completed_receipt(&context, &snapshot).is_some());
+        assert!(
+            request_shutdown(&context, snapshot.revision + 1, &cache, true, &shutdown).is_err()
+        );
+        assert!(request_shutdown(&context, snapshot.revision, &cache, false, &shutdown).is_err());
+        assert!(!shutdown.is_cancelled());
+        request_shutdown(&context, snapshot.revision, &cache, true, &shutdown).unwrap();
+        assert!(shutdown.is_cancelled());
+        let another = tokio_util::sync::CancellationToken::new();
+        cache.invalidate();
+        assert!(request_shutdown(&context, snapshot.revision, &cache, true, &another).is_err());
+        assert!(!another.is_cancelled());
     }
 
     #[tokio::test]
