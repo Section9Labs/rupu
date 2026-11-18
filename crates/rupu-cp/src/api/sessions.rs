@@ -3101,7 +3101,7 @@ mod settings_tests {
         let store = rupu_workspace::CustomerStore::new(&global);
         for (slug, path, kind) in [
             ("project-owner", &project, "anthropic"),
-            ("launch-owner", &launch, "openai-codex"),
+            ("launch-owner", &launch, "openai_codex"),
         ] {
             store
                 .create(
