@@ -185,7 +185,39 @@ impl ProjectNotesStore {
     pub fn create(&self, request: CreateNote) -> Result<NoteRecord, NotesError> {
         self.create_with_source(request, NoteSource::Authored)
     }
+    pub fn preview_import(&self, relative_path: &str) -> Result<ImportPreview, NotesError> {
+        // Reuse source validation and the exact no-follow import reader. Loading
+        // only validates the existing note owner's manifest; it writes nothing.
+        source_valid(&NoteSource::Imported {
+            path: relative_path.into(),
+            sha256: "0".repeat(64),
+        })?;
+        self.load()?;
+        let bytes = self
+            .project
+            .read_import(Path::new(relative_path), MAX_NOTE_BYTES)?;
+        let sha256 = hash(&bytes);
+        let text =
+            String::from_utf8(bytes).map_err(|_| invalid("imported note must be UTF-8 text"))?;
+        content(&text)?;
+        self.project.current()?;
+        self.global.current()?;
+        Ok(ImportPreview {
+            project_id: self.project_id.clone(),
+            project_binding: self.binding.clone(),
+            relative_path: relative_path.into(),
+            content_bytes: text.len(),
+            content: text,
+            sha256,
+        })
+    }
     pub fn import(&self, request: ImportNote) -> Result<NoteRecord, NotesError> {
+        if !digest(&request.expected_project_binding)
+            || request.expected_project_binding != self.binding
+        {
+            return Err(NotesError::OwnerChanged);
+        }
+
         id(&request.note_id)?;
         title(&request.title)?;
         if !digest(&request.expected_sha256) {
@@ -628,5 +660,72 @@ fn next(offset: usize, count: usize, total: usize) -> Option<usize> {
         Some(offset + count)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod ownership_race_tests {
+    use super::*;
+    use std::fs;
+
+    // A deterministic replacement during the actual mutation's apply phase,
+    // without adding any production I/O hooks or timing-dependent sleeps.
+    #[test]
+    fn replaced_child_directory_cannot_report_saved_success() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let project = root.path().join("project");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&project).unwrap();
+        let store = ProjectNotesStore::new(&home, "ws_one", &project).unwrap();
+        let original = store
+            .create(CreateNote {
+                note_id: "n1".into(),
+                title: "One".into(),
+                content: "before".into(),
+            })
+            .unwrap();
+        let directory = home.join("project-notes/ws_one");
+        let previous = home.join("project-notes/previous");
+        let result = store.mutate(|state| {
+            let n = &mut state.notes.get_mut("n1").unwrap()[0].record;
+            n.content = "after".into();
+            n.sha256 = hash(n.content.as_bytes());
+            fs::rename(&directory, &previous).unwrap();
+            fs::create_dir(&directory).unwrap();
+            Ok((n.clone(), true))
+        });
+        assert!(matches!(result, Err(NotesError::OwnerChanged)));
+        let retained: Manifest =
+            serde_json::from_slice(&fs::read(previous.join("notes.json")).unwrap()).unwrap();
+        assert_eq!(retained.notes["n1"][0].record, original);
+        assert!(!directory.join("notes.json").exists());
+    }
+    #[test]
+    fn replaced_lock_cannot_report_saved_success() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let project = root.path().join("project");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&project).unwrap();
+        let store = ProjectNotesStore::new(&home, "ws_one", &project).unwrap();
+        let original = store
+            .create(CreateNote {
+                note_id: "n1".into(),
+                title: "One".into(),
+                content: "before".into(),
+            })
+            .unwrap();
+        let lock = home.join("project-notes/ws_one/.lock");
+        let result = store.mutate(|state| {
+            let n = &mut state.notes.get_mut("n1").unwrap()[0].record;
+            n.content = "after".into();
+            n.sha256 = hash(n.content.as_bytes());
+            fs::rename(&lock, lock.with_extension("old")).unwrap();
+            fs::File::create(&lock).unwrap();
+            Ok((n.clone(), true))
+        });
+        assert!(matches!(result, Err(NotesError::OwnerChanged)));
+        assert_eq!(store.read("n1", None).unwrap(), original);
     }
 }
