@@ -901,3 +901,76 @@ fn project_note_readers_require_current_creation_or_deliberate_exact_selection()
     }
     assert!(selected_session_reads(Some(99), reviewed.tools.as_deref(), &reviewed).is_empty());
 }
+
+#[tokio::test]
+async fn initial_notes_freeze_before_session_publication_and_reject_changed_owner_or_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global = tmp.path().join("global");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&global).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        global.join("config.toml"),
+        "default_provider = 'openai'\ndefault_model = 'fixture'\n",
+    )
+    .unwrap();
+    let ws = rupu_workspace::register(
+        &rupu_workspace::WorkspaceStore {
+            root: global.join("workspaces"),
+        },
+        &project,
+    )
+    .unwrap();
+    let store = rupu_project_notes::ProjectNotesStore::new(&global, &ws.id, &project).unwrap();
+    store
+        .create(rupu_project_notes::CreateNote {
+            note_id: "note_first".into(),
+            title: "Scope".into(),
+            content: "Frozen first context".into(),
+        })
+        .unwrap();
+    let refs = json!({"project_id":ws.id,"notes":[{"note_id":"note_first","expected_revision":1}]})
+        .to_string();
+    let selected = args(&[
+        "--workspace-id",
+        &ws.id,
+        "--skill-preset",
+        "none",
+        "--project-notes",
+        &refs,
+    ]);
+    let (session, turn) = prepare_start(&selected, global.clone(), project.clone())
+        .await
+        .unwrap();
+    let frozen = prepare_project_notes(&global, &session, selected.project_notes.as_ref())
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.prompt, "inspect this project");
+    assert_eq!(frozen.notes[0].content, "Frozen first context");
+    assert!(!session_record_path(&global, SessionScope::Active, &session.session_id).exists());
+    assert!(session.runs.is_empty());
+    assert!(session.worker_pid.is_none());
+    store
+        .update(
+            "note_first",
+            rupu_project_notes::UpdateNote {
+                expected_revision: 1,
+                title: "New scope".into(),
+                content: "Later context".into(),
+            },
+        )
+        .unwrap();
+    validate_frozen_project_notes(&global, &session, &frozen).unwrap();
+    // The actual start boundary fails before publishing any session or worker.
+    assert!(start_in(selected, global.clone(), project.clone())
+        .await
+        .is_err());
+    assert!(
+        rupu_runtime::sessions::load_sessions_in_scope(&global, SessionScope::Active)
+            .unwrap()
+            .is_empty()
+    );
+    let mut wrong = session;
+    wrong.workspace_id = "ws_foreign".into();
+    assert!(validate_frozen_project_notes(&global, &wrong, &frozen).is_err());
+}

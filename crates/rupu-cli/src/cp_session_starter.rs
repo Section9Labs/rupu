@@ -34,6 +34,18 @@ pub(crate) fn session_start_argv(
         )
         .map_err(|e| e.to_string())?;
     }
+    if let Some(notes) = &req.project_notes {
+        notes.validate().map_err(|e| e.to_string())?;
+        if req.idle
+            || req.agent != rupu_agent::builtin::SESSION_AGENT_NAME
+            || req.workspace_id.as_deref() != Some(notes.project_id.as_str())
+        {
+            return Err(
+                "initial project notes require a prompted builtin session in the exact project"
+                    .into(),
+            );
+        }
+    }
     if req.idle && (req.prompt.is_some() || req.target.is_some()) {
         return Err("idle session creation cannot include a prompt or target".into());
     }
@@ -54,6 +66,7 @@ pub(crate) fn session_start_argv(
         .transpose()
         .map_err(|e| e.to_string())?;
     Ok(RunArgv::SessionStart(SessionStart {
+        project_notes: req.project_notes.clone(),
         tool_ceiling: req.tool_ceiling.clone(),
         mcp_tools: req.mcp_tools.clone(),
         mcp_catalog_revision: req.mcp_catalog_revision.clone(),
@@ -122,6 +135,10 @@ impl SessionStarter for SubprocessSessionStarter {
     fn supports_session_scoped_reads(&self) -> bool {
         true
     }
+    fn supports_initial_project_notes(&self) -> bool {
+        true
+    }
+
     fn supports_session_project_note_reads(&self) -> bool {
         true
     }
@@ -282,7 +299,7 @@ impl SubprocessSessionStarter {
             let msg = crate::cp_session_sender::cli_failure(&out.stderr, "session start failed");
             // Exit 1 is the command refusing the request (a skill that
             // doesn't resolve, an unknown agent): the caller's to fix.
-            return Err(if exact_start {
+            return Err(if exact_start || req.project_notes.is_some() {
                 // The child may have persisted a session before failing. No safe
                 // rejection/automatic retry claim follows a started process.
                 SessionStartError::Spawn(msg)
@@ -313,6 +330,7 @@ mod tests {
         wd: Option<&str>,
     ) -> SessionStartRequest {
         SessionStartRequest {
+            project_notes: None,
             tool_ceiling: None,
             mcp_tools: None,
             mcp_catalog_revision: None,
@@ -331,6 +349,31 @@ mod tests {
             skills: Vec::new(),
             preload_skills: Vec::new(),
         }
+    }
+
+    #[test]
+    fn initial_note_refs_roundtrip_and_refuse_idle_or_foreign_project() {
+        let mut r = req(None, Some("review"), None, None);
+        r.agent = "rupu-session".into();
+        r.workspace_id = Some("ws_selected".into());
+        r.project_notes = Some(rupu_runtime::session_notes::ProjectNotesInput {
+            project_id: "ws_selected".into(),
+            notes: vec![rupu_runtime::session_notes::ProjectNoteRef {
+                note_id: "note_one".into(),
+                expected_revision: 3,
+            }],
+        });
+        let rupu_runtime::argv::RunArgv::SessionStart(start) =
+            session_start_argv(&r, None).unwrap()
+        else {
+            panic!("start")
+        };
+        assert_eq!(start.project_notes, r.project_notes);
+        r.idle = true;
+        assert!(session_start_argv(&r, None).is_err());
+        r.idle = false;
+        r.workspace_id = Some("ws_other".into());
+        assert!(session_start_argv(&r, None).is_err());
     }
 
     fn argv(r: &SessionStartRequest, clone_dir: Option<&str>) -> Vec<String> {
@@ -586,6 +629,7 @@ mod exact_conversation_tests {
             project_revision: "b".repeat(64),
         };
         let req = SessionStartRequest {
+            project_notes: None,
             effort: None,
             agent: "analyst".into(),
             provider: None,
