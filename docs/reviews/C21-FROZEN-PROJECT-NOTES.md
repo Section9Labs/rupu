@@ -27,3 +27,5 @@ Historical snapshots do not reread or depend on the current note store. Reversib
 ## Verification boundary
 
 Authored tests cover strict references, source and escaped input bounds, serde/event/replay round trips, foreign/duplicate/altered replay, queue version preservation, a later edit retaining accepted bytes, stale selections, project reassignment, argv quoting, and unsupported local/remote refusal before sender invocation. Root runs compilation and tests after integrating the original lane commits. This lane performs no builds, service launches, provider calls, credential access, GUI interaction, publication or release. Native and real cross-session model-use acceptance remain open; this is not J04 closure.
+
+A scripted capturing-provider integration test in `rupu-agent/tests/it/project_notes.rs` exercises the real runner: it asserts one exact supplied-context block, the unchanged operator UserMessage, one matching prepared event, replay parity, and zero provider requests for foreign run/project or over-budget input. This is authored local test coverage, not an executed result until central verification.

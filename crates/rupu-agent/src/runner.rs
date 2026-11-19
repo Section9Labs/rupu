@@ -6835,6 +6835,7 @@ mod pause_tests {
             AgentRunOpts {
                 system_prompt: "test".into(),
                 prompt: crate::UserTurn {
+                    project_notes: None,
                     message: user_message.into(),
                     initial_messages,
                     seed_source: None,

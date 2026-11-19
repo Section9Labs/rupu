@@ -27,6 +27,7 @@ mod owned_catalog;
 mod permission_policy;
 mod permission_resolution;
 mod prompt_pty;
+mod project_notes;
 mod runner_aborts;
 mod runner_basic;
 mod runner_model_limits;
