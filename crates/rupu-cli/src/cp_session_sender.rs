@@ -36,6 +36,7 @@ fn parse_run_id(stdout: &str) -> Option<String> {
 /// The `rupu session send --detach` for `req`.
 fn session_send_argv(req: &SendMessageRequest) -> RunArgv {
     RunArgv::SessionSend(SessionSend {
+        project_notes: req.project_notes.clone(),
         session_id: req.session_id.clone(),
         prompt: req.prompt.clone(),
         detach: true,
@@ -59,6 +60,10 @@ pub(crate) fn cli_failure(stderr: &[u8], fallback: &str) -> String {
 
 #[async_trait::async_trait]
 impl SessionSender for SubprocessSessionSender {
+    fn supports_project_notes(&self) -> bool {
+        true
+    }
+
     fn supports_managed_admission(&self) -> bool {
         true
     }
@@ -148,6 +153,7 @@ pub(crate) mod tests {
 
     fn send_req(prompt: Option<&str>, skills: &[&str]) -> SendMessageRequest {
         SendMessageRequest {
+            project_notes: None,
             session_id: "ses_1".into(),
             prompt: prompt.map(Into::into),
             skills: skills.iter().map(|s| s.to_string()).collect(),
@@ -168,6 +174,26 @@ pub(crate) mod tests {
             argv(&send_req(Some("hi"), &["pdf"])),
             ["session", "send", "--detach", "--skill", "pdf", "--", "ses_1", "hi"]
         );
+    }
+
+    #[test]
+    fn project_note_selection_is_one_argument_before_the_separator() {
+        let mut request = send_req(Some("review"), &[]);
+        request.project_notes = Some(rupu_runtime::session_notes::ProjectNotesInput {
+            project_id: "ws_one".into(),
+            notes: vec![rupu_runtime::session_notes::ProjectNoteRef {
+                note_id: "note_one".into(),
+                expected_revision: 3,
+            }],
+        });
+        let args = argv(&request);
+        assert_eq!(args[3], "--project-notes");
+        assert_eq!(
+            serde_json::from_str::<rupu_runtime::session_notes::ProjectNotesInput>(&args[4])
+                .unwrap(),
+            request.project_notes.unwrap()
+        );
+        assert_eq!(args[5], "--");
     }
 
     #[test]

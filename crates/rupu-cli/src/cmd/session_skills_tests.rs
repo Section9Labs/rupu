@@ -77,6 +77,7 @@ async fn turn(global: &Path, session_id: &str, run_id: &str, script: &str) -> Ve
         global,
         script,
         run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: session_id.into(),
             run_id: run_id.into(),
             prompt: format!("prompt for {run_id}"),
@@ -457,6 +458,7 @@ async fn a_record_from_a_newer_rupu_is_refused() {
         &global,
         ACK,
         run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_newer_1".into(),
             prompt: "hi".into(),
@@ -470,6 +472,7 @@ async fn a_record_from_a_newer_rupu_is_refused() {
         &global,
         ACK,
         send(SendArgs {
+            project_notes: None,
             approval_channel: false,
             session_id: record.session_id.clone(),
             prompt: Some("hi".into()),
@@ -515,6 +518,7 @@ async fn a_turn_whose_assembly_fails_keeps_the_loaded_skills() {
         &global,
         ACK,
         run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_assembly_2".into(),
             prompt: "again".into(),
@@ -590,6 +594,7 @@ async fn an_unreadable_skills_directory_fails_the_turn_with_a_transcript() {
         &global,
         ACK,
         run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_unreadable_1".into(),
             prompt: "hi".into(),
@@ -634,6 +639,7 @@ async fn operator_turn(
         global,
         ACK,
         run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: session_id.into(),
             run_id: run_id.into(),
             prompt: prompt.into(),
@@ -795,6 +801,7 @@ async fn send_skill_typo_is_refused_before_enqueue() {
         &global,
         ACK,
         send(SendArgs {
+            project_notes: None,
             approval_channel: false,
             session_id: record.session_id.clone(),
             prompt: Some("hi".into()),
@@ -1067,6 +1074,7 @@ async fn send_skill_queues_the_resolved_skills_for_the_worker() {
         &global,
         ACK,
         send(SendArgs {
+            project_notes: None,
             approval_channel: false,
             session_id: record.session_id.clone(),
             prompt: None,
@@ -1359,6 +1367,7 @@ fn reattach_blocks(global: &Path, session_id: &str) -> Vec<String> {
 
 fn compact_request(record: &SessionRecord, run_id: &str) -> SessionTurnRequest {
     SessionTurnRequest {
+        project_notes: None,
         managed_ownership_recorded: false,
         managed_owner: None,
         version: SessionTurnRequest::VERSION,

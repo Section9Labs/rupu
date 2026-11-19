@@ -72,3 +72,6 @@ pub mod strict_approval;
 /// Local exact installed definition and independent execution project binding.
 #[cfg(unix)]
 pub mod exact_agent;
+
+/// Frozen, explicitly selected next-turn project context.
+pub mod session_notes;

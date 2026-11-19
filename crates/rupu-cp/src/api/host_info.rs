@@ -97,6 +97,9 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
         // Shared host features apply to both HTTP and the SSH helper.
         features: {
             let mut features = crate::node::protocol::host_features();
+            if s.session_sender.as_ref().is_some_and(|sender| sender.supports_project_notes()) {
+                features.push(rupu_runtime::session_notes::FEATURE.to_owned());
+            }
             if s.managed_runtime.is_some() {
                 features.push(crate::managed_runtime::FEATURE.to_string());
             }

@@ -21,6 +21,7 @@ default = ["pdf"]
 pdf = ["rupu-findings-report/pdf", "rupu-cp/pdf"]
 
 [dependencies]
+rupu-project-notes = { path = "../rupu-project-notes" }
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true

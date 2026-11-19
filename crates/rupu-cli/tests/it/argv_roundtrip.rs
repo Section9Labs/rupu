@@ -434,6 +434,7 @@ fn sessions() -> Vec<RunArgv> {
         for detach in [false, true] {
             for skills in &skill_sets {
                 out.push(RunArgv::SessionSend(SessionSend {
+                    project_notes: None,
                     session_id: "ses_01X".into(),
                     prompt: Some(prompt.to_string()),
                     detach,
@@ -444,12 +445,26 @@ fn sessions() -> Vec<RunArgv> {
     }
     for skills in &skill_sets[1..] {
         out.push(RunArgv::SessionSend(SessionSend {
+            project_notes: None,
             session_id: "ses_01X".into(),
             prompt: None,
             detach: true,
             skills: skills.clone(),
         }));
     }
+    out.push(RunArgv::SessionSend(SessionSend {
+        session_id: "ses_01X".into(),
+        prompt: Some("--quoted prompt".into()),
+        detach: true,
+        skills: vec![],
+        project_notes: Some(rupu_runtime::session_notes::ProjectNotesInput {
+            project_id: "ws_one".into(),
+            notes: vec![rupu_runtime::session_notes::ProjectNoteRef {
+                note_id: "note_one".into(),
+                expected_revision: 7,
+            }],
+        }),
+    }));
     out.push(RunArgv::SessionWorker(SessionWorker {
         approval_channel: false,
         session_id: "ses_01X".into(),
@@ -667,6 +682,7 @@ fn back(cli: Cli) -> RunArgv {
                 })
             }
             cmd::session::Action::Send(s) => RunArgv::SessionSend(SessionSend {
+                project_notes: s.project_notes,
                 session_id: s.session_id,
                 prompt: s.prompt,
                 detach: s.detach,

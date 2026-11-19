@@ -368,6 +368,7 @@ pub struct SessionStart {
 /// `rupu session send <session_id> [prompt] …`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSend {
+    pub project_notes: Option<crate::session_notes::ProjectNotesInput>,
     pub session_id: String,
     /// `None` only when the turn invokes `skills`.
     pub prompt: Option<String>,
@@ -714,6 +715,12 @@ impl RunArgv {
                 }
                 for skill in &s.skills {
                     a.flag_value("--skill", skill);
+                }
+                if let Some(notes) = &s.project_notes {
+                    a.flag_value(
+                        "--project-notes",
+                        &serde_json::to_string(notes).expect("note references serialize"),
+                    );
                 }
                 // The prompt is positional: `--` keeps one starting with `-`
                 // from being read as a flag.
@@ -1146,6 +1153,7 @@ mod tests {
     #[test]
     fn a_session_send_prompt_follows_the_separator() {
         let send = RunArgv::SessionSend(SessionSend {
+            project_notes: None,
             session_id: "ses_1".into(),
             prompt: Some("--help me".into()),
             detach: true,
@@ -1161,6 +1169,7 @@ mod tests {
     fn session_skills_render_as_repeated_flags_before_the_separator() {
         let send = |prompt: Option<&str>| {
             RunArgv::SessionSend(SessionSend {
+                project_notes: None,
                 session_id: "ses_1".into(),
                 prompt: prompt.map(str::to_owned),
                 detach: true,
@@ -1318,6 +1327,7 @@ mod tests {
             RunArgv::Agent(nasty),
             RunArgv::Workflow(wf),
             RunArgv::SessionSend(SessionSend {
+                project_notes: None,
                 session_id: "ses_1".into(),
                 prompt: Some("-x 'y'".into()),
                 detach: true,

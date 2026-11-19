@@ -1246,6 +1246,8 @@ async fn get_session_runs(
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(crate) struct SendBody {
     #[serde(default)]
+    project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     skills: Vec<String>,
@@ -1276,7 +1278,11 @@ impl SendBody {
             let refusal = rupu_skills::RunSkillsError::Wildcard(entry.clone());
             return Err(ApiError::bad_request(format!("skills: {refusal}")));
         }
+        if let Some(notes) = &self.project_notes {
+            notes.validate().map_err(ApiError::bad_request)?;
+        }
         Ok(crate::session_sender::SendMessageRequest {
+            project_notes: self.project_notes,
             session_id: id,
             prompt,
             skills: self.skills,
@@ -1318,6 +1324,11 @@ async fn send_session(
     let host = q.host.as_deref().unwrap_or("local").to_string();
 
     if host != "local" {
+        if req.project_notes.is_some() {
+            return Err(ApiError::not_available(
+                "Project-note inputs are available only on a local session connection.",
+            ));
+        }
         let conn = crate::api::runs::resolve_host(&s, &host)?;
         let run_id = conn.send_session_turn(req).await.map_err(|e| {
             crate::api::runs::host_session_request_error(e, |other| {
@@ -1335,6 +1346,11 @@ async fn send_session(
         .as_ref()
         .ok_or_else(|| ApiError::not_available("sending requires `rupu cp serve`"))?;
 
+    if req.project_notes.is_some() && !sender.supports_project_notes() {
+        return Err(ApiError::not_available(
+            "This session sender does not support project-note inputs.",
+        ));
+    }
     // Best-effort pre-check: 404 for a missing session, 409 for a stopped one.
     let active_dir = s.global_dir.join("sessions").join(&id);
     let archive_dir = s.global_dir.join("sessions-archive").join(&id);
@@ -2508,6 +2524,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: Some("hi".into()),
                 skills: Vec::new(),
             }),
@@ -2534,6 +2551,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: Some("hi".into()),
                 skills: Vec::new(),
             }),
@@ -2561,6 +2579,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: Some("   ".into()),
                 skills: Vec::new(),
             }),
@@ -2598,6 +2617,51 @@ pub(crate) mod tests {
         .await;
         let captured = mock.last.lock().unwrap().clone();
         (out, captured)
+    }
+
+    #[tokio::test]
+    async fn project_notes_refuse_unsupported_sender_without_submission() {
+        let (result, sent) = send_json(serde_json::json!({"prompt":"Review", "project_notes": {
+            "project_id":"ws_one", "notes":[{"note_id":"note_one","expected_revision":1}]
+        }}))
+        .await;
+        assert_eq!(
+            result.unwrap_err().0,
+            axum::http::StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(sent.is_none());
+        let (result, sent) = send_json(serde_json::json!({"prompt":"Review", "project_notes": {
+            "project_id":"ws_one", "notes":[{"note_id":"note_one","expected_revision":0}]
+        }}))
+        .await;
+        assert_eq!(result.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(sent.is_none());
+    }
+
+    #[tokio::test]
+    async fn project_notes_refuse_remote_before_resolving_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new(
+            tmp.path().to_path_buf(),
+            rupu_config::PricingConfig::default(),
+        );
+        let body = serde_json::from_value(serde_json::json!({"prompt":"Review", "project_notes": {
+            "project_id":"ws_one", "notes":[{"note_id":"note_one","expected_revision":1}]
+        }}))
+        .unwrap();
+        let result = send_session(
+            State(state),
+            Path("ses_one".into()),
+            Query(SendQuery {
+                host: Some("remote_missing".into()),
+            }),
+            Json(body),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().0,
+            axum::http::StatusCode::NOT_IMPLEMENTED
+        );
     }
 
     #[tokio::test]
@@ -2699,6 +2763,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: None,
                 skills: vec!["pdff".into()],
             }),

@@ -914,6 +914,16 @@ pub fn record_unstarted_run(
                 content: content.to_string(),
             })?;
         }
+        if let Some(notes) = &run.prompt.project_notes {
+            notes
+                .validate_for(run.run_id, run.workspace_id)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            writer.write(
+                &notes
+                    .event()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            )?;
+        }
         let turn_idx = run.prompt.turn_index_offset;
         writer.write(&Event::TurnStart { turn_idx })?;
         let e_str = failure.to_string();
@@ -1527,6 +1537,8 @@ pub(crate) fn call_sign_line(codename: &str) -> Option<String> {
 /// What the run is asked: the user turn, and the conversation it continues.
 #[derive(Debug, Clone, Default)]
 pub struct UserTurn {
+    /// Frozen operator-selected project context, separate from the visible prompt.
+    pub project_notes: Option<crate::project_notes::PreparedProjectNotes>,
     /// The user message. EMPTY means "seed-only": `initial_messages` is a
     /// complete, ready-to-send conversation and nothing is appended (unless
     /// `continue_prompt` is set).
@@ -2354,6 +2366,17 @@ async fn run_agent_inner(
         writer.write(&Event::UserMessage {
             content: content.to_string(),
         })?;
+    }
+    if let Some(notes) = &opts.prompt.project_notes {
+        notes
+            .validate_for(&opts.id.run_id, &opts.tool_context.workspace.id)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        push_user_turn(messages, &notes.input);
+        writer.write(
+            &notes
+                .event()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        )?;
     }
     writer.flush()?;
     let mut turn_idx: u32 = opts.prompt.turn_index_offset;

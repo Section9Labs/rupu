@@ -251,6 +251,9 @@ pub struct ListArgs {
 
 #[derive(ClapArgs, Debug, Clone)]
 pub struct SendArgs {
+    /// Exact project-note revisions to prepare for this existing local session.
+    #[arg(long, value_name = "JSON", value_parser = parse_project_notes)]
+    pub project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
     /// Private authenticated CP handoff; not an operator/model option.
     #[arg(long, hide = true)]
     pub approval_channel: bool,
@@ -299,6 +302,8 @@ pub struct PruneArgs {
 
 #[derive(ClapArgs, Debug, Clone)]
 pub struct RunTurnArgs {
+    #[arg(skip)]
+    pub project_notes: Option<rupu_project_notes::FrozenNotes>,
     #[arg(long)]
     pub session_id: String,
     #[arg(long)]
@@ -354,6 +359,8 @@ enum AttachControl {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionTurnRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_notes: Option<rupu_project_notes::FrozenNotes>,
     #[serde(default)]
     managed_ownership_recorded: bool,
     /// Ownership is attached to this turn, never inferred from its warm worker.
@@ -379,13 +386,15 @@ struct SessionTurnRequest {
 impl SessionTurnRequest {
     /// The newest request version this rupu runs. A request is queued at
     /// [`Self::written_version`].
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
 
-    /// 2 for a request that invokes skills, which a worker that predates
-    /// them would run without; else 1, so such a worker still runs it.
+    /// Preserve legacy requests; a frozen project-note input needs version 6
+    /// so an older worker refuses it instead of silently dropping context.
     fn written_version(&self) -> u32 {
-        if self.managed_ownership_recorded || self.managed_owner.is_some() {
-            Self::VERSION
+        if self.project_notes.is_some() {
+            6
+        } else if self.managed_ownership_recorded || self.managed_owner.is_some() {
+            5
         } else if self.operator_skills.is_empty() {
             1
         } else {
@@ -396,6 +405,7 @@ impl SessionTurnRequest {
     /// The turn the worker runs for this request.
     fn turn_args(&self, session_id: &str) -> RunTurnArgs {
         RunTurnArgs {
+            project_notes: self.project_notes.clone(),
             session_id: session_id.to_owned(),
             run_id: self.run_id.clone(),
             prompt: self.prompt.clone(),
@@ -1923,6 +1933,82 @@ async fn prepare_start_with_approval(
     Ok((session, first_turn))
 }
 
+fn parse_project_notes(
+    text: &str,
+) -> Result<rupu_runtime::session_notes::ProjectNotesInput, String> {
+    if text.len() > 4096 {
+        return Err("Project-note selection is too large".into());
+    }
+    let input: rupu_runtime::session_notes::ProjectNotesInput =
+        serde_json::from_str(text).map_err(|_| "Invalid project-note selection".to_string())?;
+    input.validate()?;
+    Ok(input)
+}
+
+fn project_notes_store(
+    global: &Path,
+    session: &SessionRecord,
+) -> anyhow::Result<rupu_project_notes::ProjectNotesStore> {
+    let workspace = rupu_workspace::WorkspaceStore {
+        root: global.join("workspaces"),
+    }
+    .load(&session.workspace_id)?
+    .ok_or_else(|| anyhow::anyhow!("The session's project is unavailable"))?;
+    anyhow::ensure!(
+        workspace.id == session.workspace_id,
+        "Project registry identity changed"
+    );
+    let path = Path::new(&workspace.path).canonicalize()?;
+    anyhow::ensure!(
+        path == session.workspace_path.canonicalize()?,
+        "The session's project path changed"
+    );
+    Ok(rupu_project_notes::ProjectNotesStore::new(
+        global,
+        &workspace.id,
+        &path,
+    )?)
+}
+
+fn prepare_project_notes(
+    global: &Path,
+    session: &SessionRecord,
+    input: Option<&rupu_runtime::session_notes::ProjectNotesInput>,
+) -> anyhow::Result<Option<rupu_project_notes::FrozenNotes>> {
+    input
+        .map(|input| {
+            anyhow::ensure!(
+                input.project_id == session.workspace_id,
+                "The session's project changed. Review selected notes before sending."
+            );
+            let frozen = input
+                .freeze(&project_notes_store(global, session)?)
+                .map_err(anyhow::Error::msg)?;
+            // Also bound the escaped model input before worker admission, not merely
+            // the source bodies. This check creates no provider or run.
+            rupu_agent::project_notes::PreparedProjectNotes::new(
+                &session.session_id,
+                "run_preflight",
+                frozen.clone(),
+            )
+            .map_err(anyhow::Error::msg)?;
+            Ok(frozen)
+        })
+        .transpose()
+}
+
+fn validate_frozen_project_notes(
+    global: &Path,
+    session: &SessionRecord,
+    frozen: &rupu_project_notes::FrozenNotes,
+) -> anyhow::Result<()> {
+    frozen.validate()?;
+    let store = project_notes_store(global, session)?;
+    anyhow::ensure!(frozen.project_id == session.workspace_id && frozen.project_binding == store.project_binding(),
+        "The session's project changed after its notes were prepared. Review the turn before sending again.");
+    Ok(())
+}
+
 async fn send(args: SendArgs) -> anyhow::Result<()> {
     #[cfg(unix)]
     if args.approval_channel {
@@ -1958,11 +2044,12 @@ async fn send(args: SendArgs) -> anyhow::Result<()> {
             operator_skills.push(f);
         }
     }
-    launch_turn(
+    launch_turn_with_notes(
         &global,
         &session.session_id,
         turn.prompt,
         operator_skills,
+        args.project_notes,
         args.detach,
         args.view,
     )
@@ -1991,7 +2078,34 @@ async fn launch_turn(
     detach: bool,
     view: Option<LiveViewMode>,
 ) -> anyhow::Result<()> {
-    let run_id = enqueue_turn_request(global, session_id, prompt, operator_skills)?;
+    launch_turn_with_notes(
+        global,
+        session_id,
+        prompt,
+        operator_skills,
+        None,
+        detach,
+        view,
+    )
+    .await
+}
+
+async fn launch_turn_with_notes(
+    global: &Path,
+    session_id: &str,
+    prompt: String,
+    operator_skills: Vec<rupu_skills::FrozenSkill>,
+    project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
+    detach: bool,
+    view: Option<LiveViewMode>,
+) -> anyhow::Result<()> {
+    let run_id = enqueue_turn_request_with_notes(
+        global,
+        session_id,
+        prompt,
+        operator_skills,
+        project_notes,
+    )?;
 
     if detach {
         println!("session: {session_id}");
@@ -2013,6 +2127,16 @@ fn enqueue_turn_request(
     prompt: String,
     operator_skills: Vec<rupu_skills::FrozenSkill>,
 ) -> anyhow::Result<String> {
+    enqueue_turn_request_with_notes(global, session_id, prompt, operator_skills, None)
+}
+
+fn enqueue_turn_request_with_notes(
+    global: &Path,
+    session_id: &str,
+    prompt: String,
+    operator_skills: Vec<rupu_skills::FrozenSkill>,
+    project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
+) -> anyhow::Result<String> {
     let (mut session, scope) = read_session(global, session_id)?;
     ensure_active_scope(scope, "session send")?;
     if reconcile_stale_session(&mut session) {
@@ -2022,6 +2146,7 @@ fn enqueue_turn_request(
         anyhow::bail!("session {} is stopped", session.session_id);
     }
 
+    let project_notes = prepare_project_notes(global, &session, project_notes.as_ref())?;
     let run_id = format!("run_{}", Ulid::new());
     // Fence admission before creating/reusing a worker or publishing a turn.
     // The durable intent remains unresolved if any later publication fails.
@@ -2077,6 +2202,7 @@ fn enqueue_turn_request(
         scope,
         &session.session_id,
         SessionTurnRequest {
+            project_notes,
             managed_ownership_recorded: true,
             managed_owner: managed_owner.clone(),
             version: SessionTurnRequest::VERSION,
@@ -2154,6 +2280,7 @@ fn enqueue_compact_request(global: &Path, session_id: &str) -> anyhow::Result<St
         scope,
         &session.session_id,
         SessionTurnRequest {
+            project_notes: None,
             managed_ownership_recorded: true,
             managed_owner: managed_owner.clone(),
             version: SessionTurnRequest::VERSION,
@@ -8618,6 +8745,19 @@ async fn run_turn_inner(args: RunTurnArgs) -> anyhow::Result<()> {
     let global = paths::global_dir()?;
     let (mut session, scope) = read_session(&global, &args.session_id)?;
     ensure_active_scope(scope, "session _run-turn")?;
+    let prepared_notes = if let Some(notes) = &args.project_notes {
+        validate_frozen_project_notes(&global, &session, notes)?;
+        Some(
+            rupu_agent::project_notes::PreparedProjectNotes::new(
+                &args.session_id,
+                &args.run_id,
+                notes.clone(),
+            )
+            .map_err(anyhow::Error::msg)?,
+        )
+    } else {
+        None
+    };
     let cancellation =
         SessionTurnCancellation::start(&global, scope, &args.session_id, &args.run_id)?;
     let orchestration_dir = session_dir(&global, scope, &session.session_id);
@@ -8863,6 +9003,14 @@ async fn run_turn_inner(args: RunTurnArgs) -> anyhow::Result<()> {
             skill_section: Some(session.skill_prompt.clone().unwrap_or_default()),
             ..Default::default()
         };
+        if let Some(notes) = &args.project_notes {
+            // Assembly can await external catalogs. Recheck the actual session
+            // owner immediately before provider construction, preserving the
+            // already accepted immutable note revisions.
+            let (current, current_scope) = read_session(&global, &args.session_id)?;
+            ensure_active_scope(current_scope, "session note dispatch")?;
+            validate_frozen_project_notes(&global, &current, notes)?;
+        }
         let prepared = assembler
             .prepare_provider(&agent, &overrides, netflow_sink.clone())
             .await?;
@@ -9019,6 +9167,7 @@ async fn run_turn_inner(args: RunTurnArgs) -> anyhow::Result<()> {
             transcript_path: transcript_path.clone(),
             codename: Some(codename),
             prompt: rupu_agent::UserTurn {
+                project_notes: prepared_notes,
                 message,
                 initial_messages: session.message_history.clone(),
                 seed_source,
@@ -9557,8 +9706,10 @@ fn enqueue_session_turn_request(
     let path = session_turn_request_path(global, scope, session_id, &request.request_id);
     let tmp = path.with_extension("tmp");
     let request = SessionTurnRequest {
-        version: if request.managed_ownership_recorded || request.managed_owner.is_some() {
-            SessionTurnRequest::VERSION
+        version: if request.project_notes.is_some() {
+            6
+        } else if request.managed_ownership_recorded || request.managed_owner.is_some() {
+            5
         } else if rupu_runtime::session_orchestration::SessionOrchestration::read(&session_dir(
             global, scope, session_id,
         ))?
@@ -9695,6 +9846,13 @@ impl ClaimedTurn {
                 || (!request.managed_ownership_recorded && request.managed_owner.is_none()),
             "managed turn provenance requires request version 5"
         );
+        anyhow::ensure!(
+            request.version >= 6 || request.project_notes.is_none(),
+            "Project-note inputs require request version 6"
+        );
+        if let Some(notes) = &request.project_notes {
+            notes.validate()?;
+        }
         Ok(ClaimedTurn::Request(request))
     }
 
@@ -10239,6 +10397,10 @@ fn move_if_exists(from: &Path, to: &Path) -> anyhow::Result<()> {
 use rupu_orchestrator::runs::{pid_is_running, terminate_pid};
 
 #[cfg(test)]
+#[path = "session_notes_tests.rs"]
+mod session_notes_tests;
+
+#[cfg(test)]
 #[path = "session_command_tests.rs"]
 mod session_command_tests;
 #[path = "session_workflow_context.rs"]
@@ -10312,6 +10474,7 @@ mod tests {
             SessionScope::Active,
             &session.session_id,
             SessionTurnRequest {
+                project_notes: None,
                 managed_ownership_recorded: true,
                 managed_owner: Some(owner.clone()),
                 version: 5,
@@ -11415,6 +11578,7 @@ mod tests {
             SessionScope::Active,
             &session.session_id,
             SessionTurnRequest {
+                project_notes: None,
                 managed_ownership_recorded: false,
                 managed_owner: None,
                 version: SessionTurnRequest::VERSION,
@@ -11433,6 +11597,7 @@ mod tests {
             SessionScope::Active,
             &session.session_id,
             SessionTurnRequest {
+                project_notes: None,
                 managed_ownership_recorded: false,
                 managed_owner: None,
                 version: SessionTurnRequest::VERSION,
@@ -12939,6 +13104,7 @@ mod tests {
             r#"[{ "AssistantText": { "text": "ack", "stop": "end_turn" } }]"#,
         );
         let turn = |run_id: &str| RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: run_id.into(),
             prompt: "hi".into(),
@@ -13036,6 +13202,7 @@ mod tests {
         std::env::set_var("RUPU_HOME", &global);
         std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
         let result = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_customer_early".into(),
             prompt: "hi".into(),
@@ -13111,6 +13278,7 @@ mod tests {
         );
 
         let turn1 = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_seed_wiring_1".into(),
             prompt: "first prompt".into(),
@@ -13118,6 +13286,7 @@ mod tests {
         })
         .await;
         let turn2 = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_seed_wiring_2".into(),
             prompt: "second prompt".into(),
@@ -13256,6 +13425,7 @@ mod tests {
             } }]"#,
         );
         let turn1 = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_seed_fb_1".into(),
             prompt: "first prompt".into(),
@@ -13281,6 +13451,7 @@ mod tests {
             r#"[{ "AssistantText": { "text": "ack2", "stop": "end_turn" } }]"#,
         );
         let turn2 = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_seed_fb_2".into(),
             prompt: "second prompt".into(),
@@ -13392,6 +13563,7 @@ mod tests {
             r#"[{ "AssistantText": { "text": "ack", "stop": "end_turn" } }]"#,
         );
         let turn1 = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_seed_fail_1".into(),
             prompt: "first prompt".into(),
@@ -13406,6 +13578,7 @@ mod tests {
             r#"[{ "ProviderError": "boom" }]"#,
         );
         let turn2 = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_seed_fail_2".into(),
             prompt: "second prompt".into(),
@@ -13467,6 +13640,7 @@ mod tests {
             r#"[{ "AssistantText": { "text": "ack3", "stop": "end_turn" } }]"#,
         );
         let turn3 = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_seed_fail_3".into(),
             prompt: "third prompt".into(),
@@ -13646,6 +13820,7 @@ mod tests {
         let turn = |run_id: &str, script: &str| {
             std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", script);
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: run_id.into(),
                 prompt: format!("prompt for {run_id}"),
@@ -13808,6 +13983,7 @@ mod tests {
             } }]"#,
         );
         let turn = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_refused_1".into(),
             prompt: "do the thing".into(),
@@ -13926,6 +14102,7 @@ mod tests {
             &global,
             r#"[{ "AssistantText": { "text": "Local fixture reply.", "stop": "end_turn" } }]"#,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_account_effort".into(),
                 prompt: "Local test".into(),
@@ -13950,6 +14127,7 @@ mod tests {
             &global,
             "[]",
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_account_changed".into(),
                 prompt: "Must not dispatch".into(),
@@ -14004,6 +14182,7 @@ mod tests {
             SessionScope::Active,
             &record.session_id,
             SessionTurnRequest {
+                project_notes: None,
                 managed_ownership_recorded: false,
                 managed_owner: None,
                 version: 1,
@@ -14035,6 +14214,7 @@ mod tests {
             &global,
             r#"[{ "AssistantText": { "text": "CAPABILITIES_ASSISTANT_PRIVATE_FIXTURE", "stop": "end_turn" } }]"#,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_settings".into(),
                 prompt: "CAPABILITIES_MESSAGE_PRIVATE_FIXTURE".into(),
@@ -14155,6 +14335,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("explicit context window"));
         let request = SessionTurnRequest {
+            project_notes: None,
             managed_ownership_recorded: false,
             managed_owner: None,
             version: 3,
@@ -14563,6 +14744,7 @@ mod tests {
         record.context_window_tokens = Some(1000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
+            project_notes: None,
             managed_ownership_recorded: false,
             managed_owner: None,
             version: SessionTurnRequest::VERSION,
@@ -14612,6 +14794,7 @@ mod tests {
         record.context_window_tokens = Some(1000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
+            project_notes: None,
             managed_ownership_recorded: false,
             managed_owner: None,
             version: SessionTurnRequest::VERSION,
@@ -14667,6 +14850,7 @@ mod tests {
         record.context_window_tokens = Some(1000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
+            project_notes: None,
             managed_ownership_recorded: false,
             managed_owner: None,
             version: SessionTurnRequest::VERSION,
@@ -14741,6 +14925,7 @@ mod tests {
                 &global,
                 r#"[{ "AssistantText": { "text": "ok", "stop": "end_turn" } }]"#,
                 run_turn(RunTurnArgs {
+                    project_notes: None,
                     session_id: rec.session_id.clone(),
                     run_id: run_id.into(),
                     prompt: "go".into(),
@@ -14824,6 +15009,7 @@ mod tests {
                 &global,
                 r#"[{ "AssistantText": { "text": "ok", "stop": "end_turn" } }]"#,
                 run_turn(RunTurnArgs {
+                    project_notes: None,
                     session_id: rec.session_id.clone(),
                     run_id: run_id.into(),
                     prompt: "go".into(),
@@ -14878,6 +15064,7 @@ mod tests {
             &global,
             r#"[{ "AssistantText": { "text": "ok", "stop": "end_turn" } }]"#,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_limits_note".into(),
                 prompt: "go".into(),
@@ -14929,6 +15116,7 @@ mod tests {
             &global,
             r#"[{ "AssistantText": { "text": "ok", "stop": "end_turn" } }]"#,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_limits_neg".into(),
                 prompt: "go".into(),
@@ -14971,6 +15159,7 @@ mod tests {
             &global,
             r#"[{ "ProviderError": "prompt is too long: 250000 tokens > 200000 maximum" }]"#,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_limits_fail".into(),
                 prompt: "go".into(),
@@ -15019,6 +15208,7 @@ mod tests {
             &global,
             r#"[{ "AssistantTextWithUsage": { "text": "ok", "stop": "end_turn", "usage": { "input_tokens": 50, "output_tokens": 5, "cached_tokens": 30 } } }]"#,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_cached".into(),
                 prompt: "go".into(),
@@ -15119,6 +15309,7 @@ mod tests {
             r#"[{ "AssistantText": { "text": "ack", "stop": "end_turn" } }]"#,
         );
         let turn = run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_after_compact".into(),
             prompt: "post-compact prompt".into(),

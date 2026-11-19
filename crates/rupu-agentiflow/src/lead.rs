@@ -690,6 +690,7 @@ impl RunAgentLeadDriver {
             transcript_path,
             codename: self.cfg.codename.clone(),
             prompt: rupu_agent::UserTurn {
+                project_notes: None,
                 message: user_message,
                 initial_messages: self.history.clone(),
                 seed_source: None,
