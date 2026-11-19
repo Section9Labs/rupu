@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 /// Bounds escaped supplied-context bytes, not only raw note bodies.
 pub const MAX_INPUT_BYTES: usize = 256 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PreparedProjectNotes {
     pub schema_version: u32,
     pub phase: String,
@@ -17,6 +17,43 @@ pub struct PreparedProjectNotes {
     pub frozen: FrozenNotes,
     /// Exact supplied-context text, retained for deterministic replay.
     pub input: String,
+}
+
+// Serde's flattened structs do not reliably enforce deny_unknown_fields.
+// Decode the flat wire shape explicitly so replay and native presentation
+// reject the same ambiguous records while serialization stays unchanged.
+impl<'de> Deserialize<'de> for PreparedProjectNotes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            schema_version: u32,
+            phase: String,
+            host_id: String,
+            session_id: String,
+            run_id: String,
+            project_id: String,
+            project_binding: String,
+            notes: Vec<rupu_project_notes::NoteRecord>,
+            total_bytes: usize,
+            input: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            schema_version: wire.schema_version,
+            phase: wire.phase,
+            host_id: wire.host_id,
+            session_id: wire.session_id,
+            run_id: wire.run_id,
+            frozen: FrozenNotes {
+                project_id: wire.project_id,
+                project_binding: wire.project_binding,
+                notes: wire.notes,
+                total_bytes: wire.total_bytes,
+            },
+            input: wire.input,
+        })
+    }
 }
 impl PreparedProjectNotes {
     pub fn new(session_id: &str, run_id: &str, frozen: FrozenNotes) -> Result<Self, String> {
