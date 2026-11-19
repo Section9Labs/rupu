@@ -322,14 +322,29 @@ fn limits_preserve_existing_state() {
     ));
     assert_eq!(s.history("n1", 0, 1).unwrap().total, 128);
 }
+// Start from one actual created record and expand a valid retained-history
+// fixture. The boundary under test is a real subsequent domain mutation; avoid
+// 128 redundant durable writes merely to arrange an 8-MiB test precondition.
+fn capacity_fixture(f: &Fixture, count: usize) {
+    f.store()
+        .create(create("n0", &"x".repeat(MAX_NOTE_BYTES)))
+        .unwrap();
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.manifest()).unwrap()).unwrap();
+    let first = state["notes"]["n0"].clone();
+    for i in 1..count {
+        let id = format!("n{i}");
+        let mut history = first.clone();
+        history[0]["record"]["note_id"] = serde_json::json!(id);
+        state["notes"][&id] = history;
+    }
+    fs::write(f.manifest(), serde_json::to_vec(&state).unwrap()).unwrap();
+}
 #[test]
 fn aggregate_project_budget_cannot_be_bypassed_by_valid_notes() {
     let f = Fixture::new();
+    capacity_fixture(&f, MAX_PROJECT_BYTES / MAX_NOTE_BYTES);
     let s = f.store();
-    let content = "x".repeat(MAX_NOTE_BYTES);
-    for i in 0..MAX_PROJECT_BYTES / MAX_NOTE_BYTES {
-        s.create(create(&format!("n{i}"), &content)).unwrap();
-    }
     let before = fs::read(f.manifest()).unwrap();
     assert!(matches!(
         s.create(create("overflow", "one")),
@@ -337,6 +352,65 @@ fn aggregate_project_budget_cannot_be_bypassed_by_valid_notes() {
     ));
     assert_eq!(before, fs::read(f.manifest()).unwrap());
 }
+#[test]
+fn archive_reserves_capacity_for_restore_against_other_writes() {
+    let f = Fixture::new();
+    capacity_fixture(&f, MAX_PROJECT_BYTES / MAX_NOTE_BYTES - 2);
+    let s = f.store();
+    let archived = s.set_archived("n0", 1, true).unwrap();
+    assert!(archived.archived);
+    let before = fs::read(f.manifest()).unwrap();
+    assert!(matches!(
+        s.create(create("would_consume_restore_reservation", "one")),
+        Err(NotesError::LimitExceeded(_))
+    ));
+    assert_eq!(before, fs::read(f.manifest()).unwrap());
+    let restored = s.set_archived("n0", 2, false).unwrap();
+    assert!(!restored.archived);
+    assert_eq!(restored.revision, 3);
+}
+#[test]
+fn archive_refuses_without_room_for_restore_revision() {
+    let f = Fixture::new();
+    let s = f.store();
+    s.create(create("n1", "first")).unwrap();
+    for revision in 1..126 {
+        s.update(
+            "n1",
+            UpdateNote {
+                expected_revision: revision,
+                title: "Architecture".into(),
+                content: revision.to_string(),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(s.read("n1", None).unwrap().revision, 126);
+    assert_eq!(s.set_archived("n1", 126, true).unwrap().revision, 127);
+    assert_eq!(s.set_archived("n1", 127, false).unwrap().revision, 128);
+    assert!(matches!(
+        s.set_archived("n1", 128, true),
+        Err(NotesError::LimitExceeded(_))
+    ));
+    assert!(!s.read("n1", None).unwrap().archived);
+}
+#[test]
+fn import_storage_error_precedes_source_read() {
+    let f = Fixture::new();
+    f.store().create(create("n1", "a")).unwrap();
+    fs::write(f.manifest(), b"broken").unwrap();
+    // Source is missing too, but corruption must not be masked as a source error.
+    let result = f.store().import(ImportNote {
+        expected_project_binding: f.store().project_binding().into(),
+        note_id: "new".into(),
+        title: "New".into(),
+        relative_path: ".rupu/memory/missing.md".into(),
+        expected_sha256: sha("x"),
+    });
+    assert!(matches!(result, Err(NotesError::Corrupt)));
+    assert_eq!(fs::read(f.manifest()).unwrap(), b"broken");
+}
+
 #[test]
 fn corrupt_manifest_is_not_overwritten_or_hidden() {
     let f = Fixture::new();
@@ -386,6 +460,7 @@ fn explicit_import_verifies_source_and_preserves_provenance() {
     fs::write(&path, "source text").unwrap();
     let s = f.store();
     let request = ImportNote {
+        expected_project_binding: f.store().project_binding().into(),
         note_id: "imported".into(),
         title: "Imported".into(),
         relative_path: ".rupu/memory/architecture.md".into(),
@@ -411,6 +486,7 @@ fn explicit_import_verifies_source_and_preserves_provenance() {
     );
     assert!(matches!(
         s.import(ImportNote {
+            expected_project_binding: f.store().project_binding().into(),
             note_id: "different".into(),
             title: "No".into(),
             relative_path: ".rupu/memory/../../secret".into(),
@@ -444,6 +520,7 @@ fn symlink_and_hardlink_inputs_are_refused_without_touching_targets() {
     assert!(f
         .store()
         .import(ImportNote {
+            expected_project_binding: f.store().project_binding().into(),
             note_id: "bad".into(),
             title: "No".into(),
             relative_path: ".rupu/memory/link".into(),
@@ -512,4 +589,132 @@ fn replaced_owner_root_cannot_be_adopted_by_existing_store() {
         s.create(create("n2", "no")),
         Err(NotesError::OwnerChanged)
     ));
+}
+
+#[test]
+fn import_preview_preserves_exact_utf8_newlines_and_is_read_only() {
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    let text = "α\r\nbeta\r\n";
+    fs::write(directory.join("review.md"), text.as_bytes()).unwrap();
+    let s = f.store();
+    let preview = s.preview_import(".rupu/memory/review.md").unwrap();
+    assert_eq!(preview.content.as_bytes(), text.as_bytes());
+    assert_eq!(preview.sha256, sha(text));
+    assert_eq!(preview.content_bytes, text.len());
+    assert_eq!(preview.project_id, "ws_one");
+    assert_eq!(preview.project_binding, s.project_binding());
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
+    let imported = s
+        .import(ImportNote {
+            expected_project_binding: preview.project_binding,
+            note_id: "reviewed".into(),
+            title: "Reviewed source".into(),
+            relative_path: preview.relative_path,
+            expected_sha256: preview.sha256,
+        })
+        .unwrap();
+    assert_eq!(imported.content.as_bytes(), text.as_bytes());
+    assert_eq!(
+        fs::read(directory.join("review.md")).unwrap(),
+        text.as_bytes()
+    );
+    fs::write(directory.join("no-final-newline.md"), "last line").unwrap();
+    assert_eq!(
+        s.preview_import(".rupu/memory/no-final-newline.md")
+            .unwrap()
+            .content,
+        "last line"
+    );
+}
+#[test]
+fn changed_preview_source_cannot_be_imported() {
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("review.md");
+    fs::write(&path, "before\r\n").unwrap();
+    let s = f.store();
+    let preview = s.preview_import(".rupu/memory/review.md").unwrap();
+    fs::write(&path, "after!\r\n").unwrap();
+    assert!(matches!(
+        s.import(ImportNote {
+            expected_project_binding: preview.project_binding,
+            note_id: "new".into(),
+            title: "New".into(),
+            relative_path: preview.relative_path,
+            expected_sha256: preview.sha256,
+        }),
+        Err(NotesError::SourceChanged)
+    ));
+    assert!(s.list(ListNotes::default()).unwrap().notes.is_empty());
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
+}
+#[test]
+fn first_import_cannot_adopt_a_different_reviewed_project_binding() {
+    let f = Fixture::new();
+    let original = f.project.join(".rupu/memory");
+    fs::create_dir_all(&original).unwrap();
+    fs::write(original.join("same.md"), "same bytes").unwrap();
+    let preview = f.store().preview_import(".rupu/memory/same.md").unwrap();
+    let other = f.home.join("other-project");
+    fs::create_dir_all(other.join(".rupu/memory")).unwrap();
+    fs::write(other.join(".rupu/memory/same.md"), "same bytes").unwrap();
+    let rebound = ProjectNotesStore::new(&f.home, "ws_one", &other).unwrap();
+    assert!(matches!(
+        rebound.import(ImportNote {
+            expected_project_binding: preview.project_binding,
+            note_id: "new".into(),
+            title: "New".into(),
+            relative_path: preview.relative_path,
+            expected_sha256: preview.sha256,
+        }),
+        Err(NotesError::OwnerChanged)
+    ));
+    assert!(!f.home.join("project-notes").exists());
+}
+#[test]
+fn import_preview_refuses_invalid_text_and_oversize_without_truncation() {
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("oversize"), vec![b'x'; MAX_NOTE_BYTES + 1]).unwrap();
+    fs::write(directory.join("invalid"), [0xff, 0xfe]).unwrap();
+    fs::write(directory.join("nul"), b"binary\0text").unwrap();
+    let s = f.store();
+    assert!(matches!(
+        s.preview_import(".rupu/memory/oversize"),
+        Err(NotesError::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        s.preview_import(".rupu/memory/invalid"),
+        Err(NotesError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        s.preview_import(".rupu/memory/nul"),
+        Err(NotesError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        s.preview_import("../outside"),
+        Err(NotesError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
+}
+#[cfg(unix)]
+#[test]
+fn import_preview_refuses_symlink_files_and_directories() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    let external = f.home.join("external");
+    fs::write(&external, "outside").unwrap();
+    symlink(&external, directory.join("linked")).unwrap();
+    assert!(f.store().preview_import(".rupu/memory/linked").is_err());
+    fs::remove_dir_all(&directory).unwrap();
+    symlink(&f.home, &directory).unwrap();
+    assert!(f.store().preview_import(".rupu/memory/external").is_err());
+    assert_eq!(fs::read_to_string(external).unwrap(), "outside");
+    assert!(!f.home.join("project-notes").exists());
 }

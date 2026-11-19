@@ -82,10 +82,23 @@ pub struct UpdateNote {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportNote {
+    pub expected_project_binding: String,
     pub note_id: String,
     pub title: String,
     pub relative_path: String,
     pub expected_sha256: String,
+}
+/// Exact reviewed source bytes, never reconstructed lines. Import must echo
+/// both this project binding and SHA-256 before any note can be created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPreview {
+    pub project_id: String,
+    pub project_binding: String,
+    pub relative_path: String,
+    pub content: String,
+    pub sha256: String,
+    pub content_bytes: usize,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
