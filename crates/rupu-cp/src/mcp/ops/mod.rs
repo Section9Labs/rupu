@@ -10,6 +10,7 @@ mod findings;
 mod fleet;
 mod observe;
 mod ops_admin;
+mod project_notes;
 mod projects;
 mod query;
 mod runs;
@@ -141,6 +142,7 @@ pub fn ops() -> &'static [OpSpec] {
             observe::ops(),
             fleet::ops(),
             projects::ops(),
+            project_notes::ops(),
             query::ops(),
             scm::ops(),
             setup::ops(),
