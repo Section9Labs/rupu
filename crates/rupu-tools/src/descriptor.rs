@@ -67,6 +67,8 @@ pub enum Service {
     Skills,
     /// Bounded readers bound to exactly one root session turn.
     SessionContext,
+    ProjectNotes,
+    ProjectNoteRead,
     SessionWorkflows,
     RunInspection,
     RunNetflows,
@@ -89,6 +91,8 @@ impl Service {
             Service::Netflow => "netflow",
             Service::Skills => "skills",
             Service::SessionContext => "session_context",
+            Service::ProjectNotes => "project_notes",
+            Service::ProjectNoteRead => "project_note_read",
             Service::SessionWorkflows => "session_workflows",
             Service::RunInspection => "run_inspection",
             Service::RunNetflows => "run_netflows",

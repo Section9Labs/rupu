@@ -166,6 +166,10 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             features.push("config.scoped_revision.v1".to_string());
             features.push(super::scm::rules::FEATURE.to_string());
             features.push("project.scm_context.v1".to_string());
+            features.push(super::project_notes::READ_FEATURE.to_string());
+            if s.launcher.is_some() {
+                features.push(super::project_notes::WRITE_FEATURE.to_string());
+            }
             if super::transcripts::exact_delete_available(&s) {
                 features.push(super::transcripts::EXACT_DELETE_FEATURE.to_string());
             }
@@ -237,6 +241,10 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
                     .is_some_and(|starter| starter.supports_session_scoped_reads())
             {
                 features.push(rupu_agent::builtin::SESSION_READS_FEATURE.to_string());
+            }
+            if super::project_session_start::available(&s)
+                && s.session_starter.as_ref().is_some_and(|starter| starter.supports_session_project_note_reads()) {
+                features.push(rupu_agent::builtin::SESSION_NOTE_READS_FEATURE.to_string());
             }
             if super::session_mcp::available(&s) {
                 features.push(super::session_mcp::FEATURE.to_string());

@@ -17,6 +17,7 @@ default = ["pdf"]
 pdf = ["rupu-findings-report/pdf"]
 
 [dependencies]
+rupu-project-notes = { path = "../rupu-project-notes" }
 tempfile.workspace = true
 axum = { workspace = true, features = ["ws"] }
 chrono.workspace = true

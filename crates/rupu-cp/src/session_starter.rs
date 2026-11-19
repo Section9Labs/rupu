@@ -73,6 +73,10 @@ pub trait SessionStarter: Send + Sync {
     fn supports_session_scoped_reads(&self) -> bool {
         false
     }
+    /// The worker can retrieve shared notes under an exact builtin session owner.
+    fn supports_session_project_note_reads(&self) -> bool {
+        false
+    }
     /// True only for an authenticated, live, private-channel approval adapter.
     fn supports_session_approvals(&self) -> bool {
         false

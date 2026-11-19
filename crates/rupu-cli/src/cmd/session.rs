@@ -1837,7 +1837,7 @@ async fn prepare_start_with_approval(
         session_id: session_id.clone(),
         agent_name: spec.name.clone(),
         builtin_harness: spec.name == rupu_agent::builtin::SESSION_AGENT_NAME,
-        scoped_reads_version: builtin.then_some(1),
+        scoped_reads_version: builtin.then_some(rupu_agent::builtin::SESSION_READS_VERSION),
         builtin_tools_preset: (builtin && initial_settings.tools.is_none())
             .then(|| rupu_agent::builtin::SESSION_TOOLS_PRESET.to_owned()),
         skill_preset_diagnostics: skill_plan
@@ -8453,36 +8453,36 @@ fn selected_session_reads(
     declared: Option<&[String]>,
     settings: &rupu_runtime::session_settings::SessionSettings,
 ) -> Vec<String> {
-    let names = [
-        "session.context",
-        "session.workflows",
-        "run.inspect",
-        "run.netflows",
-    ];
-    let selected = if version == Some(1) {
-        declared
-    } else if version.is_none() && settings.revision > 0 {
-        settings.tools.as_deref()
-    } else {
-        None
-    };
-    names
-        .into_iter()
-        .filter(|name| {
-            selected.is_some_and(|entries| {
-                entries.iter().any(|entry| {
-                    entry.as_str() == *name
-                        || (version == Some(1)
-                            && (entry == "*"
-                                || entry.strip_suffix(".*").is_some_and(|namespace| {
-                                    name.strip_prefix(namespace)
-                                        .is_some_and(|rest| rest.starts_with('.'))
-                                })))
-                })
+    if !matches!(version, None | Some(1 | 2)) {
+        return vec![];
+    }
+    [
+        ("session.context", 1),
+        ("session.workflows", 1),
+        ("run.inspect", 1),
+        ("run.netflows", 1),
+        ("project.notes.list", 2),
+        ("project.notes.read", 2),
+    ]
+    .into_iter()
+    .filter(|(name, introduced)| {
+        if version.is_some_and(|v| v >= *introduced) {
+            declared.is_some_and(|entries| entries.iter().any(|entry| {
+                entry.as_str() == *name || entry == "*"
+                    || entry.strip_suffix(".*").is_some_and(|namespace| {
+                        name.strip_prefix(namespace).is_some_and(|rest| rest.starts_with('.'))
+                    })
+            }))
+        } else {
+            // Old frozen wildcards cannot acquire a newly introduced reader.
+            // A deliberate settings revision may select its exact name.
+            settings.revision > 0 && settings.tools.as_ref().is_some_and(|entries| {
+                entries.iter().any(|entry| entry.as_str() == *name)
             })
-        })
-        .map(str::to_owned)
-        .collect()
+        }
+    })
+    .map(|(name, _)| name.to_owned())
+    .collect()
 }
 
 /// The agent a session turn runs: the agent settings the session record

@@ -115,6 +115,12 @@ pub fn body(name: &str, ctx: &ToolContext) -> Option<Arc<dyn Tool>> {
         "budget.status" if status => Arc::new(budget::BudgetStatusTool),
         // a run's skills
         "skills.load" if skills => Arc::new(skills::SkillsLoadTool),
+        "project.notes.list" if session_read("project.notes.list") => Arc::new(
+            crate::session_reads::SessionReadTool(&crate::session_reads::PROJECT_NOTES),
+        ),
+        "project.notes.read" if session_read("project.notes.read") => Arc::new(
+            crate::session_reads::SessionReadTool(&crate::session_reads::PROJECT_NOTE_READ),
+        ),
         "session.context" if session_read("session.context") => Arc::new(
             crate::session_reads::SessionReadTool(&crate::session_reads::CONTEXT),
         ),

@@ -393,6 +393,8 @@ impl ToolServices {
         if let Some(reads) = &self.session_reads {
             for (name, service) in [
                 ("session.context", Service::SessionContext),
+                ("project.notes.list", Service::ProjectNotes),
+                ("project.notes.read", Service::ProjectNoteRead),
                 ("session.workflows", Service::SessionWorkflows),
                 ("run.inspect", Service::RunInspection),
                 ("run.netflows", Service::RunNetflows),

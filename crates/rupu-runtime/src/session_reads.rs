@@ -267,11 +267,12 @@ impl SessionReads {
         result.root(&result.owner.transcript_path)?;
         let allowed: BTreeSet<_> = result.snapshot.allowed_reads.iter().collect();
         if allowed.len() != result.snapshot.allowed_reads.len()
-            || allowed.len() > 4
+            || allowed.len() > 6
             || allowed.iter().any(|name| {
                 !matches!(
                     name.as_str(),
                     "session.context" | "session.workflows" | "run.inspect" | "run.netflows"
+                        | "project.notes.list" | "project.notes.read"
                 )
             })
         {
@@ -737,6 +738,8 @@ impl SessionReadPort for SessionReads {
     fn read(&self, request: SessionReadRequest, ctx: &ToolContext) -> Result<Value, PortError> {
         let name = match &request {
             SessionReadRequest::Context => "session.context",
+            SessionReadRequest::ProjectNotes { .. } => "project.notes.list",
+            SessionReadRequest::ProjectNote { .. } => "project.notes.read",
             SessionReadRequest::Workflows { .. } => "session.workflows",
             SessionReadRequest::Inspect { .. } => "run.inspect",
             SessionReadRequest::Netflows { .. } => "run.netflows",
@@ -744,11 +747,24 @@ impl SessionReadPort for SessionReads {
         if !self.permits(name) {
             return Err(error("session reader binding is not authorized"));
         }
+        // One valid 64 KiB note may need six JSON bytes per content byte.
+        // Keep this exception local; ordinary observation limits stay unchanged.
+        let output_limit = if matches!(&request, SessionReadRequest::ProjectNote { .. }) {
+            512 * 1024
+        } else {
+            MAX_OUTPUT
+        };
         let mut budget = Budget::default();
         self.check(ctx, &mut budget)?;
         let result = match request {
             SessionReadRequest::Context => {
                 json!({"schema_version":1,"session_id":self.owner.session_id,"run_id":self.owner.run_id,"workspace_id":self.owner.workspace_id,"host_id":"local","applies":"frozen_current_turn","selection":self.snapshot,"provider":ctx.identity.provider,"model":ctx.identity.model,"notice":"selection_is_not_execution_evidence"})
+            }
+            SessionReadRequest::ProjectNotes { offset, limit, query } => {
+                self.project_notes(offset, limit, query)?
+            }
+            SessionReadRequest::ProjectNote { note_id, expected_revision } => {
+                self.project_note(&note_id, expected_revision)?
             }
             SessionReadRequest::Workflows { offset, limit } => {
                 self.workflows(offset, limit, &mut budget)?
@@ -770,7 +786,7 @@ impl SessionReadPort for SessionReads {
         if serde_json::to_vec(&result)
             .map_err(|_| error("session observation serialization failed"))?
             .len()
-            > MAX_OUTPUT
+            > output_limit
         {
             return Err(error("session observation exceeds output bound"));
         }
@@ -779,3 +795,8 @@ impl SessionReadPort for SessionReads {
 }
 #[cfg(test)]
 mod tests;
+
+mod project_notes;
+
+#[cfg(test)]
+mod project_notes_tests;
