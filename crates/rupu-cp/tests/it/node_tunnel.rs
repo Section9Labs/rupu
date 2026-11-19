@@ -2074,6 +2074,7 @@ mod tunnel_connector {
 
         let err = conn
             .send_session_turn(rupu_cp::session_sender::SendMessageRequest {
+                project_notes: None,
                 session_id: "s".into(),
                 prompt: Some("hi".into()),
                 skills: Vec::new(),

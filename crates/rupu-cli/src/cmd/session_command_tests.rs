@@ -21,6 +21,7 @@ async fn cancel_then_continue(orchestration: bool) {
     record.no_stream = true;
     write_session(&global, SessionScope::Active, &record).unwrap();
     let make_request = |run: &str| SessionTurnRequest {
+        project_notes: None,
         managed_ownership_recorded: false,
         managed_owner: None,
         version: SessionTurnRequest::VERSION,
@@ -146,6 +147,7 @@ async fn cooperative_cancel_compaction_preserves_history_and_worker() {
     write_session(&global, SessionScope::Active, &record).unwrap();
     let dir = session_dir(&global, SessionScope::Active, &record.session_id);
     let request = SessionTurnRequest {
+        project_notes: None,
         managed_ownership_recorded: false,
         managed_owner: None,
         version: SessionTurnRequest::VERSION,

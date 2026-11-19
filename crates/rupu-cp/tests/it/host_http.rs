@@ -1254,6 +1254,7 @@ fn skilled_session_start() -> rupu_cp::session_starter::SessionStartRequest {
 
 fn skill_only_send(skills: &[&str]) -> rupu_cp::session_sender::SendMessageRequest {
     rupu_cp::session_sender::SendMessageRequest {
+        project_notes: None,
         session_id: "ses_1".into(),
         prompt: None,
         skills: skills.iter().map(|s| s.to_string()).collect(),

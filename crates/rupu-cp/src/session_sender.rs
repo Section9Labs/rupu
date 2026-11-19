@@ -1,6 +1,7 @@
 /// A request to send a message (prompt) to a live session.
 #[derive(Debug, Clone)]
 pub struct SendMessageRequest {
+    pub project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
     pub session_id: String,
     /// `None` only when the turn invokes `skills`.
     pub prompt: Option<String>,
@@ -22,6 +23,8 @@ pub enum SendError {
 /// `cp serve` provides the subprocess-spawning adapter. Returns the new run id.
 #[async_trait::async_trait]
 pub trait SessionSender: Send + Sync {
+    fn supports_project_notes(&self) -> bool { false }
+
     /// Explicit contract for managed-local drain: every work-producing path
     /// durably admits before acceptance and preserves ownership in descendants.
     /// Merely installing an adapter does not establish this guarantee.

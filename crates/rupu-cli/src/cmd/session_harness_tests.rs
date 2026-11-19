@@ -546,6 +546,7 @@ async fn scoped_reader_is_offered_and_called_in_the_actual_worker_only_when_decl
             &global,
             &script,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_scoped_reads".into(),
                 prompt: "observe own context".into(),

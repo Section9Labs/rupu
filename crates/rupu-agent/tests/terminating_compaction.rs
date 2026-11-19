@@ -103,6 +103,7 @@ async fn a_terminating_process_starts_no_compaction_summariser_call() {
             AgentRunOpts {
                 system_prompt: "test".into(),
                 prompt: rupu_agent::UserTurn {
+                    project_notes: None,
                     message: "go".into(),
                     initial_messages: history(),
                     seed_source: None,
