@@ -229,13 +229,21 @@ async fn explicit_import_preserves_source_and_requires_the_reviewed_digest() {
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, "Reviewed source").unwrap();
     let hash = format!("{:x}", Sha256::digest(b"Reviewed source"));
-    let (status, note) = call(s.clone(), "POST", &format!("{root}/imported/import"), Some(json!({"title":"Imported","relative_path":".rupu/memory/context.md","expected_sha256":hash}))).await;
+    let (_, preview) = call(
+        s.clone(),
+        "GET",
+        &format!("/api/projects/{id}/note-import-preview?path=.rupu/memory/context.md"),
+        None,
+    )
+    .await;
+    let binding = preview["project_binding"].as_str().unwrap();
+    let (status, note) = call(s.clone(), "POST", &format!("{root}/imported/import"), Some(json!({"title":"Imported","relative_path":".rupu/memory/context.md","expected_sha256":hash,"expected_project_binding":binding}))).await;
     assert_eq!(status, StatusCode::OK, "{note}");
     assert_eq!(note["source"]["kind"], "imported");
     assert_eq!(note["source"]["sha256"], hash);
     assert_eq!(std::fs::read_to_string(&source).unwrap(), "Reviewed source");
     std::fs::write(&source, "Changed source").unwrap();
-    let (status, error) = call(s, "POST", &format!("{root}/other/import"), Some(json!({"title":"Other","relative_path":".rupu/memory/context.md","expected_sha256":hash}))).await;
+    let (status, error) = call(s, "POST", &format!("{root}/other/import"), Some(json!({"title":"Other","relative_path":".rupu/memory/context.md","expected_sha256":hash,"expected_project_binding":binding}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(error["code"], "source_changed");
 }
@@ -247,9 +255,12 @@ fn operator_mcp_routes_share_handler_schemas_and_do_not_claim_execution() {
         .iter()
         .filter(|op| op.name.starts_with("projects.notes."))
         .collect();
-    assert_eq!(notes.len(), 7);
+    assert_eq!(notes.len(), 8);
     for op in notes {
-        assert!(op.path.starts_with("/api/projects/:ws_id/notes"));
+        assert!(
+            op.path.starts_with("/api/projects/:ws_id/notes")
+                || op.path == "/api/projects/:ws_id/note-import-preview"
+        );
         assert!((op.query)().is_some());
         assert_eq!(op.hints.read_only, op.method == http::Method::GET);
         if op.method != http::Method::GET {
@@ -286,4 +297,101 @@ async fn reassignment_during_operation_cannot_publish_old_owner_success() {
     // The original write is retained, not rolled back or replayed against the new project binding.
     let original = ProjectNotesStore::new(&s.global_dir, &id, &tmp.path().join("project")).unwrap();
     assert_eq!(original.read("interrupted", None).unwrap().revision, 1);
+}
+
+#[tokio::test]
+async fn import_preview_preserves_exact_bytes_without_creating_notes() {
+    use sha2::{Digest, Sha256};
+    let (tmp, s, id) = setup();
+    let source = tmp.path().join("project/.rupu/memory/exact.md");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let content = "First\r\nSecond\n";
+    std::fs::write(&source, content).unwrap();
+    let read_only = s.clone().with_launcher(None);
+    let uri = format!("/api/projects/{id}/note-import-preview?path=.rupu/memory/exact.md");
+    let (status, preview) = call(read_only.clone(), "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["content"], content);
+    assert_eq!(preview["content_bytes"], content.len());
+    assert_eq!(
+        preview["sha256"],
+        format!("{:x}", Sha256::digest(content.as_bytes()))
+    );
+    assert_eq!(preview["project_id"], id);
+    assert_eq!(preview["relative_path"], ".rupu/memory/exact.md");
+    let (_, page) = call(
+        read_only.clone(),
+        "GET",
+        &format!("/api/projects/{id}/notes"),
+        None,
+    )
+    .await;
+    assert_eq!(page["total"], 0);
+    let (_, info) = call(read_only, "GET", "/api/host/info", None).await;
+    assert!(info["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == IMPORT_PREVIEW_FEATURE));
+    let (status, _) = call(s.clone(), "GET", &format!("{uri}&host=other"), None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    std::fs::write(&source, [0xff, 0xfe]).unwrap();
+    let (status, _) = call(s, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn reviewed_binding_is_required_for_first_import_and_recovery_read() {
+    let (tmp, s, id) = setup();
+    let original = tmp.path().join("project");
+    let source = original.join(".rupu/memory/one.md");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, "Same content").unwrap();
+    let (_, preview) = call(
+        s.clone(),
+        "GET",
+        &format!("/api/projects/{id}/note-import-preview?path=.rupu/memory/one.md"),
+        None,
+    )
+    .await;
+    let alternate = tmp.path().join("alternate");
+    std::fs::create_dir_all(alternate.join(".rupu/memory")).unwrap();
+    std::fs::write(alternate.join(".rupu/memory/one.md"), "Same content").unwrap();
+    let mut workspace = super::super::projects::load_workspace(&s, &id).unwrap();
+    workspace.path = alternate
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(
+        s.global_dir.join("workspaces").join(format!("{id}.toml")),
+        toml::to_string(&workspace).unwrap(),
+    )
+    .unwrap();
+    let binding = preview["project_binding"].as_str().unwrap();
+    let (status, error) = call(s.clone(), "POST", &format!("/api/projects/{id}/notes/import/import"), Some(json!({"title":"Reviewed", "relative_path":".rupu/memory/one.md", "expected_sha256":preview["sha256"], "expected_project_binding":binding}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["code"], "owner_changed");
+    let store = ProjectNotesStore::new(&s.global_dir, &id, &alternate).unwrap();
+    assert_eq!(store.list(ListNotes::default()).unwrap().total, 0);
+    // A coincidentally matching ID/content on the replacement owner cannot satisfy original recovery.
+    store
+        .create(CreateNote {
+            note_id: "import".into(),
+            title: "Reviewed".into(),
+            content: "Same content".into(),
+        })
+        .unwrap();
+    let (status, error) = call(
+        s.clone(),
+        "GET",
+        &format!("/api/projects/{id}/notes/import?revision=1&expected_project_binding={binding}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["code"], "owner_changed");
+    let (status, current) = call(s, "GET", &format!("/api/projects/{id}/notes/import"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["note_id"], "import");
 }
