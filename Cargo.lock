@@ -5178,6 +5178,7 @@ dependencies = [
  "rupu-mcp-client",
  "rupu-netflow",
  "rupu-netwatch",
+ "rupu-project-notes",
  "rupu-providers",
  "rupu-scm",
  "rupu-skills",

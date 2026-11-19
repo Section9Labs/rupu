@@ -242,6 +242,10 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             {
                 features.push(rupu_agent::builtin::SESSION_READS_FEATURE.to_string());
             }
+            if super::project_session_start::available(&s)
+                && s.session_starter.as_ref().is_some_and(|starter| starter.supports_session_project_note_reads()) {
+                features.push(rupu_agent::builtin::SESSION_NOTE_READS_FEATURE.to_string());
+            }
             if super::session_mcp::available(&s) {
                 features.push(super::session_mcp::FEATURE.to_string());
             }
