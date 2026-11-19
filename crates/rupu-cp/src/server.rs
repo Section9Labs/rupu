@@ -50,6 +50,7 @@ pub(crate) fn api_routes() -> Router<AppState> {
         .merge(crate::api::autoflows::routes())
         .merge(crate::api::autoflow_claims::routes())
         .merge(crate::api::projects::routes())
+        .merge(crate::api::project_notes::routes())
         .merge(crate::api::customers::routes())
         .merge(crate::api::launch_preview::routes())
         .merge(crate::api::config::routes())

@@ -75,6 +75,7 @@ pub(crate) mod mcp_servers;
 pub mod messages;
 pub mod models;
 pub mod netflow;
+pub(crate) mod project_notes;
 pub mod project_scm;
 pub(crate) mod project_session_start;
 pub mod projects;
