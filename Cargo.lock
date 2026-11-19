@@ -5107,6 +5107,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rupu-project-notes"
+version = "0.89.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ulid",
+]
+
+[[package]]
 name = "rupu-providers"
 version = "0.89.0"
 dependencies = [
