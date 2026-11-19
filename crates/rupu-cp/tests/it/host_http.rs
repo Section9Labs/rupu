@@ -1232,6 +1232,7 @@ async fn serve_session_cp(
 
 fn skilled_session_start() -> rupu_cp::session_starter::SessionStartRequest {
     rupu_cp::session_starter::SessionStartRequest {
+        project_notes: None,
         tool_ceiling: None,
         mcp_tools: None,
         mcp_catalog_revision: None,

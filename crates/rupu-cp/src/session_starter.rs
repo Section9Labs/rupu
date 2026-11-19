@@ -1,6 +1,7 @@
 /// A request to start a fresh agent session.
 #[derive(Debug, Clone)]
 pub struct SessionStartRequest {
+    pub project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
     /// Immutable own-turn tool cap, distinct from declared tools.
     pub tool_ceiling: Option<Vec<String>>,
     pub effort: Option<String>,
@@ -50,6 +51,11 @@ pub trait SessionStarter: Send + Sync {
     /// durably admits before acceptance and preserves ownership in descendants.
     /// Merely installing an adapter does not establish this guarantee.
     fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
+    /// Exact, bounded notes are frozen before the first turn is admitted.
+    fn supports_initial_project_notes(&self) -> bool {
         false
     }
 

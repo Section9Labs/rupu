@@ -654,6 +654,11 @@ impl HostConnector for HttpHostConnector {
     }
 
     async fn start_session(&self, req: SessionStartRequest) -> Result<String, HostConnectorError> {
+        if req.project_notes.is_some() {
+            return Err(HostConnectorError::Unsupported(
+                "remote initial project notes require end-to-end support".into(),
+            ));
+        }
         if req.idle
             || req.tool_ceiling.is_some()
             || req.effort.is_some()

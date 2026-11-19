@@ -1587,6 +1587,7 @@ impl SessionStartBody {
     /// The request for agent `name`, its skill entries checked.
     fn into_request(self, name: &str) -> Result<SessionStartRequest, ApiError> {
         Ok(SessionStartRequest {
+            project_notes: None,
             tool_ceiling: None,
             mcp_tools: None,
             mcp_catalog_revision: None,

@@ -1364,6 +1364,7 @@ mod tests {
         let (conn, _run_store, _bucket, _tmp) = make_conn();
         let err = conn
             .start_session(SessionStartRequest {
+                project_notes: None,
                 tool_ceiling: None,
                 mcp_tools: None,
                 mcp_catalog_revision: None,

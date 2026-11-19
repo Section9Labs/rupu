@@ -152,6 +152,9 @@ pub enum Action {
 
 #[derive(ClapArgs, Debug, Clone)]
 pub struct StartArgs {
+    /// Explicit revision-bound project notes for the first turn.
+    #[arg(long, value_parser = parse_project_notes, conflicts_with = "idle", requires = "workspace_id")]
+    pub project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
     /// Immutable exact tool ceiling as a JSON array; [] denies all tools.
     #[arg(long)]
     pub tool_ceiling: Option<String>,
@@ -1473,6 +1476,8 @@ async fn start_in(args: StartArgs, global: PathBuf, pwd: PathBuf) -> anyhow::Res
     } else {
         None
     };
+    // Freeze before publishing a session or admitting its first turn.
+    let notes = prepare_project_notes(&global, &session, args.project_notes.as_ref())?;
     write_session(&global, SessionScope::Active, &session)?;
     if let Some(settings) = selection {
         settings.save_with_config(
@@ -1484,15 +1489,14 @@ async fn start_in(args: StartArgs, global: PathBuf, pwd: PathBuf) -> anyhow::Res
         println!("session: {}", session.session_id);
         return Ok(());
     }
-    launch_turn(
+    let run_id = enqueue_turn_request_frozen(
         &global,
         &session.session_id,
         first_turn.prompt,
         first_turn.invoked,
-        args.detach,
-        args.view,
-    )
-    .await
+        notes,
+    )?;
+    finish_turn_launch(&session.session_id, &run_id, args.detach, args.view).await
 }
 
 /// Freeze identity, configuration and the first message before writing or
@@ -1546,6 +1550,15 @@ async fn prepare_start_with_approval(
     pwd: PathBuf,
     approval_available: bool,
 ) -> anyhow::Result<(SessionRecord, rupu_skills::SlashTurn)> {
+    if let Some(notes) = &args.project_notes {
+        notes.validate().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !args.idle
+                && args.agent == rupu_agent::builtin::SESSION_AGENT_NAME
+                && args.workspace_id.as_deref() == Some(notes.project_id.as_str()),
+            "initial project notes require a prompted builtin session in the exact project"
+        );
+    }
     let tool_ceiling = requested_tool_ceiling(args)?;
     anyhow::ensure!(
         !args.idle
@@ -2107,6 +2120,15 @@ async fn launch_turn_with_notes(
         project_notes,
     )?;
 
+    finish_turn_launch(session_id, &run_id, detach, view).await
+}
+
+async fn finish_turn_launch(
+    session_id: &str,
+    run_id: &str,
+    detach: bool,
+    view: Option<LiveViewMode>,
+) -> anyhow::Result<()> {
     if detach {
         println!("session: {session_id}");
         println!("run: {run_id}");
@@ -2137,6 +2159,18 @@ fn enqueue_turn_request_with_notes(
     operator_skills: Vec<rupu_skills::FrozenSkill>,
     project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
 ) -> anyhow::Result<String> {
+    let (session, _) = read_session(global, session_id)?;
+    let frozen = prepare_project_notes(global, &session, project_notes.as_ref())?;
+    enqueue_turn_request_frozen(global, session_id, prompt, operator_skills, frozen)
+}
+
+fn enqueue_turn_request_frozen(
+    global: &Path,
+    session_id: &str,
+    prompt: String,
+    operator_skills: Vec<rupu_skills::FrozenSkill>,
+    project_notes: Option<rupu_project_notes::FrozenNotes>,
+) -> anyhow::Result<String> {
     let (mut session, scope) = read_session(global, session_id)?;
     ensure_active_scope(scope, "session send")?;
     if reconcile_stale_session(&mut session) {
@@ -2146,7 +2180,15 @@ fn enqueue_turn_request_with_notes(
         anyhow::bail!("session {} is stopped", session.session_id);
     }
 
-    let project_notes = prepare_project_notes(global, &session, project_notes.as_ref())?;
+    if let Some(notes) = &project_notes {
+        validate_frozen_project_notes(global, &session, notes)?;
+        rupu_agent::project_notes::PreparedProjectNotes::new(
+            &session.session_id,
+            "run_preflight",
+            notes.clone(),
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
     let run_id = format!("run_{}", Ulid::new());
     // Fence admission before creating/reusing a worker or publishing a turn.
     // The durable intent remains unresolved if any later publication fails.

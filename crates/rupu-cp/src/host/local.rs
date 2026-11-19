@@ -192,6 +192,11 @@ impl HostConnector for LocalHostConnector {
         let starter = self.session_starter.as_ref().ok_or_else(|| {
             HostConnectorError::Invalid("no session starter configured for this host".to_string())
         })?;
+        if req.project_notes.is_some() && !starter.supports_initial_project_notes() {
+            return Err(HostConnectorError::Unsupported(
+                "initial project notes are unsupported by this starter".into(),
+            ));
+        }
         starter
             .start(req)
             .await

@@ -97,7 +97,10 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
         // Shared host features apply to both HTTP and the SSH helper.
         features: {
             let mut features = crate::node::protocol::host_features();
-            if s.session_sender.as_ref().is_some_and(|sender| sender.supports_project_notes()) {
+            if s.session_sender
+                .as_ref()
+                .is_some_and(|sender| sender.supports_project_notes())
+            {
                 features.push(rupu_runtime::session_notes::FEATURE.to_owned());
             }
             if s.managed_runtime.is_some() {
@@ -247,11 +250,21 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
                 features.push(rupu_agent::builtin::SESSION_READS_FEATURE.to_string());
             }
             if super::project_session_start::available(&s)
-                && s.session_starter.as_ref().is_some_and(|starter| starter.supports_session_project_note_reads()) {
+                && s.session_starter
+                    .as_ref()
+                    .is_some_and(|starter| starter.supports_session_project_note_reads())
+            {
                 features.push(rupu_agent::builtin::SESSION_NOTE_READS_FEATURE.to_string());
             }
             if super::session_mcp::available(&s) {
                 features.push(super::session_mcp::FEATURE.to_string());
+            }
+            if super::project_session_start::available(&s)
+                && s.session_starter
+                    .as_ref()
+                    .is_some_and(|starter| starter.supports_initial_project_notes())
+            {
+                features.push(super::project_session_start::CAP_INITIAL_PROJECT_NOTES.to_string());
             }
             if super::project_session_start::tool_selection_available(&s) {
                 features.push(super::project_session_start::CAP_TOOL_SELECTION.to_string());

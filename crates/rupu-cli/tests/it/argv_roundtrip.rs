@@ -341,6 +341,7 @@ fn sessions() -> Vec<RunArgv> {
         let on = |bit: u32| mask & (1 << bit) != 0;
         let target = on(0).then(|| "github:o/r".to_string());
         out.push(RunArgv::SessionStart(SessionStart {
+            project_notes: None,
             tool_ceiling: None,
             mcp_tools: None,
             mcp_catalog_revision: None,
@@ -365,6 +366,7 @@ fn sessions() -> Vec<RunArgv> {
         }));
     }
     out.push(RunArgv::SessionStart(SessionStart {
+        project_notes: None,
         tool_ceiling: None,
         mcp_tools: None,
         mcp_catalog_revision: None,
@@ -428,6 +430,18 @@ fn sessions() -> Vec<RunArgv> {
             selected.tool_ceiling = Some(ceiling);
             out.push(RunArgv::SessionStart(selected));
         }
+    }
+    if let RunArgv::SessionStart(mut selected) = out[0].clone() {
+        selected.agent = "rupu-session".into();
+        selected.workspace_id = Some("ws_selected".into());
+        selected.project_notes = Some(rupu_runtime::session_notes::ProjectNotesInput {
+            project_id: "ws_selected".into(),
+            notes: vec![rupu_runtime::session_notes::ProjectNoteRef {
+                note_id: "note_selected".into(),
+                expected_revision: 7,
+            }],
+        });
+        out.push(RunArgv::SessionStart(selected));
     }
     let skill_sets = [skills(0), skills(1), skills(2)];
     for prompt in PROMPTS {
@@ -651,6 +665,7 @@ fn back(cli: Cli) -> RunArgv {
             cmd::session::Action::Start(s) => {
                 assert_eq!(s.prompt, None, "the prompt is never positional");
                 RunArgv::SessionStart(SessionStart {
+                    project_notes: s.project_notes,
                     tool_ceiling: s
                         .tool_ceiling
                         .as_deref()

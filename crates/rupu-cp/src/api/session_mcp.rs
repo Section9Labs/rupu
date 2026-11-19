@@ -29,7 +29,7 @@ pub fn routes() -> Router<AppState> {
         get(get_selection).put(put_selection),
     )
 }
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ToolChoice {
     pub server: String,

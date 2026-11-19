@@ -337,6 +337,7 @@ pub enum WorkflowControl {
 /// `rupu session start <agent> …`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStart {
+    pub project_notes: Option<crate::session_notes::ProjectNotesInput>,
     pub tool_ceiling: Option<Vec<String>>,
     pub mcp_tools: Option<Vec<crate::session_mcp::ToolRef>>,
     pub mcp_catalog_revision: Option<String>,
@@ -658,6 +659,12 @@ impl RunArgv {
                 a.push("session");
                 a.push("start");
                 a.push(&s.agent);
+                if let Some(notes) = &s.project_notes {
+                    a.flag_value(
+                        "--project-notes",
+                        &serde_json::to_string(notes).expect("note refs serialize"),
+                    );
+                }
                 if let Some(ceiling) = &s.tool_ceiling {
                     a.flag_value(
                         "--tool-ceiling",
@@ -1206,6 +1213,7 @@ mod tests {
             ]
         );
         let start = RunArgv::SessionStart(SessionStart {
+            project_notes: None,
             tool_ceiling: None,
             mcp_tools: None,
             mcp_catalog_revision: None,
