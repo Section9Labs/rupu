@@ -39,9 +39,25 @@ impl PortError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionReadRequest {
     Context,
-    Workflows { offset: usize, limit: usize },
-    Inspect { ancestry: Vec<String> },
-    Netflows { ancestry: Vec<String> },
+    ProjectNotes {
+        offset: usize,
+        limit: usize,
+        query: Option<String>,
+    },
+    ProjectNote {
+        note_id: String,
+        expected_revision: u64,
+    },
+    Workflows {
+        offset: usize,
+        limit: usize,
+    },
+    Inspect {
+        ancestry: Vec<String>,
+    },
+    Netflows {
+        ancestry: Vec<String>,
+    },
 }
 
 /// Host-provided, owner-bound readers. The implementation must independently

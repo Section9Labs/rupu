@@ -14,6 +14,8 @@ fn bundled_session_resolves_without_any_agent_files_or_provider_pins() {
     spec.validate_tools().unwrap();
     let tools = spec.tools.unwrap();
     for tool in [
+        "project.notes.list",
+        "project.notes.read",
         "read_file",
         "catalog.search",
         "dispatch",

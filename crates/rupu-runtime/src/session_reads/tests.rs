@@ -1,14 +1,14 @@
 use super::*;
 use std::fs;
-struct Fixture {
-    _tmp: tempfile::TempDir,
-    reads: SessionReads,
-    ctx: ToolContext,
+pub(super) struct Fixture {
+    pub(super) _tmp: tempfile::TempDir,
+    pub(super) reads: SessionReads,
+    pub(super) ctx: ToolContext,
 }
-fn prologue(run: &str, workspace: &str) -> Value {
+pub(super) fn prologue(run: &str, workspace: &str) -> Value {
     json!({"type":"run_start","data":{"run_id":run,"workspace_id":workspace,"agent":"rupu-session","provider":"fixture","model":"fixture-model","started_at":"2026-11-09T00:00:00Z","system_prompt":"private prompt must not be returned"}})
 }
-fn write_lines(path: &Path, rows: &[Value]) {
+pub(super) fn write_lines(path: &Path, rows: &[Value]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(
         path,
@@ -16,7 +16,7 @@ fn write_lines(path: &Path, rows: &[Value]) {
     )
     .unwrap();
 }
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let global = tmp.path().join("global");
     let workspace = tmp.path().join("project");
