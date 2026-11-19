@@ -1109,3 +1109,50 @@ async fn first_turn_aggregate_notes_limit_prevents_admission() {
     assert!(starter.0.lock().unwrap().is_empty());
     assert!(!state.global_dir.join("session-start-receipts").exists());
 }
+
+#[tokio::test]
+async fn completed_creation_receipt_cannot_follow_a_rebound_project_id() {
+    let (_tmp, state, id, starter) = setup();
+    let body = note_body(&state, &id, "owner_bound_create");
+    let (status, original) = post(state.clone(), &id, "", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{original}");
+    let old = super::super::projects::load_workspace(&state, &id).unwrap();
+    let mut rebound = old.clone();
+    let new_path = state.global_dir.join("replacement-project");
+    std::fs::create_dir_all(&new_path).unwrap();
+    rebound.path = new_path.to_string_lossy().into_owned();
+    let registry_path = state
+        .global_dir
+        .join("workspaces")
+        .join(format!("{id}.toml"));
+    std::fs::write(&registry_path, toml::to_string(&rebound).unwrap()).unwrap();
+    let (status, response) = post(state.clone(), &id, "", body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(response.get("session_id").is_none());
+    let response = super::super::projects::routes()
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/projects/{id}/session-start-receipts/owner_bound_create?host=local"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(response.get("response").is_none());
+    assert_eq!(starter.0.lock().unwrap().len(), 1);
+    // Restoring the original owner permits recovery without re-reading or
+    // re-freezing any note, and never invokes a second starter.
+    std::fs::write(&registry_path, toml::to_string(&old).unwrap()).unwrap();
+    let (status, response) = post(state.clone(), &id, "", body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response, original);
+    assert_eq!(starter.0.lock().unwrap().len(), 1);
+}
