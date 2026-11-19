@@ -984,6 +984,18 @@ async fn receipt_recovery_is_read_only_and_project_bound() {
     .unwrap();
     assert_eq!(value["state"], "completed");
     assert_eq!(value["response"]["session_id"], "ses_canonical");
+
+    use rupu_mcp::{CallCx, ToolResult, ToolSource};
+    let projects = super::super::projects::routes().with_state(state.clone());
+    let operator = crate::mcp::operator_source::OperatorSource::new(crate::mcp::guarded(projects));
+    let recovered = operator
+        .call(
+            "projects.session_start_receipt",
+            json!({"ws_id": id, "creation_id": "recover_first", "host": "local"}),
+            &CallCx::default(),
+        )
+        .await;
+    assert!(matches!(recovered, Some(ToolResult::Json(found)) if found == value));
     assert!(receipt::Receipt::lookup(&state.global_dir, "ws_foreign", "recover_first").is_err());
     assert_eq!(starter.0.lock().unwrap().len(), 1);
 }

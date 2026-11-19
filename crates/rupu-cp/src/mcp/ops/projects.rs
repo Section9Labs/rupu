@@ -55,10 +55,17 @@ pub(super) fn ops() -> Vec<OpSpec> {
             "projects.start_session",
             Method::POST,
             "/api/projects/:ws_id/sessions",
-            "Start a project-owned conversation with the bundled rupu-session coding harness.\n\nNo agent setup is required. `prompt` is required unless `idle:true` creates a zero-turn session without a provider worker; idle and prompt cannot be combined. Optional `provider` requires `model`, and both are applied before the first turn. `mode` defaults to readonly; bypass is explicit and ask is refused because detached workers have no approval channel. The directly connected host owns execution. Returns {session_id, host_id, agent, provider, model}; acceptance is not provider completion.",
+            "Start a project-owned conversation with the bundled rupu-session coding harness.\n\nNo agent setup is required. `prompt` is required unless `idle:true` creates a zero-turn session without a provider worker; idle and prompt cannot be combined. Optional `provider` requires `model`, and both are applied before the first turn. `mode` defaults to readonly; bypass is explicit and ask is refused because detached workers have no approval channel. The directly connected host owns execution. For a first turn with project_notes, choose a creation_id before starting. If the reply is lost, check projects.session_start_receipt with the same project and creation_id. Returns {session_id, host_id, agent, provider, model}; acceptance is not provider completion.",
         )
         .query::<crate::api::project_session_start::StartQuery>()
         .body::<crate::api::project_session_start::StartBody>(),
+        op(
+            "projects.session_start_receipt",
+            Method::GET,
+            "/api/projects/:ws_id/session-start-receipts/:creation_id",
+            "Check a previous project-note session start after its reply was lost.\n\nUse the original ws_id and creation_id on the same instance. A completed receipt returns the original session creation response; pending means the outcome is unknown. A missing receipt or a project-owner conflict does not establish that a retry is safe. Reading never starts work.",
+        )
+        .query::<crate::api::project_session_start::StartQuery>(),
         op(
             "projects.agents",
             Method::GET,
