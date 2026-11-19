@@ -314,8 +314,8 @@ fn agent_started_without_captured_attribution_does_not_prove_local_execution() {
     assert!(member::initial(&s, ID, WS, &q).is_err());
 }
 
-#[test]
-fn matching_prologue_outside_global_requires_exact_registered_project_root() {
+#[tokio::test]
+async fn matching_prologue_outside_global_requires_exact_registered_project_root() {
     let (_tmp, s, old_path, mut q) = member_fixture();
     let external = tempfile::tempdir().unwrap();
     let external_root = external.path().canonicalize().unwrap();
@@ -347,6 +347,19 @@ fn matching_prologue_outside_global_requires_exact_registered_project_root() {
         toml::to_string(&workspace).unwrap(),
     )
     .unwrap();
+    let uri = initial_window_url(&q);
+    let registration = s.global_dir.join("workspaces").join(format!("{WS}.toml"));
+    let original = fs::read(&registration).unwrap();
+    let mut other = workspace;
+    other.path = s.global_dir.to_str().unwrap().to_owned();
+    fs::write(&registration, toml::to_string(&other).unwrap()).unwrap();
+    let (status, failure) = request(&s, &uri).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        failure["error"],
+        "transcript_window_outside_registered_project"
+    );
+    fs::write(&registration, original).unwrap();
     assert!(member::initial(&s, ID, WS, &q).is_ok());
 }
 

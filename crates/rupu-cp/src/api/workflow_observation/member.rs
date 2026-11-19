@@ -397,7 +397,7 @@ fn verify(
         if let Some((_, registered)) = &current.registry {
             if !path.starts_with(FsPath::new(registered)) {
                 return Err(ApiError::conflict(
-                    "member transcript is outside its registered project",
+                    "transcript_window_outside_registered_project",
                 ));
             }
         } else {
@@ -405,15 +405,14 @@ fn verify(
             let workspace = super::owner::registration(&mut input, &authority.workspace_id)?;
             if !path.starts_with(FsPath::new(&workspace.path)) {
                 return Err(ApiError::conflict(
-                    "member transcript is outside its registered project",
+                    "transcript_window_outside_registered_project",
                 ));
             }
             registration = Some((input, workspace.path));
         }
     }
-    let mut file = super::super::fs_open::open_anchored_regular_file(&path).map_err(|_| {
-        ApiError::conflict("member transcript is not an available anchored regular file")
-    })?;
+    let mut file = super::super::fs_open::open_anchored_regular_file(&path)
+        .map_err(|_| ApiError::conflict("transcript_window_source_unavailable"))?;
     let stamp = Stamp::of(
         &file
             .metadata()
