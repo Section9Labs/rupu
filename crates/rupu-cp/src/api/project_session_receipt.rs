@@ -5,14 +5,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
+
+#[path = "project_session_receipt_disk.rs"]
+mod disk;
 
 #[derive(Debug)]
 pub(super) struct Receipt {
+    #[cfg(test)]
     path: PathBuf,
+    name: String,
+    disk: disk::Store,
+    owned_claim: Mutex<Option<disk::Snapshot>>,
     global: PathBuf,
     project_binding: String,
     digest: String,
@@ -46,6 +52,10 @@ impl Receipt {
         Ok(Self {
             global: global.to_owned(),
             project_binding,
+            name: format!("{key}.json"),
+            disk: disk::Store::new(global).map_err(io_error)?,
+            owned_claim: Mutex::new(None),
+            #[cfg(test)]
             path: global
                 .join("session-start-receipts")
                 .join(format!("{key}.json")),
@@ -55,20 +65,14 @@ impl Receipt {
     }
     pub(super) fn lookup(global: &Path, project: &str, key: &str) -> ApiResult<Value> {
         let receipt = Self::new(global, project, key, &Value::Null)?;
-        let meta = fs::metadata(&receipt.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+        let captured = receipt
+            .disk
+            .read(&receipt.name, 1024)
+            .map_err(io_error)?
+            .ok_or_else(|| {
                 ApiError::not_found("No session creation receipt exists for this request")
-            } else {
-                io_error(e)
-            }
-        })?;
-        if !meta.is_file() || meta.len() > 1024 {
-            return Err(ApiError::conflict(
-                "Session creation receipt is unavailable",
-            ));
-        }
-        let claim: Claim = serde_json::from_slice(&fs::read(&receipt.path).map_err(io_error)?)
-            .map_err(io_error)?;
+            })?;
+        let claim: Claim = serde_json::from_slice(&captured.bytes).map_err(io_error)?;
         if claim.version != 2
             || claim.project_id != project
             || claim.project_binding != receipt.project_binding
@@ -82,8 +86,12 @@ impl Receipt {
             ..receipt
         };
         matching.verify_owner()?;
-        let response = matching.completed()?;
+        let response = matching.completed(&captured)?;
         matching.verify_owner()?;
+        matching
+            .disk
+            .verify(&matching.name, &captured)
+            .map_err(io_error)?;
         Ok(match response {
             Some(response) => serde_json::json!({"state":"completed", "response":response}),
             None => serde_json::json!({"state":"pending"}),
@@ -95,36 +103,31 @@ impl Receipt {
         }
         Ok(())
     }
-    fn completed(&self) -> ApiResult<Option<Value>> {
-        let done = self.path.with_extension("done");
-        match fs::metadata(&done) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_error(e)),
-            Ok(meta) if meta.is_file() && meta.len() <= 16384 => {
-                serde_json::from_slice(&fs::read(done).map_err(io_error)?)
-                    .map(Some)
-                    .map_err(io_error)
-            }
-            Ok(_) => Err(ApiError::conflict(
-                "Session creation receipt is unavailable",
-            )),
+    fn done_name(&self) -> String {
+        self.name.replace(".json", ".done")
+    }
+    fn completed(&self, claim: &disk::Snapshot) -> ApiResult<Option<Value>> {
+        let done = self.disk.read(&self.done_name(), 16384).map_err(io_error)?;
+        let response = done
+            .as_ref()
+            .map(|captured| serde_json::from_slice(&captured.bytes).map_err(io_error))
+            .transpose()?;
+        self.verify_owner()?;
+        self.disk.verify(&self.name, claim).map_err(io_error)?;
+        if let Some(done) = done {
+            self.disk
+                .verify(&self.done_name(), &done)
+                .map_err(io_error)?;
         }
+        Ok(response)
     }
 
     pub(super) fn existing(&self) -> ApiResult<Option<Value>> {
         self.verify_owner()?;
-        match fs::metadata(&self.path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_error(e)),
-            Ok(meta) if !meta.is_file() || meta.len() > 1024 => {
-                return Err(ApiError::conflict(
-                    "creation receipt is unavailable; do not retry this launch",
-                ))
-            }
-            Ok(_) => {}
-        }
-        let claim: Claim =
-            serde_json::from_slice(&fs::read(&self.path).map_err(io_error)?).map_err(io_error)?;
+        let Some(captured) = self.disk.read(&self.name, 1024).map_err(io_error)? else {
+            return Ok(None);
+        };
+        let claim: Claim = serde_json::from_slice(&captured.bytes).map_err(io_error)?;
         if claim.version != 2
             || claim.digest != self.digest
             || claim.project_id != self.project_id
@@ -134,8 +137,9 @@ impl Receipt {
                 "creation_id already belongs to a different request",
             ));
         }
-        let response = self.completed()?;
+        let response = self.completed(&captured)?;
         self.verify_owner()?;
+        self.disk.verify(&self.name, &captured).map_err(io_error)?;
         if response.is_some() {
             return Ok(response);
         }
@@ -143,17 +147,6 @@ impl Receipt {
     }
     pub(super) fn claim(&self) -> ApiResult<Option<Value>> {
         self.verify_owner()?;
-        let dir = self.path.parent().expect("receipt parent");
-        fs::create_dir_all(dir).map_err(io_error)?;
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return self.existing(),
-            Err(e) => return Err(io_error(e)),
-        };
         let bytes = serde_json::to_vec(&Claim {
             version: 2,
             project_binding: self.project_binding.clone(),
@@ -161,26 +154,39 @@ impl Receipt {
             project_id: self.project_id.clone(),
         })
         .map_err(io_error)?;
-        file.write_all(&bytes).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io_error)?;
+        let captured = match self.disk.publish(&self.name, &bytes, 1024) {
+            Ok(captured) => captured,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A vanished/replaced competing claim is uncertainty, never a
+                // successful fresh claim with permission to invoke the starter.
+                return self.existing()?.map(Some).ok_or_else(|| {
+                    ApiError::conflict(
+                        "Session creation claim changed; this request will not be launched again",
+                    )
+                });
+            }
+            Err(e) => return Err(io_error(e)),
+        };
         self.verify_owner()?;
+        self.disk.verify(&self.name, &captured).map_err(io_error)?;
+        *self.owned_claim.lock().map_err(io_error)? = Some(captured);
         Ok(None)
     }
     pub(super) fn complete(&self, response: &Value) -> ApiResult<()> {
         self.verify_owner()?;
-        let parent = self.path.parent().expect("receipt parent");
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
-        tmp.write_all(&serde_json::to_vec(response).map_err(io_error)?)
+        let held = self.owned_claim.lock().map_err(io_error)?;
+        let captured = held.as_ref().ok_or_else(|| {
+            ApiError::conflict("Session creation claim is not owned by this request")
+        })?;
+        self.disk.verify(&self.name, captured).map_err(io_error)?;
+        self.disk
+            .publish(
+                &self.done_name(),
+                &serde_json::to_vec(response).map_err(io_error)?,
+                16384,
+            )
             .map_err(io_error)?;
-        tmp.as_file().sync_all().map_err(io_error)?;
-        tmp.persist_noclobber(self.path.with_extension("done"))
-            .map_err(io_error)?;
-        File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io_error)?;
+        self.disk.verify(&self.name, captured).map_err(io_error)?;
         self.verify_owner()
     }
 }
@@ -212,6 +218,7 @@ fn io_error(e: impl std::fmt::Display) -> ApiError {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
     fn fixture() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
@@ -337,15 +344,48 @@ mod tests {
         assert_eq!(wins, 1);
     }
     #[test]
+    fn replaced_claim_cannot_publish_a_completed_response() {
+        let tmp = fixture();
+        let receipt = Receipt::new(tmp.path(), "ws_one", "replaced", &Value::Null).unwrap();
+        receipt.claim().unwrap();
+        let bytes = fs::read(&receipt.path).unwrap();
+        fs::rename(&receipt.path, receipt.path.with_extension("old")).unwrap();
+        fs::write(&receipt.path, bytes).unwrap();
+        assert!(receipt.complete(&json!({"session_id":"one"})).is_err());
+        assert!(!receipt.path.with_extension("done").exists());
+    }
+    #[test]
+    fn unsafe_completed_response_is_not_recovered_or_relaunched() {
+        let tmp = fixture();
+        let receipt = Receipt::new(tmp.path(), "ws_one", "unsafe_done", &Value::Null).unwrap();
+        receipt.claim().unwrap();
+        let target = tmp.path().join("external-response");
+        fs::write(&target, br#"{"session_id":"one"}"#).unwrap();
+        std::os::unix::fs::symlink(&target, receipt.path.with_extension("done")).unwrap();
+        assert!(receipt.existing().is_err());
+        assert!(receipt.claim().is_err());
+        assert!(Receipt::lookup(tmp.path(), "ws_one", "unsafe_done").is_err());
+        assert_eq!(fs::read(target).unwrap(), br#"{"session_id":"one"}"#);
+    }
+    #[test]
+    fn completion_requires_this_requests_claim_and_cannot_overwrite() {
+        let tmp = fixture();
+        let receipt = Receipt::new(tmp.path(), "ws_one", "owned", &Value::Null).unwrap();
+        assert!(receipt.complete(&json!({"session_id":"one"})).is_err());
+        receipt.claim().unwrap();
+        receipt.complete(&json!({"session_id":"one"})).unwrap();
+        assert!(receipt.complete(&json!({"session_id":"two"})).is_err());
+        let reopened = Receipt::lookup(tmp.path(), "ws_one", "owned").unwrap();
+        assert_eq!(
+            reopened,
+            json!({"state":"completed","response":{"session_id":"one"}})
+        );
+    }
+    #[test]
     fn failed_journal_and_unsafe_keys_refuse_before_launch() {
         let tmp = fixture();
         assert!(Receipt::new(tmp.path(), "ws_one", "../escape", &Value::Null).is_err());
         fs::write(tmp.path().join("session-start-receipts"), "not a directory").unwrap();
-        assert!(
-            Receipt::new(tmp.path(), "ws_one", "launch_one", &Value::Null)
-                .unwrap()
-                .claim()
-                .is_err()
-        );
+        assert!(Receipt::new(tmp.path(), "ws_one", "launch_one", &Value::Null).is_err());
     }
 }
