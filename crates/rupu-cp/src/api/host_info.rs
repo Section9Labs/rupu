@@ -167,6 +167,7 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             features.push(super::scm::rules::FEATURE.to_string());
             features.push("project.scm_context.v1".to_string());
             features.push(super::project_notes::READ_FEATURE.to_string());
+            features.push(super::project_notes::IMPORT_PREVIEW_FEATURE.to_string());
             if s.launcher.is_some() {
                 features.push(super::project_notes::WRITE_FEATURE.to_string());
             }

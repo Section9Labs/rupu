@@ -12,18 +12,25 @@ use axum::{
     Json, Router,
 };
 use rupu_project_notes::{
-    CreateNote, ImportNote, ListNotes, NoteHistoryPage, NotePage, NoteRecord, NotesError,
-    ProjectNotesStore, UpdateNote,
+    CreateNote, ImportNote, ImportPreview, ListNotes, NoteHistoryPage, NotePage, NoteRecord,
+    NotesError, ProjectNotesStore, UpdateNote,
 };
 use serde::{Deserialize, Serialize};
 
 pub const READ_FEATURE: &str = "project.notes.v1";
 pub const WRITE_FEATURE: &str = "project.notes.write.v1";
+pub const IMPORT_PREVIEW_FEATURE: &str = "project.notes.import_preview.v1";
 
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostQuery {
     pub host: Option<String>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImportPreviewQuery {
+    pub host: Option<String>,
+    pub path: String,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +49,7 @@ pub(crate) struct ListQuery {
 pub(crate) struct ReadQuery {
     pub host: Option<String>,
     pub revision: Option<u64>,
+    pub expected_project_binding: Option<String>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +76,7 @@ pub(crate) struct ImportBody {
     pub title: String,
     pub relative_path: String,
     pub expected_sha256: String,
+    pub expected_project_binding: String,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +205,10 @@ async fn with_store<T: Send + 'static>(
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/projects/:ws_id/note-import-preview",
+            get(import_preview),
+        )
         .route("/api/projects/:ws_id/notes", get(list).post(create))
         .route("/api/projects/:ws_id/notes/:note_id/import", post(import))
         .route("/api/projects/:ws_id/notes/:note_id", get(read).put(update))
@@ -203,6 +216,15 @@ pub fn routes() -> Router<AppState> {
         .route("/api/projects/:ws_id/notes/:note_id/archive", post(archive))
         // Permit JSON escaping of a valid 64 KiB note; the domain enforces actual content bytes.
         .layer(DefaultBodyLimit::max(512 * 1024))
+}
+async fn import_preview(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    q: std::result::Result<Query<ImportPreviewQuery>, QueryRejection>,
+) -> Result<Json<ImportPreview>> {
+    let q = query(q)?;
+    local(q.host.as_deref())?;
+    with_store(s, id, move |store| store.preview_import(&q.path)).await
 }
 async fn list(
     State(s): State<AppState>,
@@ -228,7 +250,16 @@ async fn read(
 ) -> Result<Json<NoteRecord>> {
     let q = query(q)?;
     local(q.host.as_deref())?;
-    with_store(s, id, move |store| store.read(&note, q.revision)).await
+    with_store(s, id, move |store| {
+        if q.expected_project_binding
+            .as_deref()
+            .is_some_and(|b| b != store.project_binding())
+        {
+            return Err(NotesError::OwnerChanged);
+        }
+        store.read(&note, q.revision)
+    })
+    .await
 }
 async fn history(
     State(s): State<AppState>,
@@ -274,6 +305,7 @@ async fn import(
             title: b.title,
             relative_path: b.relative_path,
             expected_sha256: b.expected_sha256,
+            expected_project_binding: b.expected_project_binding,
         })
     })
     .await

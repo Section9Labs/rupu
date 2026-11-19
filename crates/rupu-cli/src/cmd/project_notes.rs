@@ -5,8 +5,8 @@ use crate::output::{
 };
 use clap::{Args as ClapArgs, Subcommand};
 use rupu_project_notes::{
-    CreateNote, ImportNote, ListNotes, NoteHistoryPage, NotePage, NoteRecord, ProjectNotesStore,
-    UpdateNote,
+    CreateNote, ImportNote, ImportPreview, ListNotes, NoteHistoryPage, NotePage, NoteRecord,
+    ProjectNotesStore, UpdateNote,
 };
 use std::{path::Path, process::ExitCode};
 
@@ -36,6 +36,8 @@ pub enum Action {
         note_id: String,
         #[arg(long)]
         revision: Option<u64>,
+        #[arg(long)]
+        expected_project_binding: Option<String>,
     },
     /// Read retained revision summaries.
     History {
@@ -53,6 +55,8 @@ pub enum Action {
         #[arg(long)]
         content: String,
     },
+    /// Review exact source bytes, digest and project binding without importing.
+    PreviewImport { path: String },
     /// Import reviewed bytes under .rupu/memory without modifying the source.
     Import {
         note_id: String,
@@ -62,6 +66,8 @@ pub enum Action {
         path: String,
         #[arg(long)]
         expected_sha256: String,
+        #[arg(long)]
+        expected_project_binding: String,
     },
     /// Save only if the current revision still matches.
     Update {
@@ -127,7 +133,19 @@ fn execute(global: &Path, args: Args) -> anyhow::Result<Output> {
             include_archived: archived,
             query,
         })?),
-        Action::Show { note_id, revision } => Output::Note(store.read(&note_id, revision)?, true),
+        Action::Show {
+            note_id,
+            revision,
+            expected_project_binding,
+        } => {
+            anyhow::ensure!(
+                expected_project_binding
+                    .as_deref()
+                    .is_none_or(|b| b == store.project_binding()),
+                "Project binding changed; the reviewed import belongs to another owner"
+            );
+            Output::Note(store.read(&note_id, revision)?, true)
+        }
         Action::History {
             note_id,
             offset,
@@ -145,17 +163,20 @@ fn execute(global: &Path, args: Args) -> anyhow::Result<Output> {
             })?,
             false,
         ),
+        Action::PreviewImport { path } => Output::ImportPreview(store.preview_import(&path)?),
         Action::Import {
             note_id,
             title,
             path,
             expected_sha256,
+            expected_project_binding,
         } => Output::Note(
             store.import(ImportNote {
                 note_id,
                 title,
                 relative_path: path,
                 expected_sha256,
+                expected_project_binding,
             })?,
             false,
         ),
@@ -196,6 +217,7 @@ fn execute(global: &Path, args: Args) -> anyhow::Result<Output> {
     Ok(result)
 }
 enum Output {
+    ImportPreview(ImportPreview),
     Page(NotePage),
     Note(NoteRecord, bool),
     History(NoteHistoryPage),
@@ -204,12 +226,24 @@ impl Output {
     fn print(self, format: OutputFormat) -> anyhow::Result<()> {
         if format == OutputFormat::Json {
             return match self {
+                Self::ImportPreview(v) => formats::print_json(&v),
                 Self::Page(v) => formats::print_json(&v),
                 Self::Note(v, _) => formats::print_json(&v),
                 Self::History(v) => formats::print_json(&v),
             };
         }
         match self {
+            Self::ImportPreview(preview) => {
+                println!(
+                    "{} · {} bytes",
+                    preview.relative_path, preview.content_bytes
+                );
+                println!("Project: {}", preview.project_id);
+                println!("Project binding: {}", preview.project_binding);
+                println!("SHA-256: {}", preview.sha256);
+                println!("\n{}", preview.content);
+                println!("\nPreview only. Use import with this digest and project binding after reviewing.");
+            }
             Self::Page(page) => {
                 for n in &page.notes {
                     println!(
@@ -297,7 +331,8 @@ mod tests {
                 project: "ws_other".into(),
                 action: Action::Show {
                     note_id: "note_cli".into(),
-                    revision: None
+                    revision: None,
+                    expected_project_binding: None,
                 }
             }
         )
