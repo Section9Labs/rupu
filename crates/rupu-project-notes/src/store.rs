@@ -185,7 +185,39 @@ impl ProjectNotesStore {
     pub fn create(&self, request: CreateNote) -> Result<NoteRecord, NotesError> {
         self.create_with_source(request, NoteSource::Authored)
     }
+    pub fn preview_import(&self, relative_path: &str) -> Result<ImportPreview, NotesError> {
+        // Reuse source validation and the exact no-follow import reader. Loading
+        // only validates the existing note owner's manifest; it writes nothing.
+        source_valid(&NoteSource::Imported {
+            path: relative_path.into(),
+            sha256: "0".repeat(64),
+        })?;
+        self.load()?;
+        let bytes = self
+            .project
+            .read_import(Path::new(relative_path), MAX_NOTE_BYTES)?;
+        let sha256 = hash(&bytes);
+        let text =
+            String::from_utf8(bytes).map_err(|_| invalid("imported note must be UTF-8 text"))?;
+        content(&text)?;
+        self.project.current()?;
+        self.global.current()?;
+        Ok(ImportPreview {
+            project_id: self.project_id.clone(),
+            project_binding: self.binding.clone(),
+            relative_path: relative_path.into(),
+            content_bytes: text.len(),
+            content: text,
+            sha256,
+        })
+    }
     pub fn import(&self, request: ImportNote) -> Result<NoteRecord, NotesError> {
+        if !digest(&request.expected_project_binding)
+            || request.expected_project_binding != self.binding
+        {
+            return Err(NotesError::OwnerChanged);
+        }
+
         id(&request.note_id)?;
         title(&request.title)?;
         if !digest(&request.expected_sha256) {

@@ -401,6 +401,7 @@ fn import_storage_error_precedes_source_read() {
     fs::write(f.manifest(), b"broken").unwrap();
     // Source is missing too, but corruption must not be masked as a source error.
     let result = f.store().import(ImportNote {
+        expected_project_binding: f.store().project_binding().into(),
         note_id: "new".into(),
         title: "New".into(),
         relative_path: ".rupu/memory/missing.md".into(),
@@ -459,6 +460,7 @@ fn explicit_import_verifies_source_and_preserves_provenance() {
     fs::write(&path, "source text").unwrap();
     let s = f.store();
     let request = ImportNote {
+        expected_project_binding: f.store().project_binding().into(),
         note_id: "imported".into(),
         title: "Imported".into(),
         relative_path: ".rupu/memory/architecture.md".into(),
@@ -484,6 +486,7 @@ fn explicit_import_verifies_source_and_preserves_provenance() {
     );
     assert!(matches!(
         s.import(ImportNote {
+            expected_project_binding: f.store().project_binding().into(),
             note_id: "different".into(),
             title: "No".into(),
             relative_path: ".rupu/memory/../../secret".into(),
@@ -517,6 +520,7 @@ fn symlink_and_hardlink_inputs_are_refused_without_touching_targets() {
     assert!(f
         .store()
         .import(ImportNote {
+            expected_project_binding: f.store().project_binding().into(),
             note_id: "bad".into(),
             title: "No".into(),
             relative_path: ".rupu/memory/link".into(),
@@ -585,4 +589,132 @@ fn replaced_owner_root_cannot_be_adopted_by_existing_store() {
         s.create(create("n2", "no")),
         Err(NotesError::OwnerChanged)
     ));
+}
+
+#[test]
+fn import_preview_preserves_exact_utf8_newlines_and_is_read_only() {
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    let text = "α\r\nbeta\r\n";
+    fs::write(directory.join("review.md"), text.as_bytes()).unwrap();
+    let s = f.store();
+    let preview = s.preview_import(".rupu/memory/review.md").unwrap();
+    assert_eq!(preview.content.as_bytes(), text.as_bytes());
+    assert_eq!(preview.sha256, sha(text));
+    assert_eq!(preview.content_bytes, text.len());
+    assert_eq!(preview.project_id, "ws_one");
+    assert_eq!(preview.project_binding, s.project_binding());
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
+    let imported = s
+        .import(ImportNote {
+            expected_project_binding: preview.project_binding,
+            note_id: "reviewed".into(),
+            title: "Reviewed source".into(),
+            relative_path: preview.relative_path,
+            expected_sha256: preview.sha256,
+        })
+        .unwrap();
+    assert_eq!(imported.content.as_bytes(), text.as_bytes());
+    assert_eq!(
+        fs::read(directory.join("review.md")).unwrap(),
+        text.as_bytes()
+    );
+    fs::write(directory.join("no-final-newline.md"), "last line").unwrap();
+    assert_eq!(
+        s.preview_import(".rupu/memory/no-final-newline.md")
+            .unwrap()
+            .content,
+        "last line"
+    );
+}
+#[test]
+fn changed_preview_source_cannot_be_imported() {
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("review.md");
+    fs::write(&path, "before\r\n").unwrap();
+    let s = f.store();
+    let preview = s.preview_import(".rupu/memory/review.md").unwrap();
+    fs::write(&path, "after!\r\n").unwrap();
+    assert!(matches!(
+        s.import(ImportNote {
+            expected_project_binding: preview.project_binding,
+            note_id: "new".into(),
+            title: "New".into(),
+            relative_path: preview.relative_path,
+            expected_sha256: preview.sha256,
+        }),
+        Err(NotesError::SourceChanged)
+    ));
+    assert!(s.list(ListNotes::default()).unwrap().notes.is_empty());
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
+}
+#[test]
+fn first_import_cannot_adopt_a_different_reviewed_project_binding() {
+    let f = Fixture::new();
+    let original = f.project.join(".rupu/memory");
+    fs::create_dir_all(&original).unwrap();
+    fs::write(original.join("same.md"), "same bytes").unwrap();
+    let preview = f.store().preview_import(".rupu/memory/same.md").unwrap();
+    let other = f.home.join("other-project");
+    fs::create_dir_all(other.join(".rupu/memory")).unwrap();
+    fs::write(other.join(".rupu/memory/same.md"), "same bytes").unwrap();
+    let rebound = ProjectNotesStore::new(&f.home, "ws_one", &other).unwrap();
+    assert!(matches!(
+        rebound.import(ImportNote {
+            expected_project_binding: preview.project_binding,
+            note_id: "new".into(),
+            title: "New".into(),
+            relative_path: preview.relative_path,
+            expected_sha256: preview.sha256,
+        }),
+        Err(NotesError::OwnerChanged)
+    ));
+    assert!(!f.home.join("project-notes").exists());
+}
+#[test]
+fn import_preview_refuses_invalid_text_and_oversize_without_truncation() {
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("oversize"), vec![b'x'; MAX_NOTE_BYTES + 1]).unwrap();
+    fs::write(directory.join("invalid"), [0xff, 0xfe]).unwrap();
+    fs::write(directory.join("nul"), b"binary\0text").unwrap();
+    let s = f.store();
+    assert!(matches!(
+        s.preview_import(".rupu/memory/oversize"),
+        Err(NotesError::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        s.preview_import(".rupu/memory/invalid"),
+        Err(NotesError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        s.preview_import(".rupu/memory/nul"),
+        Err(NotesError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        s.preview_import("../outside"),
+        Err(NotesError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
+}
+#[cfg(unix)]
+#[test]
+fn import_preview_refuses_symlink_files_and_directories() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let directory = f.project.join(".rupu/memory");
+    fs::create_dir_all(&directory).unwrap();
+    let external = f.home.join("external");
+    fs::write(&external, "outside").unwrap();
+    symlink(&external, directory.join("linked")).unwrap();
+    assert!(f.store().preview_import(".rupu/memory/linked").is_err());
+    fs::remove_dir_all(&directory).unwrap();
+    symlink(&f.home, &directory).unwrap();
+    assert!(f.store().preview_import(".rupu/memory/external").is_err());
+    assert_eq!(fs::read_to_string(external).unwrap(), "outside");
+    assert!(!f.home.join("project-notes").exists());
 }

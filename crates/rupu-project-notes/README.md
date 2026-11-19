@@ -29,9 +29,13 @@ internal limits/integrity; the caller must separately check endpoint, host, sess
 and project ownership at dispatch. Saved or frozen content is not proof of model
 use and is never privileged instructions by itself.
 
-Explicit import accepts only a reviewed UTF-8 file beneath the registered
-project's `.rupu/memory`, with an expected SHA-256. Descriptor-relative no-follow
-reads reject symlinks, hard links and nonregular files. The source file is never
+Read-only `preview_import` returns the exact UTF-8 bytes (including CRLF and
+final-newline state), SHA-256 and registered project binding. Explicit import
+accepts only that reviewed file beneath the registered project's `.rupu/memory`,
+with both the expected SHA-256 and expected project binding. A first import
+cannot adopt a newly rebound project simply because no notes manifest exists yet. Descriptor-relative no-follow
+reads reject symlinks, hard links and nonregular files, then revalidate the file
+and every traversed directory against the retained descriptors before returning. The source file is never
 modified. Imported path/hash remains original provenance after editing; it must
 not be confused with the current content's hash.
 
