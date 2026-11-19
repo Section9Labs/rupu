@@ -155,6 +155,18 @@ mod tests {
         assert!(matches!(&events[1], Event::UserMessage { content } if content == "Review this"));
     }
     #[test]
+    fn prepared_input_matches_cross_language_escaping_fixture() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/project-notes-input.json"))
+                .unwrap();
+        let mut frozen = fixture(golden["content"].as_str().unwrap()).frozen;
+        frozen.notes[0].title = golden["title"].as_str().unwrap().into();
+        assert_eq!(frozen.notes[0].sha256, golden["sha256"].as_str().unwrap());
+        let prepared = PreparedProjectNotes::new("ses_notes", "run_notes", frozen).unwrap();
+        assert_eq!(prepared.input, golden["expected_input"].as_str().unwrap());
+    }
+
+    #[test]
     fn altered_duplicate_or_foreign_prepared_context_is_rejected() {
         let notes = fixture("reference");
         let mut modified = notes.clone();
