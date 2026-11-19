@@ -24,6 +24,9 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod observation;
+pub use observation::{observe, Observation, ObservationStatus};
+
 const LOCK: &str = "session.lock";
 const MARKER: &str = "compaction.json";
 const RESULT: &str = "compaction.result.json";

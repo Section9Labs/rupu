@@ -981,17 +981,32 @@ async fn get_session(
                 serde_json::json!(who.derived),
             );
         }
-        let (live, last) = {
+        let (observation, last) = {
             let dir = dir.clone();
             crate::api::runs::blocking(move || {
-                let live = compaction::live(&dir, rupu_launch::proc::process_alive)
-                    .map_err(|e| ApiError::internal(format!("compaction marker: {e}")))?;
-                Ok((live, compaction::last_result(&dir)))
+                // A GET observes published bytes; it must not create a write
+                // lock or clean up stale markers in a recorded/read-only home.
+                Ok((
+                    compaction::observe(&dir, rupu_launch::proc::process_alive),
+                    compaction::last_result(&dir),
+                ))
             })
             .await?
         };
-        map.insert("compacting".to_string(), serde_json::json!(live.is_some()));
+        let live = if observation.status == compaction::ObservationStatus::Live {
+            observation.marker.as_ref()
+        } else {
+            None
+        };
+        map.insert(
+            "compacting".to_string(),
+            serde_json::json!(observation.compacting()),
+        );
         map.insert("compaction".to_string(), serde_json::json!(live));
+        map.insert(
+            "compaction_observation".to_string(),
+            serde_json::json!(observation),
+        );
         map.insert("last_compaction".to_string(), serde_json::json!(last));
     }
     crate::codename::inject_codename(&mut val, &dto.session_id, Some(&dto.agent_name));
@@ -1590,6 +1605,72 @@ pub(crate) async fn compact_session(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn session_get_observes_compaction_without_writes_or_hiding_readable_history() {
+        use tower::ServiceExt;
+        let global = tempfile::tempdir().unwrap();
+        let id = "ses_compaction_observe";
+        let dir = global.path().join("sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = serde_json::json!({"session_id": id, "status": "idle", "agent_name": "reader", "runs": []}).to_string();
+        std::fs::write(dir.join("session.json"), &session).unwrap();
+        // Deterministically impossible to write-open. Observation must not
+        // acquire this lock; locked mutation checks must continue refusing it.
+        std::fs::create_dir(dir.join("session.lock")).unwrap();
+        let state = AppState::new(global.path().into(), rupu_config::PricingConfig::default());
+        let app = routes().with_state(state.clone());
+        for (bytes, expected_status, expected_compacting) in [
+            (None, "missing", serde_json::json!(false)),
+            (
+                Some(b"invalid marker".to_vec()),
+                "unavailable",
+                serde_json::Value::Null,
+            ),
+            (
+                Some(
+                    serde_json::to_vec(&compaction::Compaction {
+                        id: "cmp_stale".into(),
+                        pid: u32::MAX,
+                        pid_start: Some(1),
+                        started_at: "2026-11-18T00:00:00Z".into(),
+                    })
+                    .unwrap(),
+                ),
+                "stale",
+                serde_json::json!(false),
+            ),
+        ] {
+            if let Some(bytes) = &bytes {
+                std::fs::write(dir.join("compaction.json"), bytes).unwrap();
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/api/sessions/{id}?host=local"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["session_id"], id);
+            assert_eq!(value["compaction_observation"]["status"], expected_status);
+            assert_eq!(value["compacting"], expected_compacting);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("session.json")).unwrap(),
+                session
+            );
+            assert_eq!(std::fs::read(dir.join("compaction.json")).ok(), bytes);
+            assert!(dir.join("session.lock").is_dir());
+            assert!(refuse_while_compacting(&state, id).await.is_err());
+        }
+    }
 
     #[tokio::test]
     async fn archive_sort_precedes_paging_for_instance_and_project_sessions() {
