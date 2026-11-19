@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 schemars.workspace = true
-rupu-project-notes = { path = "../rupu-project-notes" }
 toml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
