@@ -458,20 +458,21 @@ fn selected_leaf_path(f: &Fixture, catalog: &Reply) -> PathBuf {
 fn lease_sibling_must_contain_only_one_regular_unlinked_empty_marker() {
     use rupu_runtime::managed_execution::LEASE_FILE_NAME;
     let tmp = tempfile::tempdir().unwrap();
-    let folder = File::open(tmp.path()).unwrap();
-    let marker = tmp.path().join(LEASE_FILE_NAME);
-    assert!(!execution_lease_only(tmp.path(), &folder));
+    let path = tmp.path().canonicalize().unwrap();
+    let folder = File::open(&path).unwrap();
+    let marker = path.join(LEASE_FILE_NAME);
+    assert!(!execution_lease_only(&path, &folder));
     fs::write(&marker, b"value").unwrap();
-    assert!(!execution_lease_only(tmp.path(), &folder));
+    assert!(!execution_lease_only(&path, &folder));
     fs::write(&marker, []).unwrap();
-    assert!(execution_lease_only(tmp.path(), &folder));
+    assert!(execution_lease_only(&path, &folder));
     let outside = tempfile::NamedTempFile::new().unwrap();
     fs::remove_file(&marker).unwrap();
     fs::hard_link(outside.path(), &marker).unwrap();
-    assert!(!execution_lease_only(tmp.path(), &folder));
+    assert!(!execution_lease_only(&path, &folder));
     fs::remove_file(&marker).unwrap();
     std::os::unix::fs::symlink(outside.path(), &marker).unwrap();
-    assert!(!execution_lease_only(tmp.path(), &folder));
+    assert!(!execution_lease_only(&path, &folder));
 }
 #[test]
 fn directory_scope_reads_exact_registration_and_detects_replacement() {
