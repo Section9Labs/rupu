@@ -322,14 +322,29 @@ fn limits_preserve_existing_state() {
     ));
     assert_eq!(s.history("n1", 0, 1).unwrap().total, 128);
 }
+// Start from one actual created record and expand a valid retained-history
+// fixture. The boundary under test is a real subsequent domain mutation; avoid
+// 128 redundant durable writes merely to arrange an 8-MiB test precondition.
+fn capacity_fixture(f: &Fixture, count: usize) {
+    f.store()
+        .create(create("n0", &"x".repeat(MAX_NOTE_BYTES)))
+        .unwrap();
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.manifest()).unwrap()).unwrap();
+    let first = state["notes"]["n0"].clone();
+    for i in 1..count {
+        let id = format!("n{i}");
+        let mut history = first.clone();
+        history[0]["record"]["note_id"] = serde_json::json!(id);
+        state["notes"][&id] = history;
+    }
+    fs::write(f.manifest(), serde_json::to_vec(&state).unwrap()).unwrap();
+}
 #[test]
 fn aggregate_project_budget_cannot_be_bypassed_by_valid_notes() {
     let f = Fixture::new();
+    capacity_fixture(&f, MAX_PROJECT_BYTES / MAX_NOTE_BYTES);
     let s = f.store();
-    let content = "x".repeat(MAX_NOTE_BYTES);
-    for i in 0..MAX_PROJECT_BYTES / MAX_NOTE_BYTES {
-        s.create(create(&format!("n{i}"), &content)).unwrap();
-    }
     let before = fs::read(f.manifest()).unwrap();
     assert!(matches!(
         s.create(create("overflow", "one")),
@@ -337,6 +352,64 @@ fn aggregate_project_budget_cannot_be_bypassed_by_valid_notes() {
     ));
     assert_eq!(before, fs::read(f.manifest()).unwrap());
 }
+#[test]
+fn archive_reserves_capacity_for_restore_against_other_writes() {
+    let f = Fixture::new();
+    capacity_fixture(&f, MAX_PROJECT_BYTES / MAX_NOTE_BYTES - 2);
+    let s = f.store();
+    let archived = s.set_archived("n0", 1, true).unwrap();
+    assert!(archived.archived);
+    let before = fs::read(f.manifest()).unwrap();
+    assert!(matches!(
+        s.create(create("would_consume_restore_reservation", "one")),
+        Err(NotesError::LimitExceeded(_))
+    ));
+    assert_eq!(before, fs::read(f.manifest()).unwrap());
+    let restored = s.set_archived("n0", 2, false).unwrap();
+    assert!(!restored.archived);
+    assert_eq!(restored.revision, 3);
+}
+#[test]
+fn archive_refuses_without_room_for_restore_revision() {
+    let f = Fixture::new();
+    let s = f.store();
+    s.create(create("n1", "first")).unwrap();
+    for revision in 1..126 {
+        s.update(
+            "n1",
+            UpdateNote {
+                expected_revision: revision,
+                title: "Architecture".into(),
+                content: revision.to_string(),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(s.read("n1", None).unwrap().revision, 126);
+    assert_eq!(s.set_archived("n1", 126, true).unwrap().revision, 127);
+    assert_eq!(s.set_archived("n1", 127, false).unwrap().revision, 128);
+    assert!(matches!(
+        s.set_archived("n1", 128, true),
+        Err(NotesError::LimitExceeded(_))
+    ));
+    assert!(!s.read("n1", None).unwrap().archived);
+}
+#[test]
+fn import_storage_error_precedes_source_read() {
+    let f = Fixture::new();
+    f.store().create(create("n1", "a")).unwrap();
+    fs::write(f.manifest(), b"broken").unwrap();
+    // Source is missing too, but corruption must not be masked as a source error.
+    let result = f.store().import(ImportNote {
+        note_id: "new".into(),
+        title: "New".into(),
+        relative_path: ".rupu/memory/missing.md".into(),
+        expected_sha256: sha("x"),
+    });
+    assert!(matches!(result, Err(NotesError::Corrupt)));
+    assert_eq!(fs::read(f.manifest()).unwrap(), b"broken");
+}
+
 #[test]
 fn corrupt_manifest_is_not_overwritten_or_hidden() {
     let f = Fixture::new();
