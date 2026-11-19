@@ -2083,26 +2083,6 @@ async fn resolve_send_skills(
     Ok(invoked)
 }
 
-async fn launch_turn(
-    global: &Path,
-    session_id: &str,
-    prompt: String,
-    operator_skills: Vec<rupu_skills::FrozenSkill>,
-    detach: bool,
-    view: Option<LiveViewMode>,
-) -> anyhow::Result<()> {
-    launch_turn_with_notes(
-        global,
-        session_id,
-        prompt,
-        operator_skills,
-        None,
-        detach,
-        view,
-    )
-    .await
-}
-
 async fn launch_turn_with_notes(
     global: &Path,
     session_id: &str,
