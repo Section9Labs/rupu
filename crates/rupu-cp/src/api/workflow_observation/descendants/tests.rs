@@ -381,7 +381,7 @@ fn catalog_selection_cannot_cross_parent_or_workflow_owner() {
     assert!(catalog(&f.s, FLOW, "ws_other", q, &CancellationToken::new()).is_err());
 }
 #[test]
-fn inline_subagent_owns_nested_subdirectory_without_global_run_directory() {
+fn inline_grandchild_survives_execution_lease_but_not_a_competing_store() {
     let mut f = fixture();
     let inline = f.dir.join("sub/run_inline/transcript.jsonl");
     fs::create_dir_all(inline.parent().unwrap()).unwrap();
@@ -412,10 +412,66 @@ fn inline_subagent_owns_nested_subdirectory_without_global_run_directory() {
     let next = page(&f, None, 50).unwrap();
     assert_eq!(next.parent_run_id, "run_inline");
     assert_eq!(next.records[0].child_run_id, "run_grand");
-    let selected = selected(&f, &next, 0).unwrap();
-    assert_eq!(selected.authority.leaf_path(), grand.to_str().unwrap());
-    fs::create_dir_all(f.s.run_store.root.join("run_inline")).unwrap();
-    assert!(page(&f, None, 50).is_err());
+    let selected_grandchild = selected(&f, &next, 0).unwrap();
+    assert_eq!(
+        selected_grandchild.authority.leaf_path(),
+        grand.to_str().unwrap()
+    );
+    // An execution entry for an inline child creates a lease-only sibling.
+    // Neither a held lease nor its file after completion is a child catalog.
+    let lease =
+        rupu_runtime::managed_execution::ExecutionLease::claim(&f.s.run_store.root, "run_inline")
+            .unwrap();
+    let still_inline = page(&f, None, 50).unwrap();
+    assert_eq!(still_inline.records[0].child_run_id, "run_grand");
+    assert_eq!(selected_leaf_path(&f, &still_inline), grand);
+    drop(lease);
+    let active = f.s.run_store.root.join("run_inline");
+    let marker = active.join(rupu_runtime::managed_execution::LEASE_FILE_NAME);
+    let catalog = page(&f, None, 50).unwrap();
+    assert_eq!(selected_leaf_path(&f, &catalog), grand);
+    // A newly competing catalog invalidates even a previously issued selection.
+    fs::write(active.join("children.jsonl"), []).unwrap();
+    assert!(matches!(page(&f, None, 50), Err(e) if e.1 == "descendant_parent_store_ambiguous"));
+    assert!(
+        matches!(selected(&f, &catalog, 0), Err(e) if e.1 == "descendant_parent_store_ambiguous")
+    );
+    fs::remove_file(active.join("children.jsonl")).unwrap();
+    let archive = f.s.run_store.archive_root().join("run_inline");
+    fs::create_dir_all(&archive).unwrap();
+    assert!(matches!(page(&f, None, 50), Err(e) if e.1 == "descendant_parent_store_ambiguous"));
+    fs::rename(
+        marker,
+        archive.join(rupu_runtime::managed_execution::LEASE_FILE_NAME),
+    )
+    .unwrap();
+    fs::remove_dir(&active).unwrap();
+    assert!(matches!(page(&f, None, 50), Err(e) if e.1 == "descendant_parent_store_ambiguous"));
+    fs::remove_dir_all(archive).unwrap();
+    fs::create_dir(&active).unwrap();
+    assert!(matches!(page(&f, None, 50), Err(e) if e.1 == "descendant_parent_store_ambiguous"));
+}
+fn selected_leaf_path(f: &Fixture, catalog: &Reply) -> PathBuf {
+    PathBuf::from(selected(f, catalog, 0).unwrap().authority.leaf_path())
+}
+#[test]
+fn lease_sibling_must_contain_only_one_regular_unlinked_empty_marker() {
+    use rupu_runtime::managed_execution::LEASE_FILE_NAME;
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = File::open(tmp.path()).unwrap();
+    let marker = tmp.path().join(LEASE_FILE_NAME);
+    assert!(!execution_lease_only(tmp.path(), &folder));
+    fs::write(&marker, b"value").unwrap();
+    assert!(!execution_lease_only(tmp.path(), &folder));
+    fs::write(&marker, []).unwrap();
+    assert!(execution_lease_only(tmp.path(), &folder));
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::remove_file(&marker).unwrap();
+    fs::hard_link(outside.path(), &marker).unwrap();
+    assert!(!execution_lease_only(tmp.path(), &folder));
+    fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &marker).unwrap();
+    assert!(!execution_lease_only(tmp.path(), &folder));
 }
 #[test]
 fn directory_scope_reads_exact_registration_and_detects_replacement() {

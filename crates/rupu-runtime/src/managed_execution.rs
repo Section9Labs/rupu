@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const FILE_NAME: &str = "managed-execution.json";
+/// Zero-length file held with an exclusive flock during execution.
+pub const LEASE_FILE_NAME: &str = "managed.execution.lock";
 const SCHEMA: &str = "rupu.managed_execution.v1";
 const MAX_BYTES: u64 = 8192;
 
@@ -50,7 +52,7 @@ impl ExecutionLease {
         let root = crate::retention_lease::open_directory(&directory)?;
         let file = File::from(openat(
             &root,
-            "managed.execution.lock",
+            LEASE_FILE_NAME,
             OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?);
@@ -62,7 +64,7 @@ impl ExecutionLease {
             ));
         }
         flock(&file, FlockOperation::NonBlockingLockExclusive)?;
-        let named = statat(&root, "managed.execution.lock", AtFlags::SYMLINK_NOFOLLOW)?;
+        let named = statat(&root, LEASE_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW)?;
         if named.st_dev as u64 != meta.dev() || named.st_ino as u64 != meta.ino() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
