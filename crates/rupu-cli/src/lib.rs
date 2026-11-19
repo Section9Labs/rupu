@@ -199,6 +199,8 @@ pub enum Cmd {
         #[command(subcommand)]
         action: cmd::config::Action,
     },
+    /// Shared revisioned notes for an exact registered project.
+    ProjectNotes(cmd::project_notes::Args),
     /// Customers: group projects under a customer with its own config layer.
     Customer {
         #[command(subcommand)]
@@ -551,6 +553,7 @@ pub async fn run(args: Vec<String>) -> ExitCode {
             cmd::transcript::handle(action, cli.format, cli.absolute, cli.all_columns).await
         }
         Cmd::Config { action } => cmd::config::handle(action).await,
+        Cmd::ProjectNotes(args) => cmd::project_notes::handle(args, cli.format).await,
         Cmd::Customer { action } => cmd::customer::handle(action, cli.format).await,
         Cmd::Ui { action } => cmd::ui::handle(action, cli.format).await,
         Cmd::Cleanup(args) => cmd::cleanup::handle(args, cli.format).await,
@@ -626,6 +629,7 @@ fn ensure_output_format_supported(
             format,
             &[output::formats::OutputFormat::Table],
         ),
+        Cmd::ProjectNotes(_) => cmd::project_notes::ensure_output_format(format),
         Cmd::Customer { action } => cmd::customer::ensure_output_format(action, format),
         Cmd::Ui { action } => cmd::ui::ensure_output_format(action, format),
         Cmd::Cleanup(_) => cmd::cleanup::ensure_output_format(format),

@@ -441,8 +441,10 @@ async fn scoped_read_default_provenance_is_frozen_and_explicit_choices_never_exp
         Some(rupu_agent::builtin::SESSION_TOOLS_PRESET)
     );
     assert_eq!(default.written_version(), 6);
-    assert_eq!(default.scoped_reads_version, Some(1));
+    assert_eq!(default.scoped_reads_version, Some(2));
     let names = [
+        "project.notes.list",
+        "project.notes.read",
         "session.context",
         "session.workflows",
         "run.inspect",
@@ -471,7 +473,7 @@ async fn scoped_read_default_provenance_is_frozen_and_explicit_choices_never_exp
             .unwrap();
         assert!(custom.builtin_tools_preset.is_none());
         assert_eq!(custom.written_version(), 6);
-        assert_eq!(custom.scoped_reads_version, Some(1));
+        assert_eq!(custom.scoped_reads_version, Some(2));
         let frozen = custom.agent_tools.clone();
         assert_eq!(session_agent_spec(&global, &custom).unwrap().tools, frozen);
         assert_eq!(
@@ -652,7 +654,7 @@ async fn private_approval_handoff_allows_exact_ask_preparation_without_worker() 
     assert!(record.builtin_harness);
     // The verified Ask handoff does not replace scoped-reader provenance or
     // widen an explicit empty tool selection in this combined runtime.
-    assert_eq!(record.scoped_reads_version, Some(1));
+    assert_eq!(record.scoped_reads_version, Some(2));
     assert_eq!(record.written_version(), 6);
     assert_eq!(
         record.builtin_tools_preset.as_deref(),
@@ -666,7 +668,7 @@ async fn private_approval_handoff_allows_exact_ask_preparation_without_worker() 
         &empty_request, global.clone(), project, true,
     ).await.unwrap();
     assert_eq!(empty.agent_tools, Some(Vec::new()));
-    assert_eq!(empty.scoped_reads_version, Some(1));
+    assert_eq!(empty.scoped_reads_version, Some(2));
     assert_eq!(empty.written_version(), 6);
     assert!(empty.builtin_tools_preset.is_none());
     assert_eq!(record.workspace_id, ws.id);
@@ -872,4 +874,30 @@ async fn named_account_effort_unknown_alias_rejected_before_session_write() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn project_note_readers_require_current_creation_or_deliberate_exact_selection() {
+    use rupu_runtime::session_settings::SessionSettings;
+    let settings = SessionSettings::default();
+    let inherited = vec!["*".into(), "project.*".into(), "project.notes.*".into()];
+    for version in [None, Some(1), Some(99)] {
+        let selected = selected_session_reads(version, Some(&inherited), &settings);
+        assert!(!selected.iter().any(|name| name.starts_with("project.notes.")));
+    }
+    let selected = selected_session_reads(Some(2), Some(&inherited), &settings);
+    assert!(selected.iter().any(|name| name == "project.notes.list"));
+    assert!(selected.iter().any(|name| name == "project.notes.read"));
+    assert!(selected_session_reads(Some(2), Some(&[]), &settings).is_empty());
+    let reviewed = SessionSettings {
+        revision: 1,
+        tools: Some(vec!["*".into(), "project.notes.list".into()]),
+        ..Default::default()
+    };
+    for version in [None, Some(1)] {
+        let selected = selected_session_reads(version, reviewed.tools.as_deref(), &reviewed);
+        assert!(selected.iter().any(|name| name == "project.notes.list"));
+        assert!(!selected.iter().any(|name| name == "project.notes.read"));
+    }
+    assert!(selected_session_reads(Some(99), reviewed.tools.as_deref(), &reviewed).is_empty());
 }

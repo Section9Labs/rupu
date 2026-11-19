@@ -32,6 +32,7 @@ pub mod message;
 pub mod models;
 pub mod netflow;
 pub mod node;
+pub mod project_notes;
 pub mod repos;
 pub mod retention;
 pub mod run;

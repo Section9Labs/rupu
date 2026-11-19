@@ -61,6 +61,8 @@ fn every_tool_impl_has_a_catalog_descriptor() {
     // actual catalog entry resolves to its identical descriptor pointer.
     let session_family = [
         &rupu_tools::session_reads::CONTEXT,
+        &rupu_tools::session_reads::PROJECT_NOTES,
+        &rupu_tools::session_reads::PROJECT_NOTE_READ,
         &rupu_tools::session_reads::WORKFLOWS,
         &rupu_tools::session_reads::INSPECT,
         &rupu_tools::session_reads::NETFLOWS,
@@ -279,6 +281,7 @@ impl rupu_tools::ports::SessionReadPort for DescriptorSessionReads {
         matches!(
             name,
             "session.context" | "session.workflows" | "run.inspect" | "run.netflows"
+                | "project.notes.list" | "project.notes.read"
         )
     }
     fn read(

@@ -98,6 +98,8 @@ pub static ALL: &[&ToolDescriptor] = &[
     // a run's skills
     &crate::skills::LOAD,
     &crate::session_reads::CONTEXT,
+    &crate::session_reads::PROJECT_NOTES,
+    &crate::session_reads::PROJECT_NOTE_READ,
     &crate::session_reads::WORKFLOWS,
     &crate::session_reads::INSPECT,
     &crate::session_reads::NETFLOWS,

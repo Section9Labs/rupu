@@ -122,6 +122,9 @@ impl SessionStarter for SubprocessSessionStarter {
     fn supports_session_scoped_reads(&self) -> bool {
         true
     }
+    fn supports_session_project_note_reads(&self) -> bool {
+        true
+    }
     fn supports_session_tool_ceiling(&self) -> bool {
         true
     }
