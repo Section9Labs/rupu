@@ -433,6 +433,7 @@ fn operator_send_logs_an_operator_line_and_delivers_it() {
         serde_json::json!({
             "id": r.id(), "ts": r.message.ts, "kind": "operator", "from": "operator",
             "to": "step:scan", "body": "focus on 10.0.0.5", "urgent": true,
+            "direct_route": {"sender":{"address":"operator"},"recipient":{"address":"lynx#1","run_id":"r1"}},
             "delivery": {"resolved": ["lynx#1"]}, "via": "cp", "viewer": "matt"
         })
     );
