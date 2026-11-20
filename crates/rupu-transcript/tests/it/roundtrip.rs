@@ -175,6 +175,7 @@ fn roundtrip_run_complete_error_with_reason() {
 fn roundtrip_message_and_injected_with_a_pinned_wire_shape() {
     use rupu_transcript::{MessageDirection, MessageVia};
     let sent = Event::Message {
+        reply_to: None,
         id: "msg_01".into(),
         direction: MessageDirection::Sent,
         from: "lynx#1".into(),
@@ -196,6 +197,13 @@ fn roundtrip_message_and_injected_with_a_pinned_wire_shape() {
             "body": "hi", "via": "tool", "delivery": {"resolved": ["otter#1"]}
         }})
     );
+    for direction in ["sent", "received"] {
+        let mut wire = serde_json::to_value(&sent).unwrap();
+        wire["data"]["reply_to"] = serde_json::json!("msg_original");
+        wire["data"]["direction"] = serde_json::json!(direction);
+        let decoded: Event = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
     let injected = Event::Injected {
         source: "mailbox:otter#1".into(),
         kind: "message".into(),

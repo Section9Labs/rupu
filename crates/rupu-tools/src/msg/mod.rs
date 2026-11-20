@@ -37,7 +37,8 @@ fn msg_send_schema() -> Value {
                 "type": "string",
                 "description": "Recipient: a participant, role:<agent>, step:<id>, parent, lead, operator or broadcast"
             },
-            "body": { "type": "string" }
+            "body": { "type": "string" },
+            "reply_to": { "type": "string", "description": "Optional Message ID on an incoming direct message. Respond only to its original sender." }
         }
     })
 }
@@ -54,13 +55,23 @@ impl Tool for MsgSendTool {
     }
 
     async fn invoke(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        deny_unknown(&input, &["to", "body"])?;
+        deny_unknown(&input, &["to", "body", "reply_to"])?;
+        let reply_to = input
+            .get("reply_to")
+            .map(|_| req_str(&input, "reply_to").map(str::to_owned))
+            .transpose()?;
         let to = Address::parse(req_str(&input, "to")?)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let body = req_str(&input, "body")?.to_string();
-        Ok(match on_bus(bus(ctx)?, move |b| b.send(&to, &body)).await {
-            Ok(r) => sent(r, json!({ "sent": true })),
-            Err(e) => not_sent("msg.send", e),
-        })
+        Ok(
+            match on_bus(bus(ctx)?, move |b| {
+                b.send_with_reply(&to, &body, reply_to.as_deref())
+            })
+            .await
+            {
+                Ok(r) => sent(r, json!({ "sent": true })),
+                Err(e) => not_sent("msg.send", e),
+            },
+        )
     }
 }

@@ -2452,6 +2452,8 @@ mod tests {
             .send(
                 "lead",
                 &rupu_fleet::FleetMessage {
+                    reply_to: None,
+                    reply_recipient: None,
                     from: "worker-1".into(),
                     ts: "2026-10-05T11:59:00Z".into(),
                     body: "port 22 open on 10.0.0.5".into(),

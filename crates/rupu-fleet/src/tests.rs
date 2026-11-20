@@ -971,3 +971,160 @@ fn expected_run_rejects_groups_missing_and_departed_recipients() {
     ));
     assert!(messages(&op).is_empty());
 }
+
+#[test]
+fn reply_requires_the_seen_message_and_both_recorded_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = joined(
+        tmp.path(),
+        "lead",
+        member("review", "run_parent", None, None),
+    );
+    let b = joined(
+        tmp.path(),
+        "heron",
+        member("helper", "run_child", None, Some("run_parent")),
+    );
+    let c = joined(
+        tmp.path(),
+        "lynx",
+        member("observer", "run_other", None, None),
+    );
+    let original = a
+        .send(&Address::parse("heron").unwrap(), "Review the branch")
+        .unwrap();
+    let ids = [original.id().to_string()];
+    let reply = |bus: &Bus, to: Address| bus.send_with_reply(&to, "Reviewed", Some(original.id()));
+    assert!(
+        reply(&b, Address::Parent).is_err(),
+        "routing does not imply Seen"
+    );
+    c.mark_seen(&ids, "lynx", 1).unwrap();
+    assert!(reply(&c, Address::Lead).is_err());
+    b.mark_seen(&ids, "heron", 2).unwrap();
+    assert!(reply(&b, Address::parse("lynx").unwrap()).is_err());
+    assert!(reply(&b, Address::Broadcast).is_err());
+    let separate = tempfile::tempdir().unwrap();
+    let elsewhere = joined(
+        separate.path(),
+        "heron",
+        member("helper", "run_child", None, None),
+    );
+    assert!(reply(&elsewhere, Address::Lead).is_err());
+    assert_eq!(
+        messages(&a).len(),
+        1,
+        "rejection has no message side effects"
+    );
+    let reply_record = reply(&b, Address::Parent).unwrap();
+    assert_eq!(
+        reply_record.message.refs.reply_to.as_deref(),
+        Some(original.id())
+    );
+    let incoming = a.mailbox.drain("lead").unwrap();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0].reply_to.as_deref(), Some(original.id()));
+    joined(tmp.path(), "lead", member("review", "run_next", None, None));
+    assert!(
+        reply(&b, Address::Parent).is_err(),
+        "the parent slot now belongs to a different run"
+    );
+    assert!(b.send(&Address::Parent, "ordinary follow-up").is_ok());
+}
+
+#[test]
+fn reply_cannot_reuse_another_execution_or_unaddressed_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = joined(
+        tmp.path(),
+        "lead",
+        member("review", "run_parent", None, None),
+    );
+    let b = joined(
+        tmp.path(),
+        "heron",
+        Member {
+            work_execution_id: Some("exec_1".into()),
+            ..member("helper", "run_child", None, None)
+        },
+    );
+    let original = a.send(&Address::parse("heron").unwrap(), "Review").unwrap();
+    let broadcast = a.send(&Address::Broadcast, "Everyone review").unwrap();
+    let missed = a
+        .send(&Address::parse("missing").unwrap(), "Unroutable")
+        .unwrap();
+    for message in [&original, &broadcast, &missed] {
+        b.mark_seen(&[message.id().into()], "heron", 1).unwrap();
+    }
+    for anchor in [broadcast.id(), missed.id(), "msg_bad"] {
+        assert!(b
+            .send_with_reply(&Address::Lead, "answer", Some(anchor))
+            .is_err());
+    }
+    let replacement = joined(
+        tmp.path(),
+        "heron",
+        Member {
+            work_execution_id: Some("exec_2".into()),
+            ..member("helper", "run_child", None, None)
+        },
+    );
+    for bus in [&b, &replacement] {
+        assert!(bus
+            .send_with_reply(&Address::Lead, "answer", Some(original.id()))
+            .is_err());
+    }
+}
+
+#[test]
+fn old_unbound_messages_remain_readable_without_inventing_a_reply_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sender = joined(tmp.path(), "lead", member("review", "run_a", None, None));
+    let reader = joined(tmp.path(), "heron", member("helper", "run_b", None, None));
+    let original = sender
+        .send(&Address::parse("heron").unwrap(), "hello")
+        .unwrap();
+    let mut legacy = serde_json::to_value(LogLine::Msg(original.message.clone())).unwrap();
+    legacy.as_object_mut().unwrap().remove("direct_route");
+    std::fs::write(sender.log_path(), format!("{legacy}\n")).unwrap();
+    reader
+        .mark_seen(&[original.id().into()], "heron", 1)
+        .unwrap();
+    assert!(reader
+        .send_with_reply(&Address::Lead, "reply", Some(original.id()))
+        .is_err());
+    assert_eq!(messages(&sender)[0].body, "hello");
+    assert!(reader
+        .send(&Address::Lead, "hello back")
+        .unwrap()
+        .message
+        .refs
+        .reply_to
+        .is_none());
+}
+
+#[test]
+fn linked_reply_fails_closed_when_the_participant_ledger_is_incomplete() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = joined(tmp.path(), "lead", member("review", "run_a", None, None));
+    let b = joined(
+        tmp.path(),
+        "reviewer",
+        member("reviewer", "run_b", None, None),
+    );
+    let message = a
+        .send(&Address::parse("reviewer").unwrap(), "Confirm")
+        .unwrap();
+    b.mark_seen(&[message.id().into()], "reviewer", 1).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(b.participants_path())
+        .unwrap()
+        .write_all(br#"{"t":"joined","address":"lead""#)
+        .unwrap();
+    assert!(b
+        .send_with_reply(&Address::Lead, "Done", Some(message.id()))
+        .is_err());
+    assert_eq!(messages(&a).len(), 1);
+}

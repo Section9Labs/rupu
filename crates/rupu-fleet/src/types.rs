@@ -180,6 +180,10 @@ pub enum DirectiveEvent {
 /// the broadcast log).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FleetMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_recipient: Option<crate::MessageActor>,
     /// The message-log id; absent on a message written before the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,

@@ -3565,6 +3565,7 @@ async fn run_agent_inner(
                                     })?;
                                 }
                                 DerivedEvent::MessageSent {
+                                    reply_to,
                                     id,
                                     from,
                                     from_codename,
@@ -3575,6 +3576,7 @@ async fn run_agent_inner(
                                     delivery,
                                 } => {
                                     writer.write(&Event::Message {
+                                        reply_to,
                                         id,
                                         direction: rupu_transcript::MessageDirection::Sent,
                                         from,
@@ -4037,6 +4039,7 @@ fn record_injection(
             continue;
         }
         writer.write(&Event::Message {
+            reply_to: m.reply_to.clone(),
             id: m.id.clone(),
             direction: rupu_transcript::MessageDirection::Received,
             from: m.from.clone(),

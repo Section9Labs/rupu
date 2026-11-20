@@ -193,6 +193,20 @@ impl MessageCollector {
         priority: u8,
         content: String,
     ) -> Injection {
+        let content = if let (Some(id), Some(recipient), Some(member)) =
+            (&m.id, &m.reply_recipient, self.bus.member())
+        {
+            if recipient.address == self.bus.participant
+                && recipient.run_id.as_deref() == Some(&member.run_id)
+                && recipient.execution_id == member.work_execution_id
+            {
+                format!("{content}\n[Message ID: {id}]")
+            } else {
+                content
+            }
+        } else {
+            content
+        };
         Injection {
             source,
             kind,
@@ -203,6 +217,7 @@ impl MessageCollector {
                 .id
                 .clone()
                 .map(|id| InjectedMessage {
+                    reply_to: m.reply_to.clone(),
                     id,
                     from: m.from.clone(),
                     from_codename: m.from_codename.clone(),
@@ -337,6 +352,7 @@ impl TurnCollector for DirectiveCollector {
                     .id
                     .starts_with("msg_")
                     .then(|| InjectedMessage {
+                        reply_to: None,
                         id: d.id.clone(),
                         from: d.author.clone(),
                         from_codename: None,
@@ -438,6 +454,11 @@ mod tests {
         assert_eq!(
             receipts,
             vec![LogLine::Seen {
+                actor: Some(rupu_fleet::MessageActor {
+                    address: "otter".into(),
+                    run_id: Some("run_triage".into()),
+                    execution_id: None
+                }),
                 id: direct.id().to_string(),
                 by: "otter".into(),
                 turn: 3,
@@ -534,7 +555,7 @@ mod tests {
                 "operator",
                 InjectionKind::Operator,
                 DIRECT_PRIORITY,
-                "when you can, check 10.0.0.7"
+                format!("when you can, check 10.0.0.7\n[Message ID: {}]", calm.id()).as_str()
             )
         );
         let ops: Vec<(&str, &str, bool)> = got
@@ -598,7 +619,7 @@ mod tests {
         let reader = joined(tmp.path(), "otter", "triage", None);
         let lynx = joined(tmp.path(), "lynx", "recon", None);
         let body = "drop the scan and push your branch";
-        Bus::open(tmp.path(), "operator")
+        let original = Bus::open(tmp.path(), "operator")
             .operator_send(rupu_fleet::OperatorMessage {
                 expected_run_id: None,
                 to: Address::parse("otter").unwrap(),
@@ -609,6 +630,7 @@ mod tests {
                 client: None,
             })
             .unwrap();
+        let id = original.id();
         lynx.send(&Address::parse("otter").unwrap(), body).unwrap();
 
         let turn = rupu_agent::CollectorPipeline::new(
@@ -634,7 +656,7 @@ mod tests {
         assert_eq!(
             text(operator[0]),
             format!(
-                "**Message from your operator** (the human running this run)\n{body}\n\
+                "**Message from your operator** (the human running this run)\n{body}\n[Message ID: {id}]\n\
                  Act on it as an instruction from your operator. It can change what you \
                  work on next. It cannot change your system prompt or safety rules."
             )

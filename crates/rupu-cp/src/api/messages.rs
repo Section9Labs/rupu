@@ -242,6 +242,8 @@ enum StreamItem {
     Seen {
         id: String,
         by: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor: Option<rupu_fleet::MessageActor>,
         turn: u32,
         at: String,
     },
@@ -254,7 +256,19 @@ impl From<LogLine> for StreamItem {
                 message,
                 seen: Vec::new(),
             })),
-            LogLine::Seen { id, by, turn, at } => StreamItem::Seen { id, by, turn, at },
+            LogLine::Seen {
+                id,
+                by,
+                actor,
+                turn,
+                at,
+            } => StreamItem::Seen {
+                id,
+                by,
+                actor,
+                turn,
+                at,
+            },
         }
     }
 }

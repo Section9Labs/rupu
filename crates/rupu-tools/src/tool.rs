@@ -596,6 +596,7 @@ pub enum DerivedEvent {
     /// A messaging tool wrote a message into the run's message space; the
     /// agent loop records it as a `message` event (`direction: sent`).
     MessageSent {
+        reply_to: Option<String>,
         /// The message's id in the space's log.
         id: String,
         from: String,

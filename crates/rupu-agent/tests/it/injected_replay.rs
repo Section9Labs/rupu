@@ -45,6 +45,7 @@ impl TurnCollector for Scripted {
                 priority: 200,
                 content: format!("from lynx#1 at t: note {} ==> fenced", ctx.turn_index),
                 messages: vec![InjectedMessage {
+                    reply_to: None,
                     id,
                     from: "lynx#1".into(),
                     from_codename: None,
@@ -330,6 +331,7 @@ impl TurnCollector for FromOperator {
             priority: 250,
             content: "URGENT: read notes.txt first".into(),
             messages: vec![InjectedMessage {
+                reply_to: None,
                 id: "msg_op".into(),
                 from: "operator".into(),
                 from_codename: None,

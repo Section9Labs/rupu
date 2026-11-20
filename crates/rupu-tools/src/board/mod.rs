@@ -253,6 +253,9 @@ pub(crate) fn sent(receipt: SendReceipt, mut fields: Value) -> ToolOutput {
     let delivery = serde_json::to_value(&m.delivery).unwrap_or(Value::Null);
     if let Value::Object(map) = &mut fields {
         map.insert("id".into(), json!(m.id));
+        if let Some(id) = &m.refs.reply_to {
+            map.insert("reply_to".into(), json!(id));
+        }
         if let Some(to) = &m.to {
             map.insert("to".into(), json!(to));
         }
@@ -268,6 +271,7 @@ pub(crate) fn sent(receipt: SendReceipt, mut fields: Value) -> ToolOutput {
         ));
     }
     out.derived = Some(DerivedEvent::MessageSent {
+        reply_to: m.refs.reply_to,
         id: m.id,
         from: m.from,
         from_codename: m.from_codename,

@@ -406,6 +406,8 @@ mod tests {
 
     fn msg(body: &str) -> FleetMessage {
         FleetMessage {
+            reply_to: None,
+            reply_recipient: None,
             from: "lead".into(),
             ts: "2026-10-01T00:00:00Z".into(),
             body: body.into(),

@@ -84,6 +84,23 @@ pub struct Delivery {
     pub undelivered: Vec<Undelivered>,
 }
 
+/// Recorded identity at a direct message boundary. The operator has a reserved
+/// address and no run. A run address may be reused by subsequent executions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageActor {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectRoute {
+    pub sender: MessageActor,
+    pub recipient: MessageActor,
+}
+
 /// One message (`{"t":"msg", …}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogMessage {
@@ -106,6 +123,8 @@ pub struct LogMessage {
     #[serde(default, skip_serializing_if = "Refs::is_empty")]
     pub refs: Refs,
     pub delivery: Delivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_route: Option<DirectRoute>,
     /// Where an operator message was sent from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<OperatorVia>,
@@ -138,6 +157,8 @@ pub enum LogLine {
     Seen {
         id: String,
         by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageActor>,
         turn: u32,
         at: String,
     },

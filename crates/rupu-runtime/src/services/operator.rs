@@ -118,6 +118,8 @@ pub struct MessageView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeenView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<rupu_fleet::MessageActor>,
     pub by: String,
     pub turn: u32,
     pub at: String,
@@ -501,9 +503,15 @@ fn fold(lines: Vec<LogLine>) -> Vec<MessageView> {
                 by,
                 turn,
                 at: ts,
+                actor,
             } => {
                 if let Some(&i) = at.get(&id) {
-                    out[i].seen.push(SeenView { by, turn, at: ts });
+                    out[i].seen.push(SeenView {
+                        by,
+                        turn,
+                        at: ts,
+                        actor,
+                    });
                 }
             }
         }
@@ -519,6 +527,7 @@ fn fold(lines: Vec<LogLine>) -> Vec<MessageView> {
 fn legacy_messages(bus: &Bus) -> Result<Vec<MessageView>, BusError> {
     let message = |id: String, ts: String, kind, from: String, to, body: String| MessageView {
         message: LogMessage {
+            direct_route: None,
             id,
             ts,
             kind,
