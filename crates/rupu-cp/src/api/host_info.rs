@@ -209,6 +209,7 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             features.push("workflow.session_history".to_string());
             features.push(super::session_workflows::HISTORY_QUERY_CAPABILITY.to_string());
             features.push(super::workflow_history_owner::FEATURE.to_string());
+            features.push(super::workflow_webhook_origin::FEATURE.to_string());
             features.push(super::session_capabilities::FEATURE.to_string());
             features.push(super::session_context::FEATURE.to_string());
             features.push(super::mcp_servers::FEATURE.to_string());

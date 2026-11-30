@@ -534,3 +534,164 @@ mod live;
 
 #[path = "executing_tests.rs"]
 mod executing_steps;
+
+const WEBHOOK_SOURCE: &str = "name: review\ntrigger:\n  on: event\n  event: issue.queue_entered\n  filter: '{{ true }}'\nsteps:\n  - id: review\n    agent: reviewer\n    prompt: Review\n";
+
+fn webhook_origin_fixture(id: &str, ws: &str, name: &str, source: &[u8]) -> Value {
+    use sha2::Digest;
+    json!({"schema_version":1,"source":"authenticated_webhook_receiver",
+        "receipt_id":"webhook_01J00000000000000000000000","received_at":"2026-11-09T09:59:59Z",
+        "vendor":"github","authentication":"hmac_sha256","delivery_id":"delivery-fixture",
+        "canonical_event_id":"github.issue.labeled","matched_event_id":"issue.queue_entered",
+        "trigger_pattern":"issue.queue_entered","filter_evaluated":true,
+        "run_id":id,"workspace_id":ws,"workflow_name":name,
+        "workflow_fingerprint":format!("sha256:{:x}", Sha256::digest(source))})
+}
+
+#[test]
+fn webhook_origin_projection_binds_capture_latest_frontier_and_archive() {
+    let (_tmp, s, path) = fixture();
+    fs::write(path.join("workflow.yaml"), WEBHOOK_SOURCE).unwrap();
+    let source = fs::read(path.join("workflow.yaml")).unwrap();
+    let origin = webhook_origin_fixture(ID, WS, "review", &source);
+    fs::write(path.join("webhook_origin.json"), origin.to_string()).unwrap();
+    for window in [Window::Prefix, Window::Latest] {
+        let c = capture::capture_mode(&s, ID, WS, window, false).unwrap();
+        assert_eq!(c.header["run"]["webhook_origin_state"], "available");
+        assert_eq!(c.header["run"]["webhook_origin"], origin);
+    }
+    let live = frontier::read(&s, ID, WS, None).unwrap();
+    assert_eq!(live["run"]["webhook_origin"], origin);
+    assert_eq!(
+        live["frontier"],
+        capture::capture(&s, ID, WS).unwrap().header["frontier"]
+    );
+    s.run_store.archive(ID).unwrap();
+    let archived = capture::capture(&s, ID, WS).unwrap();
+    assert_eq!(archived.header["archived"], true);
+    assert_eq!(archived.header["run"]["webhook_origin"], origin);
+}
+
+#[test]
+fn webhook_origin_payload_cannot_supply_evidence_and_wrong_scope_is_unavailable() {
+    let (_tmp, s, path) = fixture();
+    fs::write(path.join("workflow.yaml"), WEBHOOK_SOURCE).unwrap();
+    let source = fs::read(path.join("workflow.yaml")).unwrap();
+    let original = webhook_origin_fixture(ID, WS, "review", &source);
+    let mut run: Value = serde_json::from_slice(&fs::read(path.join("run.json")).unwrap()).unwrap();
+    run["event"] = json!({"webhook_origin":original});
+    run["webhook_origin"] = original.clone();
+    run["webhook_origin_state"] = json!("available");
+    fs::write(path.join("run.json"), run.to_string()).unwrap();
+    for read in [
+        capture::capture(&s, ID, WS).unwrap().header,
+        frontier::read(&s, ID, WS, None).unwrap(),
+    ] {
+        assert_eq!(read["run"]["webhook_origin_state"], "missing");
+        assert!(read["run"].get("webhook_origin").is_none());
+    }
+    for (field, value) in [
+        ("run_id", "run_other"),
+        ("workspace_id", "ws_other"),
+        ("workflow_name", "other"),
+        ("workflow_fingerprint", "sha256:bad"),
+    ] {
+        let mut origin = original.clone();
+        origin[field] = json!(value);
+        fs::write(path.join("webhook_origin.json"), origin.to_string()).unwrap();
+        let c = capture::capture(&s, ID, WS).unwrap();
+        assert_eq!(c.header["run"]["webhook_origin_state"], "unavailable");
+        assert!(c.header["run"].get("webhook_origin").is_none());
+    }
+}
+
+#[test]
+fn webhook_origin_optional_failures_preserve_primary_observation() {
+    let (_tmp, s, path) = fixture();
+    for kind in ["oversized", "symlink", "fifo", "hardlink"] {
+        let sidecar = path.join("webhook_origin.json");
+        match kind {
+            "oversized" => fs::write(&sidecar, vec![b' '; 16 * 1024 + 1]).unwrap(),
+            "symlink" => std::os::unix::fs::symlink(path.join("run.json"), &sidecar).unwrap(),
+            "fifo" => {
+                assert!(
+                    crate::api::fs_open::test_support::mkfifo(&sidecar),
+                    "FIFO fixture must be created; coverage is not skipped"
+                )
+            }
+            "hardlink" => fs::hard_link(path.join("run.json"), &sidecar).unwrap(),
+            _ => unreachable!(),
+        }
+        for read in [
+            capture::capture(&s, ID, WS).unwrap().header,
+            frontier::read(&s, ID, WS, None).unwrap(),
+        ] {
+            assert_eq!(read["run"]["id"], ID);
+            assert_eq!(read["run"]["webhook_origin_state"], "unavailable", "{kind}");
+            assert!(read["run"].get("webhook_origin").is_none());
+        }
+        fs::remove_file(&sidecar).unwrap();
+    }
+}
+
+#[test]
+fn webhook_origin_frontier_proof_source_limit_does_not_hide_primary_run() {
+    let (_tmp, s, path) = fixture();
+    let origin = webhook_origin_fixture(ID, WS, "review", WEBHOOK_SOURCE.as_bytes());
+    fs::write(path.join("webhook_origin.json"), origin.to_string()).unwrap();
+    fs::write(path.join("workflow.yaml"), vec![b' '; 1024 * 1024 + 1]).unwrap();
+    let live = frontier::read(&s, ID, WS, None).unwrap();
+    assert_eq!(live["run"]["id"], ID);
+    assert_eq!(live["run"]["webhook_origin_state"], "unavailable");
+    // Full captures already require the workflow source; that mandatory limit remains fatal.
+    assert_eq!(
+        capture::capture(&s, ID, WS).err().unwrap().0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn optional_webhook_input_budget_remains_fatal() {
+    let (_tmp, _s, path) = fixture();
+    let mut input = input::Input::open(&path).unwrap();
+    input.bytes = input::MAX_INPUT;
+    assert_eq!(
+        input
+            .read_optional("webhook_origin.json", 16 * 1024)
+            .err()
+            .unwrap()
+            .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn webhook_origin_capture_and_frontier_share_optional_proof_states() {
+    let (_tmp, s, path) = fixture();
+    fs::write(path.join("workflow.yaml"), WEBHOOK_SOURCE).unwrap();
+    let origin = webhook_origin_fixture(ID, WS, "review", WEBHOOK_SOURCE.as_bytes());
+    for kind in ["valid", "malformed", "hardlinked_source"] {
+        fs::write(
+            path.join("webhook_origin.json"),
+            if kind == "malformed" {
+                "{}".into()
+            } else {
+                origin.to_string()
+            },
+        )
+        .unwrap();
+        if kind == "hardlinked_source" {
+            fs::hard_link(path.join("workflow.yaml"), path.join("source-alias")).unwrap();
+        }
+        let captured = capture::capture(&s, ID, WS).unwrap();
+        let live = frontier::read(&s, ID, WS, captured.header["frontier"].as_str()).unwrap();
+        assert_eq!(live["changed"], false, "{kind}");
+        assert_eq!(
+            live["run"]["webhook_origin_state"], captured.header["run"]["webhook_origin_state"],
+            "{kind}"
+        );
+        if kind == "hardlinked_source" {
+            assert_eq!(live["run"]["webhook_origin_state"], "unavailable");
+        }
+    }
+}

@@ -50,6 +50,31 @@ pub(super) fn read(s: &AppState, id: &str, ws: &str, known: Option<&str>) -> Api
     ] {
         opened.input.observe(name)?;
     }
+    let origin = opened.input.read_optional(
+        "webhook_origin.json",
+        super::super::workflow_webhook_origin::MAX_ORIGIN,
+    )?;
+    let source = if origin.bytes().is_some() {
+        opened.input.read_optional(
+            "workflow.yaml",
+            super::super::workflow_webhook_origin::MAX_SOURCE,
+        )?
+    } else {
+        super::input::OptionalRead::Missing
+    };
+    let evidence = match &origin {
+        super::input::OptionalRead::Unavailable => {
+            super::super::workflow_webhook_origin::unavailable()
+        }
+        _ => super::super::workflow_webhook_origin::project(
+            &opened.run,
+            origin.bytes(),
+            source.bytes(),
+        ),
+    };
+    let mut run_value: Value =
+        serde_json::from_slice(&opened.owner_bytes).expect("validated owner");
+    super::super::workflow_webhook_origin::attach(&mut run_value, &evidence);
     let execution = executing::Observation::read(&opened)?;
     opened.verify(id, ws)?;
     execution.bind(&mut opened.input);
@@ -58,7 +83,7 @@ pub(super) fn read(s: &AppState, id: &str, ws: &str, known: Option<&str>) -> Api
         .frontier(id, ws, opened.store_kind, &s.workflow_observations.epoch);
     let value = json!({"schema":LIVE_FEATURE,"run_id":id,"workspace_id":ws,"host_id":"local","store_kind":opened.store_kind,
         "frontier":stamp,"changed":known!=Some(stamp.as_str()),"observed_at":chrono::Utc::now(),"comparison":"metadata_read_time",
-        "run":serde_json::from_slice::<Value>(&opened.owner_bytes).expect("validated owner"),"input_bytes":opened.input.bytes,
+        "run":run_value,"input_bytes":opened.input.bytes,
         "executing_steps":execution.value,"execution_input_bytes":execution.input_bytes});
     if serde_json::to_vec(&value).expect("frontier JSON").len() > MAX_PAGE {
         return Err(too_large("workflow frontier response limit"));

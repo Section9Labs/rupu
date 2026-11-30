@@ -12,7 +12,7 @@
 //!
 //! `serve(config)` blocks the current task. Drop the future to stop.
 
-use crate::dispatch::{dispatch_event, DispatchedWorkflow, WorkflowDispatcher};
+use crate::dispatch::{dispatch_verified_event, DispatchedWorkflow, WorkflowDispatcher};
 use crate::event_vocab::{
     map_github_event, map_gitlab_event, map_jira_event, map_linear_event,
     normalize_github_event_payload, normalize_jira_event_payload, normalize_linear_event_payload,
@@ -200,6 +200,13 @@ async fn github_handler(
         return (StatusCode::UNAUTHORIZED, "signature mismatch").into_response();
     }
 
+    let delivery = crate::provenance::VerifiedDelivery::new(
+        rupu_orchestrator::webhook_origin::WebhookVendor::Github,
+        headers
+            .get("x-github-delivery")
+            .and_then(|v| v.to_str().ok()),
+    );
+
     let event_header = match headers.get("x-github-event").and_then(|v| v.to_str().ok()) {
         Some(h) => h.to_string(),
         None => {
@@ -246,11 +253,12 @@ async fn github_handler(
     .await;
 
     let candidates = (state.workflow_loader)();
-    let fired = dispatch_event(
+    let fired = dispatch_verified_event(
         &event_id,
         &normalized_payload,
         &candidates,
         state.dispatcher.as_ref(),
+        &delivery,
     )
     .await;
     Json(WebhookResponse {
@@ -302,6 +310,13 @@ async fn gitlab_handler(
         return (StatusCode::UNAUTHORIZED, "token mismatch").into_response();
     }
 
+    let delivery = crate::provenance::VerifiedDelivery::new(
+        rupu_orchestrator::webhook_origin::WebhookVendor::Gitlab,
+        headers
+            .get("x-gitlab-event-uuid")
+            .and_then(|v| v.to_str().ok()),
+    );
+
     let event_header = match headers.get("x-gitlab-event").and_then(|v| v.to_str().ok()) {
         Some(h) => h.to_string(),
         None => {
@@ -340,7 +355,14 @@ async fn gitlab_handler(
     .await;
 
     let candidates = (state.workflow_loader)();
-    let fired = dispatch_event(&event_id, &payload, &candidates, state.dispatcher.as_ref()).await;
+    let fired = dispatch_verified_event(
+        &event_id,
+        &payload,
+        &candidates,
+        state.dispatcher.as_ref(),
+        &delivery,
+    )
+    .await;
     Json(WebhookResponse {
         event: Some(event_id),
         fired,
@@ -384,6 +406,11 @@ async fn linear_handler(
         return (StatusCode::UNAUTHORIZED, "signature mismatch").into_response();
     }
 
+    let delivery = crate::provenance::VerifiedDelivery::new(
+        rupu_orchestrator::webhook_origin::WebhookVendor::Linear,
+        headers.get("linear-delivery").and_then(|v| v.to_str().ok()),
+    );
+
     let event_header = headers
         .get("linear-event")
         .and_then(|value| value.to_str().ok())
@@ -422,11 +449,12 @@ async fn linear_handler(
     .await;
 
     let candidates = (state.workflow_loader)();
-    let fired = dispatch_event(
+    let fired = dispatch_verified_event(
         &event_id,
         &normalized_payload,
         &candidates,
         state.dispatcher.as_ref(),
+        &delivery,
     )
     .await;
     Json(WebhookResponse {
@@ -471,6 +499,13 @@ async fn jira_handler(
         return (StatusCode::UNAUTHORIZED, "signature mismatch").into_response();
     }
 
+    let delivery = crate::provenance::VerifiedDelivery::new(
+        rupu_orchestrator::webhook_origin::WebhookVendor::Jira,
+        headers
+            .get("x-atlassian-webhook-identifier")
+            .and_then(|v| v.to_str().ok()),
+    );
+
     let event_header = headers
         .get("x-atlassian-webhook-event")
         .and_then(|value| value.to_str().ok())
@@ -503,11 +538,12 @@ async fn jira_handler(
     .await;
 
     let candidates = (state.workflow_loader)();
-    let fired = dispatch_event(
+    let fired = dispatch_verified_event(
         &event_id,
         &normalized_payload,
         &candidates,
         state.dispatcher.as_ref(),
+        &delivery,
     )
     .await;
     Json(WebhookResponse {
@@ -613,6 +649,123 @@ mod tests {
 
     fn response_status(response: Response) -> StatusCode {
         response.status()
+    }
+
+    struct ProvenanceDispatcher {
+        origins: Mutex<Vec<rupu_orchestrator::webhook_origin::WebhookRunOrigin>>,
+        yaml: String,
+        dir: std::path::PathBuf,
+        legacy_calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl WorkflowDispatcher for ProvenanceDispatcher {
+        async fn dispatch(
+            &self,
+            _: &str,
+            _: &Value,
+        ) -> anyhow::Result<crate::dispatch::DispatchOutcome> {
+            self.legacy_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::dispatch::DispatchOutcome::default())
+        }
+        async fn dispatch_verified(
+            &self,
+            _: &str,
+            _: &Value,
+            evidence: &crate::VerifiedWebhookMatch,
+        ) -> anyhow::Result<crate::dispatch::DispatchOutcome> {
+            let origin = evidence.bind("run_receiver", "ws_receiver", &self.yaml)?;
+            origin.persist_new(&self.dir, &self.yaml)?;
+            self.origins.lock().unwrap().push(origin);
+            Ok(crate::dispatch::DispatchOutcome {
+                run_id: "run_receiver".into(),
+                awaiting_step_id: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_receiver_mints_durable_origin_once_and_rejects_spoof_nonmatch_and_bad_signature(
+    ) {
+        let yaml = "name: triage\ntrigger:\n  on: event\n  event: issue.queue_entered\n  filter: '{{ event.issue.number == 42 }}'\nsteps:\n  - id: gate\n    agent: reviewer\n    prompt: Review\n";
+        let dir = tempfile::tempdir().unwrap();
+        let dispatcher = Arc::new(ProvenanceDispatcher {
+            origins: Mutex::new(Vec::new()),
+            yaml: yaml.into(),
+            dir: dir.path().to_owned(),
+            legacy_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut state = state_with_observer(Arc::new(RecordingObserver::default()));
+        let wf = Workflow::parse(yaml).unwrap();
+        state.workflow_loader =
+            Arc::new(move || vec![("exact-private-candidate".into(), wf.clone())]);
+        state.dispatcher = dispatcher.clone();
+        for (number, valid_signature, expected) in [
+            (7, true, StatusCode::OK),
+            (42, false, StatusCode::UNAUTHORIZED),
+            (42, true, StatusCode::OK),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"action":"labeled","issue":{"number":number},"repository":{"name":"example"},"webhook_origin":{"run_id":"spoof","delivery_id":"payload-secret"},"receipt_id":"spoof"})).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-github-event", "issues".parse().unwrap());
+            headers.insert("x-github-delivery", "transport-observed".parse().unwrap());
+            headers.insert(
+                "x-hub-signature-256",
+                github_signature(if valid_signature { b"secret" } else { b"wrong" }, &body)
+                    .parse()
+                    .unwrap(),
+            );
+            let response = github_handler(State(state.clone()), headers, Bytes::from(body))
+                .await
+                .into_response();
+            assert_eq!(response.status(), expected);
+            if number != 42 || !valid_signature {
+                assert!(dispatcher.origins.lock().unwrap().is_empty());
+            }
+        }
+        let origins = dispatcher.origins.lock().unwrap();
+        assert_eq!(origins.len(), 1);
+        let origin = &origins[0];
+        assert_eq!(origin.run_id, "run_receiver");
+        assert_eq!(origin.canonical_event_id, "github.issue.labeled");
+        assert_eq!(origin.matched_event_id, "issue.queue_entered");
+        assert_eq!(origin.trigger_pattern, "issue.queue_entered");
+        assert_eq!(origin.delivery_id.as_deref(), Some("transport-observed"));
+        let bytes = std::fs::read(dir.path().join("webhook_origin.json")).unwrap();
+        assert!(!String::from_utf8(bytes).unwrap().contains("payload-secret"));
+        assert_eq!(
+            dispatcher
+                .legacy_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_dispatch_cannot_mint_receiver_provenance_from_event_json() {
+        let yaml = "name: triage\ntrigger:\n  on: event\n  event: github.issue.labeled\nsteps:\n  - id: gate\n    agent: reviewer\n    prompt: Review\n";
+        let dir = tempfile::tempdir().unwrap();
+        let dispatcher = ProvenanceDispatcher {
+            origins: Mutex::new(Vec::new()),
+            yaml: yaml.into(),
+            dir: dir.path().to_owned(),
+            legacy_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        crate::dispatch::dispatch_event(
+            "github.issue.labeled",
+            &serde_json::json!({"webhook_origin":{"source":"signed_webhook_receiver"}}),
+            &[("candidate".into(), Workflow::parse(yaml).unwrap())],
+            &dispatcher,
+        )
+        .await;
+        assert_eq!(
+            dispatcher
+                .legacy_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(dispatcher.origins.lock().unwrap().is_empty());
+        assert!(!dir.path().join("webhook_origin.json").exists());
     }
 
     #[tokio::test]

@@ -41,6 +41,14 @@ pub enum DispatchError {
 #[async_trait]
 pub trait WorkflowDispatcher: Send + Sync {
     async fn dispatch(&self, workflow_key: &str, event: &Value) -> anyhow::Result<DispatchOutcome>;
+    async fn dispatch_verified(
+        &self,
+        workflow_key: &str,
+        event: &Value,
+        _origin: &crate::VerifiedWebhookMatch,
+    ) -> anyhow::Result<DispatchOutcome> {
+        self.dispatch(workflow_key, event).await
+    }
 }
 
 /// What `WorkflowDispatcher::dispatch` produced for one matched
@@ -84,6 +92,26 @@ pub async fn dispatch_event(
     candidates: &[(String, Workflow)],
     dispatcher: &dyn WorkflowDispatcher,
 ) -> Vec<DispatchedWorkflow> {
+    dispatch_event_inner(event_id, payload, candidates, dispatcher, None).await
+}
+
+pub(crate) async fn dispatch_verified_event(
+    event_id: &str,
+    payload: &Value,
+    candidates: &[(String, Workflow)],
+    dispatcher: &dyn WorkflowDispatcher,
+    delivery: &crate::provenance::VerifiedDelivery,
+) -> Vec<DispatchedWorkflow> {
+    dispatch_event_inner(event_id, payload, candidates, dispatcher, Some(delivery)).await
+}
+
+async fn dispatch_event_inner(
+    event_id: &str,
+    payload: &Value,
+    candidates: &[(String, Workflow)],
+    dispatcher: &dyn WorkflowDispatcher,
+    delivery: Option<&crate::provenance::VerifiedDelivery>,
+) -> Vec<DispatchedWorkflow> {
     let mut out = Vec::new();
     let candidate_ids = candidate_event_ids(event_id, payload);
     for (workflow_key, wf) in candidates {
@@ -120,7 +148,18 @@ pub async fn dispatch_event(
             }
         }
         info!(workflow = %display_name, event = %matched_event_id, "dispatching");
-        match dispatcher.dispatch(workflow_key, &enriched_payload).await {
+        let result = if let Some(delivery) = delivery {
+            dispatcher
+                .dispatch_verified(
+                    workflow_key,
+                    &enriched_payload,
+                    &delivery.matched(event_id, &matched_event_id, wf),
+                )
+                .await
+        } else {
+            dispatcher.dispatch(workflow_key, &enriched_payload).await
+        };
+        match result {
             Ok(outcome) => out.push(DispatchedWorkflow {
                 name: display_name.clone(),
                 fired: true,

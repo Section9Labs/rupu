@@ -267,6 +267,7 @@ pub(super) fn capture_mode(
 ) -> ApiResult<Captured> {
     let mut opened = super::owner::open(s, id, ws)?;
     let owner_bytes = opened.owner_bytes.clone();
+    let mut run_value: Value = serde_json::from_slice(&owner_bytes).expect("validated owner JSON");
     let archived = opened.archived;
     let store_kind = opened.store_kind;
     let input = &mut opened.input;
@@ -274,6 +275,16 @@ pub(super) fn capture_mode(
     let mut builder = Builder::new();
     let mut evidence = serde_json::Map::new();
     let source = input.read("workflow.yaml", 1024 * 1024, false)?;
+    let origin = input.read_optional("webhook_origin.json", super::super::workflow_webhook_origin::MAX_ORIGIN)?;
+    let origin_source = if origin.bytes().is_some() {
+        input.read_optional("workflow.yaml", super::super::workflow_webhook_origin::MAX_SOURCE)?
+    } else { super::input::OptionalRead::Missing };
+    let origin_evidence = match &origin {
+        super::input::OptionalRead::Unavailable => super::super::workflow_webhook_origin::unavailable(),
+        _ if origin_source.bytes().is_some() && origin_source.bytes() != source.as_ref().map(|r| r.bytes.as_slice()) => super::super::workflow_webhook_origin::unavailable(),
+        _ => super::super::workflow_webhook_origin::project(&opened.run, origin.bytes(), origin_source.bytes()),
+    };
+    super::super::workflow_webhook_origin::attach(&mut run_value, &origin_evidence);
     let source_info = match source {
         None => json!({"state":"missing","sha256":null}),
         Some(read) => {
@@ -351,7 +362,7 @@ pub(super) fn capture_mode(
     let generation = format!("sha256:{:x}", input.hash.clone().finalize());
     let mut header = json!({"schema":FEATURE,"run_id":id,"workspace_id":ws,"host_id":"local","snapshot":token,"window":window,"frontier":frontier,"source_generation":generation,
         "observed_at":observed,"expires_at":observed+chrono::Duration::seconds(600),"freshness":"finite_read_time_capture","archived":archived,"store_kind":store_kind,
-        "run":serde_json::from_slice::<Value>(&owner_bytes).expect("validated owner JSON"),"workflow_source":source_info,"sections":evidence,
+        "run":run_value,"workflow_source":source_info,"sections":evidence,
         "unavailable_rows":builder.unavailable,"captured_rows":builder.rows,"input_bytes":input.bytes,
         "executing_steps":execution.value,"execution_input_bytes":execution.input_bytes,
         "limits":{"page_bytes":MAX_PAGE,"row_bytes":MAX_ROW,"file_bytes":input::MAX_FILE,"input_bytes":input::MAX_INPUT,"capture_bytes":MAX_CAPTURE,"capture_rows":MAX_ROWS},

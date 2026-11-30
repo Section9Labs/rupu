@@ -31,6 +31,8 @@
 //!   only see `inputs.*` and `steps.*.*`. Follow-up PR will plumb
 //!   event-context into the orchestrator's `StepContext`.
 
+mod provenance;
+pub use provenance::VerifiedWebhookMatch;
 pub mod dispatch;
 pub mod event_vocab;
 pub mod server;
