@@ -39,6 +39,20 @@ pub(super) struct Input {
     start: Instant,
     witnesses: BTreeMap<String, Option<Stamp>>,
     execution: Option<String>,
+    optional_states: BTreeMap<String, &'static str>,
+}
+pub(super) enum OptionalRead {
+    Missing,
+    Unavailable,
+    Available(Vec<u8>),
+}
+impl OptionalRead {
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Available(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
 }
 pub(super) struct Read {
     pub bytes: Vec<u8>,
@@ -83,6 +97,7 @@ impl Input {
             start: Instant::now(),
             witnesses: BTreeMap::new(),
             execution: None,
+            optional_states: BTreeMap::new(),
         })
     }
     pub fn deadline(&self) -> ApiResult<()> {
@@ -128,6 +143,7 @@ impl Input {
             epoch,
             &self.witnesses,
             &self.execution,
+            &self.optional_states,
         ))
         .expect("metadata witnesses");
         format!("sha256:{:x}", Sha256::digest(bytes))
@@ -140,6 +156,64 @@ impl Input {
         self.hash.update((bytes.len() as u64).to_le_bytes());
         self.hash.update(bytes);
         self.execution = Some(format!("sha256:{:x}", Sha256::digest(bytes)));
+    }
+    /// Optional proof failures must not suppress the primary run observation.
+    /// Work-budget/deadline exhaustion remains a request error. All bytes read,
+    /// including failed reads, are charged before publication.
+    pub fn read_optional(&mut self, name: &str, max: usize) -> ApiResult<OptionalRead> {
+        use std::os::unix::fs::MetadataExt;
+        self.deadline()?;
+        if max > MAX_INPUT.saturating_sub(self.bytes) {
+            return Err(too_large("workflow optional proof input budget exceeded"));
+        }
+        let read = (|| -> ApiResult<OptionalRead> {
+            let Some((mut file, before)) = self.file(name)? else {
+                return Ok(OptionalRead::Missing);
+            };
+            if before.len > max as u64 || file.metadata().map_err(io_error)?.nlink() != 1 {
+                return Ok(OptionalRead::Unavailable);
+            }
+            let mut bytes = Vec::new();
+            let result = (&mut file).take(max as u64).read_to_end(&mut bytes);
+            self.bytes += bytes.len();
+            result.map_err(io_error)?;
+            let after = file.metadata().map_err(io_error)?;
+            let Some((reopened, current)) = self.file(name)? else {
+                return Ok(OptionalRead::Unavailable);
+            };
+            if before != Stamp::of(&after)
+                || before != current
+                || after.nlink() != 1
+                || reopened.metadata().map_err(io_error)?.nlink() != 1
+                || bytes.len() as u64 != before.len
+            {
+                return Ok(OptionalRead::Unavailable);
+            }
+            self.witnesses.entry(name.into()).or_insert(Some(before));
+            Ok(OptionalRead::Available(bytes))
+        })();
+        self.deadline()?;
+        let read = match read {
+            Ok(read) => read,
+            Err(error) if error.0 == StatusCode::CONFLICT || error.0 == StatusCode::NOT_FOUND => {
+                OptionalRead::Unavailable
+            }
+            Err(error) => return Err(error),
+        };
+        let state = match &read {
+            OptionalRead::Missing => "missing",
+            OptionalRead::Unavailable => "unavailable",
+            OptionalRead::Available(_) => "available",
+        };
+        self.optional_states.insert(name.into(), state);
+        self.hash.update((name.len() as u64).to_le_bytes());
+        self.hash.update(name.as_bytes());
+        self.hash.update(state.as_bytes());
+        if let OptionalRead::Available(bytes) = &read {
+            self.hash.update((bytes.len() as u64).to_le_bytes());
+            self.hash.update(bytes);
+        }
+        Ok(read)
     }
     pub fn read(&mut self, name: &str, max: usize, prefix: bool) -> ApiResult<Option<Read>> {
         let Some((mut file, before)) = self.file(name)? else {

@@ -658,9 +658,13 @@ async fn history(
         let offset = q.offset.unwrap_or(0);
         let end = offset.saturating_add(limit);
         let next_offset = (end < matching.len()).then_some(end);
+        let mut webhook_remaining = super::workflow_webhook_origin::MAX_HISTORY_INPUT;
         let runs: Vec<_> = matching.into_iter().skip(offset).take(limit).map(|(run, archived, origin)| {
-            serde_json::json!({"run_id":run.id,"workflow_name":run.workflow_name,"codename":run.codename,
-                "status":run.status.as_str(),"started_at":run.started_at,"finished_at":run.finished_at,"archived":archived,"worker_id":run.worker_id,"execution_origin":origin})
+            let evidence = super::workflow_webhook_origin::history(&s, &run, archived, &mut webhook_remaining);
+            let mut value = serde_json::json!({"run_id":run.id,"workflow_name":run.workflow_name,"codename":run.codename,
+                "status":run.status.as_str(),"started_at":run.started_at,"finished_at":run.finished_at,"archived":archived,"worker_id":run.worker_id,"execution_origin":origin});
+            super::workflow_webhook_origin::attach(&mut value, &evidence);
+            value
         }).collect();
         let mut response = serde_json::json!({"workspace_id":id,"host_id":"local","runs":runs,"next_offset":next_offset,"ownership":{"scope":"project_records_before_query","excluded":ownership.excluded,"unavailable":ownership.unavailable,"complete":ownership.excluded==0 && ownership.unavailable==0}});
         if syntax { response["query_mode"] = "syntax".into(); response["q"] = query_text.into(); }

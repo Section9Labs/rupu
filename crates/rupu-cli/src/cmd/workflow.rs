@@ -4697,6 +4697,30 @@ pub async fn run_by_path(
         false,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+/// Authenticated receiver-only entry. The capability cannot be deserialized from JSON.
+pub(super) async fn run_by_path_with_webhook(
+    workflow_path: PathBuf,
+    project_root: Option<PathBuf>,
+    workspace_path: PathBuf,
+    event: serde_json::Value,
+    origin: rupu_webhook::VerifiedWebhookMatch,
+) -> anyhow::Result<RunOutcomeSummary> {
+    run_path_with_outcome(
+        workflow_path,
+        project_root,
+        workspace_path,
+        Vec::new(),
+        None,
+        Some(event),
+        false,
+        None,
+        None,
+        Some(origin),
     )
     .await
 }
@@ -5028,6 +5052,7 @@ async fn run_with_outcome(
             plain,
         },
         overlay,
+        None,
     )
     .await;
     root_netflow.finish_leftover().await;
@@ -5045,6 +5070,7 @@ async fn run_path_with_outcome(
     attach_ui: bool,
     run_id_override: Option<String>,
     view: Option<LiveViewMode>,
+    webhook_origin: Option<rupu_webhook::VerifiedWebhookMatch>,
 ) -> anyhow::Result<RunOutcomeSummary> {
     let body = std::fs::read_to_string(&workflow_path)?;
     let workflow = Workflow::parse(&body)?;
@@ -5103,6 +5129,7 @@ async fn run_path_with_outcome(
             plain: false,
         },
         FleetRunOverlay::default(),
+        webhook_origin,
     )
     .await
 }
@@ -5124,6 +5151,7 @@ pub async fn run_with_explicit_context(
         global,
         ctx,
         FleetRunOverlay::default(),
+        None,
     )
     .await
 }
@@ -5574,6 +5602,7 @@ async fn execute_workflow_invocation(
     global: PathBuf,
     ctx: ExplicitWorkflowRunContext,
     overlay: FleetRunOverlay,
+    webhook_match: Option<rupu_webhook::VerifiedWebhookMatch>,
 ) -> anyhow::Result<RunOutcomeSummary> {
     // Resolved first, before any run state is created: a bad engagement id
     // fails the invocation loudly instead of leaving a half-started run
@@ -5591,6 +5620,12 @@ async fn execute_workflow_invocation(
         .run_id_override
         .clone()
         .unwrap_or_else(|| format!("run_{}", Ulid::new()));
+    // Bind before any execution; provenance never comes from ctx.event or a
+    // caller-supplied envelope. Changed matching rules fail this dispatch.
+    let webhook_origin = webhook_match
+        .as_ref()
+        .map(|origin| origin.bind(&run_id, &ctx.workspace_id, &body))
+        .transpose()?;
     let worker_ctx = ctx
         .worker
         .clone()
@@ -5673,6 +5708,11 @@ async fn execute_workflow_invocation(
     run_store
         .write_run_envelope(&run_id, &run_envelope)
         .map_err(|e| anyhow::anyhow!("persist run envelope: {e}"))?;
+    if let Some(origin) = webhook_origin {
+        origin
+            .persist_new(&runs_dir.join(&run_id), &body)
+            .map_err(|e| anyhow::anyhow!("persist webhook origin before launch: {e}"))?;
+    }
     run_store
         .write_customer_dir(&run_id, &customer_lookup_dir)
         .map_err(|e| anyhow::anyhow!("persist customer lookup dir: {e}"))?;

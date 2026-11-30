@@ -1405,3 +1405,23 @@ async fn workflow_history_local_worker_owner_root_alias_keeps_descendants_nofoll
     assert!(response["runs"].as_array().unwrap().is_empty());
     assert_eq!(response["ownership"]["unavailable"], 1);
 }
+
+#[tokio::test]
+async fn workflow_history_webhook_origin_is_page_bound_without_delivery_search() {
+    use sha2::{Digest, Sha256};
+    let (_tmp, project, state, _) = session_workflow_fixture(false);
+    recorded_workflow(&state, project.path(), "run_webhook");
+    let source = "name: demo\ntrigger:\n  on: event\n  event: github.issue.opened\nsteps:\n  - id: one\n    agent: x\n    prompt: hi\n";
+    let dir = state.run_store.root.join("run_webhook");
+    std::fs::write(dir.join("workflow.yaml"), source).unwrap();
+    let origin = serde_json::json!({"schema_version":1,"source":"authenticated_webhook_receiver","receipt_id":"webhook_01J00000000000000000000000","received_at":"2026-11-09T09:59:59Z","vendor":"github","authentication":"hmac_sha256","delivery_id":"delivery-provenance-only","canonical_event_id":"github.issue.opened","matched_event_id":"github.issue.opened","trigger_pattern":"github.issue.opened","filter_evaluated":false,"run_id":"run_webhook","workspace_id":"ws_a","workflow_name":"demo","workflow_fingerprint":format!("sha256:{:x}", Sha256::digest(source.as_bytes()))});
+    std::fs::write(dir.join("webhook_origin.json"), origin.to_string()).unwrap();
+    state.run_store.archive("run_webhook").unwrap();
+    let (code, response) = session_workflow_request(state.clone(), "GET", "/api/projects/ws_a/workflow-history?limit=1", serde_json::Value::Null).await;
+    assert_eq!(code, axum::http::StatusCode::OK);
+    assert_eq!(response["runs"][0]["webhook_origin_state"], "available");
+    assert_eq!(response["runs"][0]["webhook_origin"], origin);
+    assert_eq!(response["runs"][0]["archived"], true);
+    let (_, response) = session_workflow_request(state, "GET", "/api/projects/ws_a/workflow-history?q=delivery-provenance-only", serde_json::Value::Null).await;
+    assert!(response["runs"].as_array().unwrap().is_empty(), "existing literal search has no new delivery lookup promise");
+}

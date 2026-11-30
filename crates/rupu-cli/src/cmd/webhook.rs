@@ -148,6 +148,27 @@ impl WorkflowDispatcher for CliDispatcher {
             awaiting_step_id: summary.awaiting_step_id,
         })
     }
+
+    async fn dispatch_verified(
+        &self,
+        workflow_key: &str,
+        event: &Value,
+        origin: &rupu_webhook::VerifiedWebhookMatch,
+    ) -> anyhow::Result<DispatchOutcome> {
+        let dispatch = decode_dispatch_key(workflow_key)?;
+        let summary = super::workflow::run_by_path_with_webhook(
+            dispatch.workflow_path,
+            dispatch.project_root,
+            dispatch.workspace_path,
+            event.clone(),
+            origin.clone(),
+        )
+        .await?;
+        Ok(DispatchOutcome {
+            run_id: summary.run_id,
+            awaiting_step_id: summary.awaiting_step_id,
+        })
+    }
 }
 
 fn load_cli_config() -> rupu_config::Config {

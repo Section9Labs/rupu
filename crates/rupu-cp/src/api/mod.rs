@@ -106,5 +106,6 @@ pub mod usage;
 pub mod usage_outliers;
 pub mod workers;
 mod workflow_history_owner;
+mod workflow_webhook_origin;
 pub mod workflows;
 pub mod workspace;
