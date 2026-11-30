@@ -205,6 +205,10 @@ fn bucket_err_to_unreachable(e: BucketError) -> HostConnectorError {
 
 #[async_trait::async_trait]
 impl HostConnector for BucketHostConnector {
+    fn managed_execution_is_external(&self) -> bool {
+        true
+    }
+
     async fn info(&self) -> Result<HostInfo, HostConnectorError> {
         let reachable = self.bucket.probe().await.is_ok();
         Ok(HostInfo {
@@ -1360,6 +1364,7 @@ mod tests {
         let (conn, _run_store, _bucket, _tmp) = make_conn();
         let err = conn
             .start_session(SessionStartRequest {
+                project_notes: None,
                 tool_ceiling: None,
                 mcp_tools: None,
                 mcp_catalog_revision: None,

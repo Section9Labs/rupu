@@ -306,6 +306,12 @@ impl std::fmt::Display for UnitFailure {
 /// existing `dispatch_one` + `read_final_assistant_text` path unchanged.
 #[async_trait]
 pub trait UnitDispatcher: Send + Sync {
+    /// A production dispatcher can journal the exact resolved transport itself.
+    /// Generic implementations receive a conservative possibly-local intent.
+    fn records_managed_dispatch(&self) -> bool {
+        false
+    }
+
     /// Run one unit (an agent invocation) on `host` and return its output.
     async fn dispatch_unit(
         &self,
@@ -1330,7 +1336,108 @@ impl ResumeState {
     }
 }
 
+tokio::task_local! {
+    static MANAGED_CANCEL: Option<CancellationToken>;
+}
+
+struct ManagedCancelMonitor(tokio::task::JoinHandle<()>);
+impl Drop for ManagedCancelMonitor {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn managed_cancel_requested() -> bool {
+    MANAGED_CANCEL
+        .try_with(|token| token.as_ref().is_some_and(CancellationToken::is_cancelled))
+        .unwrap_or(false)
+}
+
 pub async fn run_workflow(
+    mut opts: OrchestratorRunOpts,
+) -> Result<OrchestratorRunResult, RunWorkflowError> {
+    let context = rupu_runtime::managed_work::Context::current()?;
+    if context.is_some() && opts.run_store.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "managed workflow requires a persistent run store",
+        )
+        .into());
+    }
+    let id = opts
+        .resume_from
+        .as_ref()
+        .map(|resume| resume.run_id.clone())
+        .or_else(|| opts.run_id_override.clone())
+        .unwrap_or_else(|| format!("run_{}", Ulid::new()));
+    if opts.resume_from.is_none() && opts.run_store.is_some() {
+        opts.run_id_override = Some(id.clone());
+    }
+    #[cfg(unix)]
+    let _unowned_lease = if context.is_none() {
+        opts.run_store
+            .as_ref()
+            .map(|store| rupu_runtime::managed_execution::ExecutionLease::claim(&store.root, &id))
+            .transpose()?
+    } else {
+        None
+    };
+    let entry = match &opts.run_store {
+        Some(store) => rupu_runtime::managed_execution::Entry::begin(
+            "workflow_run",
+            &id,
+            &store.root.join(&id),
+            opts.resume_from.is_some(),
+        )?,
+        None => None,
+    };
+    if let Some(entry) = &entry {
+        rupu_runtime::managed_execution::prepare_storage_directory(&opts.transcript_dir)?;
+        entry
+            .context
+            .record_storage_root(&entry.owner, "transcripts", &opts.transcript_dir)?;
+    }
+    let token = entry.as_ref().map(|_| CancellationToken::new());
+    let monitor = entry
+        .as_ref()
+        .zip(token.as_ref())
+        .map(|(entry, token)| {
+            let watch = entry.context.cancellation_watch(&entry.owner)?;
+            let token = token.clone();
+            Ok::<_, std::io::Error>(ManagedCancelMonitor(tokio::spawn(async move {
+                loop {
+                    match watch.is_requested() {
+                        Ok(false) => (),
+                        Ok(true) | Err(_) => {
+                            token.cancel();
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })))
+        })
+        .transpose()?;
+    let child_context = entry.as_ref().map(|entry| entry.context.clone());
+    // Keep the large workflow state machine off the nested task-local wrappers'
+    // stack. The allocation remains owned here and is dropped before our leases.
+    let execution = Box::pin(run_workflow_inner(opts));
+    let result =
+        rupu_runtime::managed_work::scope(child_context, MANAGED_CANCEL.scope(token, execution))
+            .await;
+    drop(monitor);
+    if let Some(entry) = entry {
+        let outcome = match &result {
+            Ok(_) => "completed",
+            Err(RunWorkflowError::RunCancelled { .. }) => "cancelled",
+            Err(_) => "failed",
+        };
+        entry.finish(outcome)?;
+    }
+    result
+}
+
+async fn run_workflow_inner(
     mut opts: OrchestratorRunOpts,
 ) -> Result<OrchestratorRunResult, RunWorkflowError> {
     // Phase 2 (Task 5): `is_nonlinear` used to be an honesty GATE here —
@@ -1509,6 +1616,16 @@ pub async fn run_workflow(
         None
     };
 
+    if run_record_opt.is_some() && rupu_runtime::managed_work::Context::current()?.is_none() {
+        if let Some(store) = &opts.run_store {
+            // The configured collection may use a platform alias (e.g. /var
+            // on macOS), just as ExecutionLease::claim permits. Resolve only
+            // that trusted root; write_owner still opens the run and sidecar
+            // beneath it without following a run-directory symlink.
+            let collection = store.root.canonicalize()?;
+            rupu_runtime::managed_execution::write_owner(&collection.join(&run_id), None)?;
+        }
+    }
     let observation_run_id = run_id.clone();
     execution::observe_run(
         &opts,
@@ -1612,10 +1729,8 @@ async fn run_workflow_body(
     // run-record persistence) consumes the shared `InnerOutcome` and does
     // not know or care which path produced it.
     //
-    // `cancel: None` — a whole-run cancel signal (spec §8) is not yet
-    // threaded through `run_workflow`'s public surface; that wiring, and
-    // the CP/CLI-facing plumbing to trigger it, is out of this task's
-    // scope.
+    // Managed cancellation is exact-execution scoped and never signals the
+    // worker process. Existing unowned invocations retain their prior behavior.
     //
     // Gates (spec §7): the scheduler batch-parks every gate a wave
     // reaches, and each is decided on its own — path-scoped. This runner
@@ -1624,6 +1739,7 @@ async fn run_workflow_body(
     // (`run_scheduler_scoped`'s poll) and one that lands just before the
     // run parks (`finish_runner`'s re-check) alike.
     let path_scoped = is_nonlinear(&opts.workflow);
+    let managed_cancel = MANAGED_CANCEL.try_with(Clone::clone).ok().flatten();
     let mut cancel_preserved = false;
     let mut written: Option<crate::runs::RunRecord> = None;
     let outcome = loop {
@@ -1635,7 +1751,7 @@ async fn run_workflow_body(
                 workflow_default_continue,
                 Some(&gate_book),
                 &mut step_results,
-                None,
+                managed_cancel.as_ref(),
                 SchedulerScope::whole_workflow(),
             )
             .await
@@ -1649,6 +1765,14 @@ async fn run_workflow_body(
                 &mut step_results,
             )
             .await
+        };
+        // A managed whole-run request is cancellation, even when an in-flight
+        // linear agent returned through its cooperative pause boundary. Do not
+        // accidentally expose that drained turn as a resumable user pause.
+        let outcome = if managed_cancel_requested() {
+            Err(RunWorkflowError::RunCancelled { aborted: 0 })
+        } else {
+            outcome
         };
         let Some(store) = opts.run_store.as_ref().filter(|_| run_record_opt.is_some()) else {
             break outcome;
@@ -2271,6 +2395,27 @@ async fn dispatch_placed_unit(
     if rupu_providers::credential_writes::terminating() {
         return Err(RunError::Terminating.into());
     }
+    // A remote transport is not covered by local process ownership. Record
+    // the exact dispatch before sending it; retain an unresolved intent on
+    // cancellation, timeout or ambiguous transport failure. Only the existing
+    // coverage contract's terminal/not-launched proof can close this intent.
+    let managed_remote = match rupu_runtime::managed_work::Context::current()
+        .map_err(|error| RunError::Preflight(format!("managed remote admission: {error}")))?
+    {
+        Some(context) if !dispatcher.records_managed_dispatch() => {
+            let target = format!("{host}/{}", unit.run_id);
+            let mut guard = context.begin("placed_unit", &target).map_err(|error| {
+                RunError::Preflight(format!("managed remote admission: {error}"))
+            })?;
+            guard.set_running(None).map_err(|error| {
+                RunError::Preflight(format!("managed remote admission: {error}"))
+            })?;
+            let owner = guard.stamp().clone();
+            drop(guard);
+            Some((context, owner))
+        }
+        _ => None,
+    };
     record_netflow_roster(
         store,
         workflow_run_id,
@@ -2279,7 +2424,31 @@ async fn dispatch_placed_unit(
         &unit.step_id,
         index,
     );
-    dispatcher.dispatch_unit(unit, host).await
+    let result = dispatcher.dispatch_unit(unit, host).await;
+    if let Some((context, owner)) = managed_remote {
+        let (coverage, outcome) = match &result {
+            Ok(result) => (
+                &result.coverage,
+                if result.success {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            ),
+            Err(error) => (&error.coverage, "failed"),
+        };
+        if matches!(
+            coverage,
+            UnitCoverage::Stream(_) | UnitCoverage::NotLaunched
+        ) {
+            if let Err(error) = context.finish(&owner, outcome) {
+                // Preserve the remote result. Turning a bookkeeping error into
+                // dispatch failure could trigger duplicate work on a fallback.
+                warn!(%error, "managed remote terminal observation could not be persisted");
+            }
+        }
+    }
+    result
 }
 
 /// True when any step in the workflow resolves to `workspace: sync`. Used to
@@ -5770,7 +5939,7 @@ async fn run_steps_over(
         // Step-boundary stop once SIGTERM has arrived: no further step is
         // started (the scheduler path does the same through
         // `cancel_requested`); the run ends as cancelled.
-        if rupu_providers::credential_writes::terminating() {
+        if rupu_providers::credential_writes::terminating() || managed_cancel_requested() {
             info!(step = %step.id, "the process is terminating; not starting this step");
             return Err(RunWorkflowError::RunCancelled { aborted: 0 });
         }
@@ -7983,6 +8152,7 @@ fn record_attempt(
     workflow_run_id: &str,
     step_id: &str,
     unit_index: Option<usize>,
+    sub_id: Option<&str>,
     agent_run_id: &str,
     transcript_path: &Path,
     host: Option<&str>,
@@ -7995,7 +8165,7 @@ fn record_attempt(
         v: 1,
         step_id: step_id.to_string(),
         unit_index,
-        sub_id: None,
+        sub_id: sub_id.map(str::to_string),
         agent_run_id: agent_run_id.to_string(),
         transcript_path: transcript_path.to_path_buf(),
         host: host.map(str::to_string),
@@ -8591,6 +8761,7 @@ async fn run_linear_step(
         opts.run_store.as_deref(),
         workflow_run_id,
         &step.id,
+        None,
         None,
         &run_id,
         &transcript_path,
@@ -9566,6 +9737,7 @@ async fn run_fanout_step(
                 &workflow_run_id,
                 &step_id,
                 Some(idx),
+                None,
                 &run_id,
                 &transcript_path,
                 placement_host.as_deref(),
@@ -9793,6 +9965,7 @@ async fn run_fanout_step(
                                             &workflow_run_id,
                                             &step_id,
                                             Some(idx),
+                                            None,
                                             &retry_run_id,
                                             &transcript_path,
                                             placement_host.as_deref(),
@@ -10286,6 +10459,7 @@ async fn run_parallel_step(
             .as_ref()
             .map(|n| n.sub(&step.id, &sub_id, &sub_agent_name));
         let event_sink = opts.event_sink.clone();
+        let run_store = opts.run_store.clone();
         let workflow_run_id = workflow_run_id.to_string();
 
         handles.push(tokio::spawn(execution::inherit(async move {
@@ -10293,6 +10467,19 @@ async fn run_parallel_step(
                 .acquire_owned()
                 .await
                 .expect("semaphore not closed");
+            // Persist exact local ownership before AgentStarted or any provider
+            // work, including attempts that fail or are interrupted at launch.
+            record_attempt(
+                run_store.as_deref(),
+                &workflow_run_id,
+                &parent_step_id,
+                Some(idx),
+                Some(&sub_id),
+                &run_id_clone,
+                &transcript_clone,
+                None,
+                None,
+            );
             // Per-unit live-view events, like `for_each` and panel steps: each
             // declared sub-step is a unit of its parallel step (`index` = its
             // declared position, `unit_key` = its sub-step id — the same pair
@@ -11364,6 +11551,17 @@ async fn dispatch_fixer(
     let run_id = format!("run_{}", Ulid::new());
     let transcript_path = opts.transcript_dir.join(format!("{run_id}.jsonl"));
     let unit_key = format!("iter{iteration}:fix:{fixer_agent}");
+    record_attempt(
+        opts.run_store.as_deref(),
+        workflow_run_id,
+        &step.id,
+        Some(unit_index),
+        Some(&format!("fixer:iter{iteration}")),
+        &run_id,
+        &transcript_path,
+        None,
+        None,
+    );
     if let Some(sink) = opts.event_sink.as_ref() {
         sink.emit(
             workflow_run_id,
@@ -11521,6 +11719,7 @@ async fn run_panel_iteration(
         // brackets the panelist's REAL start/finish under the panel's
         // `max_parallel` concurrency, mirroring the fan-out path.
         let event_sink = opts.event_sink.clone();
+        let run_store = opts.run_store.clone();
         let workflow_run_id = workflow_run_id.to_string();
         let unit_agent = agent_name.clone();
         // Spec §3: a panelist def that appears once in the panel is a
@@ -11550,6 +11749,19 @@ async fn run_panel_iteration(
                 .acquire_owned()
                 .await
                 .expect("semaphore not closed");
+            // Persist exact local ownership before AgentStarted or any provider
+            // work, including attempts that fail or are interrupted at launch.
+            record_attempt(
+                run_store.as_deref(),
+                &workflow_run_id,
+                &parent_step_id,
+                Some(view_index),
+                Some(&agent_name_clone),
+                &run_id_clone,
+                &transcript_clone,
+                None,
+                None,
+            );
             if let Some(sink) = event_sink.as_ref() {
                 sink.emit(
                     &workflow_run_id,
@@ -12054,6 +12266,73 @@ steps:
     prompt: "summarize {{ steps.build.output }}"
     host: worker-2
 "#;
+
+    struct ManagedRemoteFixture {
+        terminal: bool,
+    }
+    #[async_trait]
+    impl UnitDispatcher for ManagedRemoteFixture {
+        async fn strip_delta_coverage(
+            &self,
+            delta: &WorkspaceDelta,
+        ) -> Result<WorkspaceDelta, String> {
+            Ok(delta.clone())
+        }
+        async fn dispatch_unit(
+            &self,
+            _unit: UnitDispatch,
+            _host: &str,
+        ) -> Result<UnitOutcome, UnitFailure> {
+            Ok(UnitOutcome {
+                output: "remote response".into(),
+                success: true,
+                error: None,
+                workspace_delta: None,
+                warnings: Vec::new(),
+                coverage: if self.terminal {
+                    UnitCoverage::Stream(Vec::new())
+                } else {
+                    UnitCoverage::Partial {
+                        bytes: Vec::new(),
+                        reason: "terminal state not observed".into(),
+                    }
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_remote_dispatch_requires_terminal_evidence_before_drain() {
+        for terminal in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let context = rupu_runtime::managed_work::Context::activate(
+                &root,
+                "66666666-6666-4666-8666-666666666666",
+            )
+            .unwrap();
+            let mut opts = make_opts(
+                Workflow::parse(WF_PLACED).unwrap(),
+                root.join("transcripts"),
+                Arc::new(ManagedRemoteFixture { terminal }),
+            );
+            opts.inputs.insert("what".into(), "fixture".into());
+            opts.run_store = Some(Arc::new(crate::runs::RunStore::new(root.join("runs"))));
+            opts.workflow_yaml = Some(WF_PLACED.into());
+            rupu_runtime::managed_work::scope(Some(context.clone()), run_workflow(opts))
+                .await
+                .unwrap();
+            let snapshot = context.snapshot(100).unwrap();
+            assert_eq!(snapshot.total_unresolved, usize::from(!terminal));
+            if !terminal {
+                assert_eq!(snapshot.entries[0].owner.kind, "placed_unit");
+                assert!(snapshot.entries[0]
+                    .owner
+                    .target
+                    .starts_with("worker-1/run_"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn placed_linear_step_dispatched_through_port() {
@@ -13159,11 +13438,13 @@ steps:
     /// A `StepFactory` that hands out a single pre-built provider (once).
     struct OneShotFactory {
         provider: Mutex<Option<Box<dyn LlmProvider>>>,
+        assembler: Option<Arc<rupu_runtime::assembly::RunAssembler>>,
     }
     impl OneShotFactory {
         fn new(p: Box<dyn LlmProvider>) -> Self {
             Self {
                 provider: Mutex::new(Some(p)),
+                assembler: None,
             }
         }
     }
@@ -13209,7 +13490,11 @@ steps:
                 .unwrap()
                 .take()
                 .expect("OneShotFactory: provider already taken");
-            make_agent_opts(provider, agent_name, request)
+            let mut launch = make_agent_opts(provider, agent_name, request)?;
+            if let Some(assembler) = &self.assembler {
+                launch.assembler = assembler.clone();
+            }
+            Ok(launch)
         }
     }
 
@@ -13274,6 +13559,120 @@ steps:
     agent: worker
     prompt: "do work"
 "#;
+
+    #[tokio::test]
+    async fn managed_workflow_records_actual_entry_and_observed_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let context = rupu_runtime::managed_work::Context::activate(
+            &root,
+            "33333333-3333-4333-8333-333333333333",
+        )
+        .unwrap();
+        let mut factory = OneShotFactory::new(Box::new(MockProvider::new(vec![
+            ScriptedTurn::AssistantText {
+                text: "done".into(),
+                stop: StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        ])));
+        factory.assembler = Some(crate::testing::assembler_at(&root));
+        let factory = Arc::new(factory);
+        let mut opts = pause_opts(
+            Workflow::parse(WF_SOLO).unwrap(),
+            root.join("transcripts"),
+            factory,
+            Arc::new(CollectingSink::default()),
+        );
+        let store = Arc::new(crate::runs::RunStore::new(root.join("runs")));
+        opts.run_store = Some(store.clone());
+        opts.run_id_override = Some("run_managed_fixture".into());
+        opts.workflow_yaml = Some(WF_SOLO.into());
+        let result = rupu_runtime::managed_work::scope(Some(context.clone()), run_workflow(opts))
+            .await
+            .unwrap();
+        let owner =
+            rupu_runtime::managed_execution::read_owner(&root.join("runs").join(&result.run_id))
+                .unwrap()
+                .unwrap();
+        assert_eq!(owner.kind, "workflow_run");
+        assert_eq!(owner.target, result.run_id);
+        assert_eq!(context.snapshot(100).unwrap().total_unresolved, 0);
+        assert_eq!(
+            store.load(&result.run_id).unwrap().status,
+            crate::runs::RunStatus::Completed
+        );
+        let mut duplicate = pause_opts(
+            Workflow::parse(WF_SOLO).unwrap(),
+            root.join("transcripts"),
+            Arc::new(PanicFactory),
+            Arc::new(CollectingSink::default()),
+        );
+        duplicate.run_store = Some(store);
+        duplicate.run_id_override = Some(result.run_id.clone());
+        assert!(
+            rupu_runtime::managed_work::scope(None, run_workflow(duplicate))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            rupu_runtime::managed_execution::read_owner(&root.join("runs").join(&result.run_id))
+                .unwrap(),
+            Some(owner),
+            "an unowned duplicate rejected by the run store cannot erase managed provenance"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_cancel_prevents_linear_dispatch_and_survives_task_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let context = rupu_runtime::managed_work::Context::activate(
+            &root,
+            "44444444-4444-4444-8444-444444444444",
+        )
+        .unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let opts = pause_opts(
+            Workflow::parse(WF_SOLO).unwrap(),
+            root,
+            Arc::new(PanicFactory),
+            Arc::new(CollectingSink::default()),
+        );
+        rupu_runtime::managed_work::scope(
+            Some(context.clone()),
+            MANAGED_CANCEL.scope(Some(token), async {
+                let expected = context.clone();
+                tokio::spawn(execution::inherit(async move {
+                    assert_eq!(
+                        rupu_runtime::managed_work::Context::current().unwrap(),
+                        Some(expected)
+                    );
+                    assert!(managed_cancel_requested());
+                }))
+                .await
+                .unwrap();
+                let mut results = Vec::new();
+                let result = run_steps_inner(
+                    &opts,
+                    "run_cancel",
+                    &BTreeMap::new(),
+                    false,
+                    None,
+                    &mut results,
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(RunWorkflowError::RunCancelled { aborted: 0 })
+                ));
+                assert!(results.is_empty());
+            }),
+        )
+        .await;
+    }
 
     #[tokio::test]
     async fn agent_run_pauses_and_resumes() {

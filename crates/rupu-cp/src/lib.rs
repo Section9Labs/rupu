@@ -21,6 +21,7 @@ pub mod issue_reader;
 pub mod forge_writer;
 pub mod forge_write_store;
 pub mod launcher;
+pub mod managed_runtime;
 pub mod mcp;
 pub mod model_catalog;
 pub mod netflow_index;
@@ -410,17 +411,65 @@ async fn serve_on_with_presentation(
     }
     let open_browser = opts.open_browser;
     let show_links = launch_id.is_none();
-    let app_state = build_state(&opts);
+    let mut app_state = build_state(&opts);
+    if let Some(value) = &launch_id {
+        app_state.managed_runtime = Some(
+            managed_runtime::ManagedProcessIdentity::from_launch_id(
+                value.to_str().context("invalid managed launch identity")?,
+            )
+            .map_err(anyhow::Error::msg)?,
+        );
+        if let Some(context) = rupu_runtime::managed_work::Context::current()? {
+            anyhow::ensure!(
+                context.launch_id == value.to_str()?
+                    && context.global_dir == app_state.global_dir.canonicalize()?,
+                "managed producer scope does not match this control plane"
+            );
+            app_state.managed_work = Some(context);
+            app_state.managed_shutdown = Some(tokio_util::sync::CancellationToken::new());
+        }
+    }
     spawn_prewarm(&app_state);
 
     let token = opts.token.clone();
+    app_state.managed_mcp_catalog = opts
+        .mcp
+        .as_ref()
+        .and_then(|mcp| mcp.catalog.as_ref())
+        .map(|catalog| catalog.supports_managed_admission());
     let mcp = match &opts.mcp {
         Some(m) => Some(mcp::build_server(&app_state, m).context("building the MCP server")?),
         None => None,
     };
     let serves_mcp = mcp.is_some();
     let web = opts.web;
+    let managed_shutdown = app_state.managed_shutdown.clone();
     let app = server::router_with(app_state, opts.token, server::RouterOpts { web, mcp });
+    let app = if let Some(shutdown) = managed_shutdown.clone() {
+        // End existing SSE/streaming response bodies when managed shutdown is
+        // requested. Otherwise graceful HTTP shutdown could wait indefinitely
+        // for the native client's still-open transcript subscription. Preserve
+        // the self-stop acknowledgement itself so the client can distinguish
+        // an accepted request from a transport failure.
+        app.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let shutdown = shutdown.clone();
+                async move {
+                    use futures_util::StreamExt;
+                    let acknowledge = request.uri().path() == "/api/managed-runtime/drain/stop";
+                    let response = next.run(request).await;
+                    if acknowledge {
+                        return response;
+                    }
+                    let (parts, body) = response.into_parts();
+                    let stream = body.into_data_stream().take_until(shutdown.cancelled_owned());
+                    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+                }
+            },
+        ))
+    } else {
+        app
+    };
     let app = if let Some(launch_id) = launch_id {
         app.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -486,6 +535,12 @@ async fn serve_on_with_presentation(
     }
 
     axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            match managed_shutdown {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        })
         .await
         .context("control-plane server error")?;
 

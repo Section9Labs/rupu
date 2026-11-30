@@ -1,4 +1,4 @@
-//! Every linear / `for_each` attempt writes one `attempts.jsonl` row at the
+//! Every linear / `for_each` / parallel / panel attempt writes one `attempts.jsonl` row at the
 //! moment it STARTS (Task 3 of recover-on-interrupt plan 2). The ledger is
 //! what `rupu workflow resume` reads to find the transcript to continue, so
 //! each row must name the right step / unit / host and point at the transcript
@@ -382,4 +382,169 @@ async fn placed_fanout_retry_on_the_fallback_host_gets_its_own_row() {
         .map(|(h, r)| (h.clone().unwrap(), r.clone()))
         .collect();
     assert_eq!(recorded, dispatched);
+}
+
+/// Assert ownership is durable when the factory first sees the launch, not
+/// merely reconstructed from successful results after the agent has finished.
+struct AttributedFactory {
+    store: Arc<RunStore>,
+    launches: Mutex<Vec<(String, usize, String)>>,
+}
+
+#[async_trait]
+impl StepFactory for AttributedFactory {
+    async fn launch_for_step(
+        &self,
+        request: rupu_orchestrator::StepRequest,
+    ) -> Result<rupu_orchestrator::StepLaunch, rupu_runtime::assembly::AssembleError> {
+        let attempts = self.store.read_attempts(&request.workflow_run_id).unwrap();
+        let owned: Vec<_> = attempts
+            .iter()
+            .filter(|a| a.agent_run_id == request.run_id)
+            .collect();
+        assert_eq!(
+            owned.len(),
+            1,
+            "exactly one ownership record must precede dispatch"
+        );
+        let a = owned[0];
+        let unit = request.unit.as_ref().expect("unit launch");
+        assert_eq!(a.step_id, request.step_id);
+        assert_eq!(a.unit_index, Some(unit.index));
+        assert_eq!(a.transcript_path, request.transcript_path);
+        assert_eq!(a.host, None, "these paths dispatch locally");
+        assert_eq!(a.continued_from, None);
+        self.launches.lock().unwrap().push((
+            a.agent_run_id.clone(),
+            unit.index,
+            request.agent_name.clone(),
+        ));
+        EchoFactory.launch_for_step(request).await
+    }
+}
+
+#[tokio::test]
+async fn parallel_and_panel_ownership_precedes_agent_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(RunStore::new(tmp.path().join("runs")));
+    let factory = Arc::new(AttributedFactory {
+        store: store.clone(),
+        launches: Mutex::new(Vec::new()),
+    });
+    let yaml = r#"
+name: parallel-panel-attribution
+steps:
+  - id: pair
+    max_parallel: 2
+    parallel:
+      - id: sender
+        agent: writer
+        prompt: "send"
+      - id: listener
+        agent: reader
+        prompt: "listen"
+  - id: inspect
+    panel:
+      subject: "review"
+      panelists: [reviewer-a, reviewer-b]
+"#;
+    let result = run_workflow(opts_for(tmp.path(), yaml, factory.clone(), &store, None))
+        .await
+        .unwrap();
+    let attempts = store.read_attempts(&result.run_id).unwrap();
+    assert_eq!(attempts.len(), 4);
+    assert_eq!(factory.launches.lock().unwrap().len(), 4);
+    for step in &result.step_results {
+        for item in &step.items {
+            let matching: Vec<_> = attempts
+                .iter()
+                .filter(|a| a.agent_run_id == item.run_id)
+                .collect();
+            assert_eq!(matching.len(), 1);
+            let a = matching[0];
+            assert_eq!(a.step_id, step.step_id);
+            assert_eq!(a.unit_index, Some(item.index));
+            assert_eq!(a.sub_id.as_deref(), Some(item.sub_id.as_str()));
+            assert_eq!(a.transcript_path, item.transcript_path);
+            let first = std::fs::read_to_string(&a.transcript_path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned();
+            let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(value["data"]["run_id"], a.agent_run_id);
+            assert_eq!(value["data"]["workspace_id"], "ws_attempts");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_collection_alias_preserves_unowned_workflow_attribution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let collection = root.join("actual-runs");
+    std::fs::create_dir(&collection).unwrap();
+    let alias = root.join("configured-runs");
+    std::os::unix::fs::symlink(&collection, &alias).unwrap();
+    let store = Arc::new(RunStore::new(alias));
+    let result = run_workflow(opts_for(
+        &root,
+        WF_LOCAL,
+        Arc::new(EchoFactory),
+        &store,
+        None,
+    ))
+    .await
+    .expect("configured root aliases are supported");
+    let run = collection.join(&result.run_id);
+    assert!(run.join("managed-execution.json").is_file());
+    assert!(rupu_runtime::managed_execution::read_owner(&run)
+        .unwrap()
+        .is_none());
+    assert_eq!(store.read_attempts(&result.run_id).unwrap().len(), 3);
+    assert_eq!(
+        store.load(&result.run_id).unwrap().status,
+        rupu_orchestrator::runs::RunStatus::Completed
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_collection_alias_does_not_authorize_linked_run_or_lease() {
+    for linked_run in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let collection = root.join("actual-runs");
+        let outside = root.join("outside");
+        std::fs::create_dir(&collection).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let alias = root.join("configured-runs");
+        std::os::unix::fs::symlink(&collection, &alias).unwrap();
+        let id = "run_alias_fixture";
+        if linked_run {
+            std::os::unix::fs::symlink(&outside, collection.join(id)).unwrap();
+        } else {
+            std::fs::create_dir(collection.join(id)).unwrap();
+            std::fs::write(outside.join("lock"), b"outside sentinel").unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("lock"),
+                collection.join(id).join("managed.execution.lock"),
+            )
+            .unwrap();
+        }
+        let store = Arc::new(RunStore::new(alias));
+        let mut opts = opts_for(&root, WF_LOCAL, Arc::new(PanicFactory), &store, None);
+        opts.run_id_override = Some(id.into());
+        assert!(run_workflow(opts).await.is_err());
+        assert!(!outside.join("run.json").exists());
+        assert!(!outside.join("managed-execution.json").exists());
+        if !linked_run {
+            assert_eq!(
+                std::fs::read(outside.join("lock")).unwrap(),
+                b"outside sentinel"
+            );
+        }
+    }
 }

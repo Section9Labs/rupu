@@ -63,6 +63,13 @@ impl SessionScope {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRunRecord {
+    /// True only when this turn's submitter explicitly classified ownership.
+    /// False on legacy records, even after another turn upgrades the session.
+    #[serde(default)]
+    pub managed_ownership_recorded: bool,
+    /// Exact turn admission provenance. Missing legacy data never implies ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_owner: Option<crate::managed_work::OwnerStamp>,
     pub run_id: String,
     pub prompt: String,
     pub transcript_path: PathBuf,
@@ -316,10 +323,11 @@ pub struct SessionRecord {
 impl SessionRecord {
     /// The newest record version this rupu reads. A record is written at
     /// [`Self::written_version`].
-    pub const VERSION: u32 = 8;
+    pub const VERSION: u32 = 9;
 
     /// The lowest version a rupu must understand to keep the record whole on
-    /// its next write: 8 for exact global definition/frozen fallback provenance,
+    /// its next write: 9 for managed per-turn ownership,
+    /// 8 for exact global definition/frozen fallback provenance,
     /// 7 for an immutable tool ceiling,
     /// 6 for builtin tool provenance or scoped reader version,
     /// 5 for frozen MCP selection,
@@ -330,7 +338,13 @@ impl SessionRecord {
         let skills = !self.skill_index.is_empty()
             || self.skill_prompt.is_some()
             || !self.loaded_skills.is_empty();
-        if self.exact_global_agent.is_some() {
+        if self
+            .runs
+            .iter()
+            .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some())
+        {
+            9
+        } else if self.exact_global_agent.is_some() {
             8
         } else if self.tool_ceiling.is_some() {
             7
@@ -453,6 +467,14 @@ pub fn parse_stored_session(bytes: &[u8]) -> anyhow::Result<StoredSession> {
 pub fn parse_session_record(bytes: &[u8]) -> anyhow::Result<SessionRecord> {
     match parse_stored_session(bytes)? {
         StoredSession::Current(record) => {
+            anyhow::ensure!(
+                record.version >= 9
+                    || !record
+                        .runs
+                        .iter()
+                        .any(|run| run.managed_ownership_recorded || run.managed_owner.is_some()),
+                "managed turn provenance requires session record version 9"
+            );
             anyhow::ensure!(
                 record.exact_global_agent.is_none() || record.version >= 8,
                 "exact global conversation requires session record version 8"
@@ -613,7 +635,9 @@ pub fn prune_archived_sessions(
 ) -> Result<Vec<PrunedSession>, PruneError> {
     // Acquire only at this public mutation boundary. Lower artifact helpers
     // remain lock-free so CLI delete and cleanup never acquire it recursively.
-    let _retention_lease = if dry_run { None } else {
+    let _retention_lease = if dry_run {
+        None
+    } else {
         crate::retention_lease::RetentionLease::for_legacy(global)?
     };
     let cutoff = session_prune_cutoff(older_than, global)?;

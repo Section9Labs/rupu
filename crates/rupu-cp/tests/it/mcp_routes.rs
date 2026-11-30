@@ -280,6 +280,12 @@ fn every_route_is_a_tool_or_listed() {
 #[test]
 fn excluded_is_exactly_the_spec_list() {
     let spec: BTreeSet<(&str, &str)> = [
+        ("GET", "/api/autoflows/:name/preview"),
+        ("PUT", "/api/autoflows/:name"),
+        ("GET", "/api/coverage/:target/observation"),
+        ("GET", "/api/sessions/:id/context"),
+        ("GET", "/api/scm/rules/snapshot"),
+        ("PUT", "/api/scm/rules/snapshot"),
         ("GET", "/api/runs/:id/board/operator"),
         ("POST", "/api/runs/:id/board/operator"),
         ("GET", "/api/sessions/:id/board/operator"),
@@ -335,6 +341,11 @@ fn excluded_is_exactly_the_spec_list() {
         ("POST", "/api/agent-files/run"),
         ("POST", "/api/runs/agents/:id/continue-options"),
         ("GET", "/api/runs/:id/process-log"),
+        ("GET", "/api/managed-runtime/drain"),
+        ("GET", "/api/managed-runtime/drain/intents/:id"),
+        ("POST", "/api/managed-runtime/drain/fence"),
+        ("POST", "/api/managed-runtime/drain/cancel"),
+        ("POST", "/api/managed-runtime/drain/stop"),
         ("GET", "/api/runs/:id/observation/page"),
         ("GET", "/api/runs/:id/observation/frontier"),
         ("GET", "/api/transcripts/:id/delete-context"),
@@ -373,9 +384,7 @@ fn excluded_is_exactly_the_spec_list() {
 
 #[test]
 fn the_operator_tool_count_is_pinned() {
-    assert_eq!(ops().len(), 210 + if cfg!(unix) { 6 } else { 0 });
-    assert_eq!(
-        pinned_tool_names().len(),
-        210 + if cfg!(unix) { 6 } else { 0 }
-    );
+    let expected = 219 + if cfg!(unix) { 6 } else { 0 };
+    assert_eq!(ops().len(), expected);
+    assert_eq!(pinned_tool_names().len(), expected);
 }

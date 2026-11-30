@@ -111,6 +111,7 @@ async fn start(State(s): State<AppState>, Json(b): Json<Body>) -> ApiResult<Json
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
     let req = SessionStartRequest {
+        project_notes: None,
         agent: b.binding.effective_name.clone(),
         workspace_id: Some(b.binding.workspace_id.clone()),
         working_dir: Some(b.binding.project_path.clone()),

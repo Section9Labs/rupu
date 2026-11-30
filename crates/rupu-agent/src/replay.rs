@@ -24,6 +24,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
+    #[error("malformed project-note context: {0}")]
+    ProjectNotes(String),
     #[error("malformed seed messages: {0}")]
     Seed(serde_json::Error),
     #[error("malformed compaction messages: {0}")]
@@ -276,9 +278,20 @@ fn reconstruct_with(
     // A `Recovery { merge_into_previous }` was seen: the next kept turn's
     // assistant content joins the previous assistant message.
     let mut merge_next = false;
+    let mut note_owner: Option<(&str, &str)> = None;
+    let mut notes_seen = false;
+    let mut note_owner_ambiguous = false;
 
     for ev in events {
         match ev {
+            Event::RunStart {
+                run_id,
+                workspace_id,
+                ..
+            } => {
+                note_owner_ambiguous |= note_owner.is_some();
+                note_owner = Some((run_id.as_str(), workspace_id.as_str()));
+            }
             Event::Seed {
                 sha256,
                 source_transcript,
@@ -300,6 +313,22 @@ fn reconstruct_with(
                 messages = seed;
             }
             Event::UserMessage { content } => crate::runner::push_user_turn(&mut messages, content),
+            Event::Unknown { tag, data } if tag == "project_notes" => {
+                let notes: crate::project_notes::PreparedProjectNotes =
+                    serde_json::from_value(data.clone())
+                        .map_err(|e| ReplayError::ProjectNotes(e.to_string()))?;
+                notes.validate().map_err(ReplayError::ProjectNotes)?;
+                if notes_seen
+                    || note_owner_ambiguous
+                    || note_owner != Some((notes.run_id.as_str(), notes.frozen.project_id.as_str()))
+                {
+                    return Err(ReplayError::ProjectNotes(
+                        "Prepared notes do not belong to this recorded run".into(),
+                    ));
+                }
+                notes_seen = true;
+                crate::runner::push_user_turn(&mut messages, &notes.input);
+            }
             Event::Compaction { messages: m, .. } => {
                 messages = serde_json::from_value(m.clone()).map_err(ReplayError::Compaction)?;
             }
@@ -384,8 +413,7 @@ fn reconstruct_with(
                 messages.push(crate::collector::wrap_for(kind, source, content));
             }
             // Non-conversation events.
-            Event::RunStart { .. }
-            | Event::TurnStart { .. }
+            Event::TurnStart { .. }
             | Event::AssistantDelta { .. }
             | Event::ThinkingDelta { .. }
             | Event::FileEdit { .. }

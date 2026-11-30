@@ -176,6 +176,7 @@ fn member_fixture() -> (tempfile::TempDir, AppState, PathBuf, member::Selector) 
         step_id: Some("same-step".into()),
         position: 0,
         record_id: "result:0".into(),
+        expected_child_run_id: None,
     };
     (tmp, s, transcript, selector)
 }
@@ -313,8 +314,8 @@ fn agent_started_without_captured_attribution_does_not_prove_local_execution() {
     assert!(member::initial(&s, ID, WS, &q).is_err());
 }
 
-#[test]
-fn matching_prologue_outside_global_requires_exact_registered_project_root() {
+#[tokio::test]
+async fn matching_prologue_outside_global_requires_exact_registered_project_root() {
     let (_tmp, s, old_path, mut q) = member_fixture();
     let external = tempfile::tempdir().unwrap();
     let external_root = external.path().canonicalize().unwrap();
@@ -346,6 +347,19 @@ fn matching_prologue_outside_global_requires_exact_registered_project_root() {
         toml::to_string(&workspace).unwrap(),
     )
     .unwrap();
+    let uri = initial_window_url(&q);
+    let registration = s.global_dir.join("workspaces").join(format!("{WS}.toml"));
+    let original = fs::read(&registration).unwrap();
+    let mut other = workspace;
+    other.path = s.global_dir.to_str().unwrap().to_owned();
+    fs::write(&registration, toml::to_string(&other).unwrap()).unwrap();
+    let (status, failure) = request(&s, &uri).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        failure["error"],
+        "transcript_window_outside_registered_project"
+    );
+    fs::write(&registration, original).unwrap();
     assert!(member::initial(&s, ID, WS, &q).is_ok());
 }
 
@@ -478,6 +492,7 @@ fn cancelled_initial_member_proof_stops_before_capture_or_filesystem_lookup() {
         step_id: None,
         position: 0,
         record_id: "missing".into(),
+        expected_child_run_id: None,
     };
     let error = member::initial_with_cancel(&s, ID, WS, &selector, &cancel)
         .err()
@@ -669,3 +684,71 @@ async fn public_descendant_routes_share_admission_and_reject_unknown_inputs() {
     assert_eq!(request(&s, &base).await.0, StatusCode::TOO_MANY_REQUESTS);
     drop(permit);
 }
+
+#[test]
+fn typed_event_access_requires_exact_persisted_unit_attempt_and_refuses_remote() {
+    let (_tmp, s, transcript, mut q) = member_fixture();
+    let dir = s.run_store.root.join(ID);
+    fs::write(
+        dir.join("events.jsonl"),
+        lines(&[json!({
+            "type":"agent_started", "run_id":ID, "step_id":"same-step",
+            "unit_index":1, "agent":"reader", "agent_run_id":"run_agent",
+            "transcript_path":transcript
+        })]),
+    )
+    .unwrap();
+    q.section = "events".into();
+    q.step_id = None;
+    q.record_id = "event:0".into();
+    for (host, unit, child, path, accepted) in [
+        (None, 1, "run_agent", transcript.clone(), true),
+        (Some("remote-1"), 1, "run_agent", transcript.clone(), false),
+        (None, 0, "run_agent", transcript.clone(), false),
+        (None, 1, "run_other", transcript.clone(), false),
+        (
+            None,
+            1,
+            "run_agent",
+            transcript.with_file_name("other.jsonl"),
+            false,
+        ),
+    ] {
+        let attempts = dir.join("attempts.jsonl");
+        if attempts.exists() {
+            fs::remove_file(&attempts).unwrap();
+        }
+        s.run_store
+            .append_attempt(
+                ID,
+                &rupu_orchestrator::runs::AttemptRecord {
+                    v: 1,
+                    step_id: "same-step".into(),
+                    unit_index: Some(unit),
+                    sub_id: Some("listener".into()),
+                    agent_run_id: child.into(),
+                    transcript_path: path,
+                    host: host.map(str::to_string),
+                    continued_from: None,
+                    started_at: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let c = capture::capture_window(&s, ID, WS, Window::Latest).unwrap();
+        q.snapshot = c.token.clone();
+        s.workflow_observations.snapshots.lock().unwrap().clear();
+        s.workflow_observations
+            .snapshots
+            .lock()
+            .unwrap()
+            .push(Arc::new(c));
+        assert_eq!(
+            member::initial(&s, ID, WS, &q).is_ok(),
+            accepted,
+            "host={host:?} unit={unit} child={child}"
+        );
+    }
+}
+
+#[path = "legacy_transcript_tests.rs"]
+mod legacy_transcript;

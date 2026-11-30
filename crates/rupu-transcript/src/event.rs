@@ -500,6 +500,8 @@ pub enum Event {
     /// the space's `log.jsonl`.
     Message {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
         direction: crate::messages::MessageDirection,
         from: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

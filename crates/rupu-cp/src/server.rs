@@ -50,6 +50,7 @@ pub(crate) fn api_routes() -> Router<AppState> {
         .merge(crate::api::autoflows::routes())
         .merge(crate::api::autoflow_claims::routes())
         .merge(crate::api::projects::routes())
+        .merge(crate::api::project_notes::routes())
         .merge(crate::api::customers::routes())
         .merge(crate::api::launch_preview::routes())
         .merge(crate::api::config::routes())
@@ -94,7 +95,8 @@ pub(crate) fn api_routes() -> Router<AppState> {
         .merge(crate::api::scm::routes())
         .merge(crate::api::auth_status::routes())
         .merge(crate::api::cron::routes())
-        .merge(crate::api::maintenance::routes());
+        .merge(crate::api::maintenance::routes())
+        .merge(crate::api::managed_drain::routes());
     #[cfg(unix)]
     let router = router.merge(crate::api::session_approvals::routes());
     router

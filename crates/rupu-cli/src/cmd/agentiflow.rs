@@ -572,9 +572,9 @@ pub(crate) async fn start_detached(
     // Owned by the guard from here on: whichever way this returns, or if the
     // caller drops it mid-wait (a client that hung up), the child is reaped
     // when it ends.
-    let mut child = match rupu_runtime::spawn::spawn_detached(launch).map(|s| s.child) {
-        Ok(Some(child)) => ReapOnDrop(Some(child)),
-        Ok(None) => {
+    let mut child = match rupu_runtime::spawn::spawn_detached(launch) {
+        Ok(spawned) if spawned.child.is_some() => ReapOnDrop(spawned.child, spawned.managed),
+        Ok(_) => {
             return Err(DetachError::Spawn(
                 "the detached agentiflow's child was not kept".into(),
             ))
@@ -614,7 +614,10 @@ pub(crate) async fn start_detached(
 /// still reads as running (off Linux nothing tells a zombie from a live
 /// process, so its run would stay `running` and never be reaped). A child
 /// already collected by `try_wait` is waited on again at once.
-struct ReapOnDrop(Option<std::process::Child>);
+struct ReapOnDrop(
+    Option<std::process::Child>,
+    Option<rupu_runtime::spawn::ManagedChild>,
+);
 
 impl ReapOnDrop {
     fn get(&mut self) -> &mut std::process::Child {
@@ -625,8 +628,15 @@ impl ReapOnDrop {
 impl Drop for ReapOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            let managed = self.1.take();
             std::thread::spawn(move || {
-                let _ = child.wait();
+                if child.wait().is_ok() {
+                    if let Some(owner) = managed {
+                        if let Err(error) = owner.observe_exit() {
+                            tracing::warn!(%error, "managed agentiflow exit could not be recorded");
+                        }
+                    }
+                }
             });
         }
     }

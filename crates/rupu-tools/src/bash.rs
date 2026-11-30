@@ -7,11 +7,19 @@
 //! - **Environment is cleared** then repopulated with `PATH`, `HOME`,
 //!   `USER`, `TERM`, `LANG` (always allowed) plus `bash_env_allowlist`
 //!   names (per-workspace). Other inherited env vars are dropped.
+//! - **Runtime scope is per invocation**: managed ownership, RUPU_HOME and run
+//!   identity cannot be imported through that allowlist. The assembler's
+//!   trusted context applies them last, including explicit unowned scope.
 //! - **A call that ends early** — its timeout fires, or its future is
 //!   dropped (an MCP `notifications/cancelled`, a run stopping) — kills the
-//!   shell and everything it started ([`crate::proc_tree::kill_tree`]), not
-//!   just the shell. A timeout's `tool_result` carries
+//!   shell and its original process group ([`crate::command_process`]),
+//!   including children retaining pipes after the shell exits. Descendants
+//!   that deliberately escape the group are outside this guarantee.
+//!   A timeout's `tool_result` carries
 //!   `error: Some("timeout after Ns")`.
+//! - This is a captured command, not a detached-job API. Before completion,
+//!   remaining processes in its original group are stopped, even if they
+//!   redirected stdout/stderr. Explicit managed background APIs are separate.
 //!
 //! Exit codes: a non-zero exit is NOT a tool error. The tool succeeds
 //! (Ok(ToolOutput { error: None, ... })) and the agent sees the exit
@@ -28,8 +36,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::time::timeout;
 
 #[derive(Deserialize)]
@@ -62,30 +69,6 @@ impl Drop for CaptureGuard {
     }
 }
 
-/// Owns the call's shell. Dropped while the shell is still running (the
-/// call timed out, or the `invoke` future was dropped), it kills the shell's
-/// whole tree before the `Child` handle drops: `kill_on_drop` alone would
-/// SIGKILL only the shell and orphan what it started.
-struct ShellGuard(Child);
-
-impl Drop for ShellGuard {
-    fn drop(&mut self) {
-        // `try_wait` is `Some` once the shell has been reaped, when its pid
-        // may already name another process: never signal it then.
-        if let (Ok(None), Some(pid)) = (self.0.try_wait(), self.0.id()) {
-            crate::proc_tree::kill_tree(pid);
-        }
-    }
-}
-
-async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut buf).await?;
-    }
-    Ok(buf)
-}
-
 /// Names, in a process a launched child spawned, the child's run: set on
 /// the child's own command by its launcher and inherited below it, so the
 /// sweep can tell a crashed child's leftover processes from strangers.
@@ -94,6 +77,28 @@ pub const RUN_ID_ENV: &str = "RUPU_RUN_ID";
 /// Always-forwarded environment variables (in addition to the
 /// workspace-configured allowlist).
 const ALWAYS_ALLOWED_ENV: &[&str] = &["PATH", "HOME", "USER", "TERM", "LANG", RUN_ID_ENV];
+
+fn configure_environment(
+    command: &mut Command,
+    ctx: &ToolContext,
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::io::Result<()> {
+    command.env_clear();
+    for key in ALWAYS_ALLOWED_ENV
+        .iter()
+        .copied()
+        .chain(ctx.workspace.bash.env_allowlist.iter().map(String::as_str))
+    {
+        if !crate::SubprocessEnvironment::is_reserved(key) {
+            if let Some(value) = inherited(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    ctx.services
+        .subprocess_environment
+        .apply(command.as_std_mut(), &ctx.identity.run_id)
+}
 
 /// Whether `word` is a `NAME=value` shell environment-assignment prefix.
 fn is_env_assignment(word: &str) -> bool {
@@ -169,7 +174,7 @@ pub static DESCRIPTOR: ToolDescriptor = ToolDescriptor {
     needs: &[],
     uses: &[Service::Netflow],
     wildcard: true,
-    description: "Execute a shell command with `/bin/sh -c`, starting in the workspace directory. The command runs with a controlled environment (PATH, HOME, USER, TERM, LANG plus a per-workspace allowlist). A command that runs past the run's timeout (120 seconds unless configured) is killed and returns an error. Use this for compilation, tests, git operations, and anything else that needs a shell.",
+    description: "Execute a shell command with `/bin/sh -c`, starting in the workspace directory. The command runs with a controlled environment (PATH, HOME, USER, TERM, LANG plus a per-workspace allowlist). A command that runs past the run's timeout (120 seconds unless configured) is killed and returns an error. This captured call does not detach background work: remaining processes in its original group are stopped before this call completes. Use explicit managed background APIs for persistent work. Use this for compilation, tests, git operations, and anything else that needs a shell.",
     input_schema: descriptor_schema,
 };
 
@@ -188,6 +193,10 @@ fn descriptor_schema() -> Value {
 
 #[async_trait]
 impl Tool for BashTool {
+    fn cancellation_safety(&self) -> crate::ToolCancellationSafety {
+        crate::ToolCancellationSafety::Interruptible
+    }
+
     fn descriptor(&self) -> &'static ToolDescriptor {
         &DESCRIPTOR
     }
@@ -242,47 +251,29 @@ impl Tool for BashTool {
             None => i.command.clone(),
         };
 
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = crate::command_process::command("/bin/sh");
         cmd.arg("-c").arg(&script);
         cmd.current_dir(&ctx.workspace.path);
-        cmd.env_clear();
-        for key in ALWAYS_ALLOWED_ENV
-            .iter()
-            .copied()
-            .chain(ctx.workspace.bash.env_allowlist.iter().map(|s| s.as_str()))
-        {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
-            }
-        }
+        configure_environment(&mut cmd, ctx, |key| std::env::var_os(key))
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.kill_on_drop(true);
 
-        let mut shell = match cmd.spawn() {
-            Ok(child) => ShellGuard(child),
+        let shell = match crate::command_process::spawn(&mut cmd) {
+            Ok(child) => child,
             Err(e) => return Err(ToolError::Execution(e.to_string())),
         };
-        if let (Some(guard), Some(pid)) = (capture_call.as_mut(), shell.0.id()) {
+        if let (Some(guard), Some(pid)) = (capture_call.as_mut(), shell.id()) {
             guard.spawned(pid);
         }
         let timeout_dur = Duration::from_secs(ctx.workspace.bash.timeout_secs);
 
-        // `shell` kills the shell's tree and then `capture_call` (if any)
-        // finishes as they drop: on every return path, and also if this
-        // future is dropped mid-await (a cancelled run).
-        let stdout = shell.0.stdout.take();
-        let stderr = shell.0.stderr.take();
-        let waited = timeout(timeout_dur, async {
-            tokio::try_join!(shell.0.wait(), read_all(stdout), read_all(stderr))
-        })
-        .await;
+        // Retain the unreaped shell until inherited pipes close. Timeout or
+        // a dropped invoke future kills the original group even if the shell
+        // has already exited; capture completion follows on every path.
+        let waited = timeout(timeout_dur, shell.output()).await;
         match waited {
-            Ok(Ok((status, stdout, stderr))) => {
-                let out = std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                };
+            Ok(Ok(out)) => {
                 let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
                 let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
                 let exit_code = out.status.code().unwrap_or(-1);
@@ -338,7 +329,7 @@ impl Tool for BashTool {
                 structured: None,
             }),
             Err(_elapsed) => {
-                // Timeout. `shell` kills the shell's tree as it drops.
+                // The timed-out output future has dropped and stopped its owned group.
                 Ok(ToolOutput {
                     stdout: String::new(),
                     error: Some(format!(
@@ -359,6 +350,55 @@ mod tests {
     use super::*;
     use rupu_netflow::{CallAttribution, CaptureCall, MemorySink, SubprocessCapture};
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn reserved_allowlist_names_never_restore_a_warm_workers_original_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut context = ToolContext::in_workspace(temp.path());
+        context.workspace.bash.env_allowlist = vec![
+            crate::subprocess_environment::MANAGED_CONTEXT_ENV.into(),
+            "RUPU_HOME".into(),
+            RUN_ID_ENV.into(),
+            "VISIBLE_FIXTURE".into(),
+        ];
+        for (owner, run) in [
+            (Some("first-owner"), "first-run"),
+            (None, "external-run"),
+            (Some("next-owner"), "next-run"),
+        ] {
+            context.identity_mut().run_id = run.into();
+            context.services.subprocess_environment = crate::SubprocessEnvironment::captured(
+                temp.path().to_path_buf(),
+                owner.map(Into::into),
+            );
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(format!(
+                "printf '%s|%s|%s|%s' \"${{{}:-unset}}\" \"$RUPU_HOME\" \"${{{RUN_ID_ENV}}}\" \"$VISIBLE_FIXTURE\"",
+                crate::subprocess_environment::MANAGED_CONTEXT_ENV,
+            ));
+            configure_environment(&mut command, &context, |key| {
+                Some(
+                    match key {
+                        "RUPU_HOME" => "/stale-root",
+                        "VISIBLE_FIXTURE" => "kept",
+                        _ => "stale-owner",
+                    }
+                    .into(),
+                )
+            })
+            .unwrap();
+            let result = command.output().await.unwrap();
+            assert!(result.status.success());
+            assert_eq!(
+                String::from_utf8(result.stdout).unwrap(),
+                format!(
+                    "{}|{}|{run}|kept",
+                    owner.unwrap_or("unset"),
+                    temp.path().display(),
+                )
+            );
+        }
+    }
 
     #[derive(Default)]
     struct Log {

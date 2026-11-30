@@ -1232,6 +1232,7 @@ async fn serve_session_cp(
 
 fn skilled_session_start() -> rupu_cp::session_starter::SessionStartRequest {
     rupu_cp::session_starter::SessionStartRequest {
+        project_notes: None,
         tool_ceiling: None,
         mcp_tools: None,
         mcp_catalog_revision: None,
@@ -1254,6 +1255,7 @@ fn skilled_session_start() -> rupu_cp::session_starter::SessionStartRequest {
 
 fn skill_only_send(skills: &[&str]) -> rupu_cp::session_sender::SendMessageRequest {
     rupu_cp::session_sender::SendMessageRequest {
+        project_notes: None,
         session_id: "ses_1".into(),
         prompt: None,
         skills: skills.iter().map(|s| s.to_string()).collect(),

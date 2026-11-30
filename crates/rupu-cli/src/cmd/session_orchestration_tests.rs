@@ -26,6 +26,9 @@ async fn orchestration_is_assembled_in_real_session_turns_and_survives_disable()
             SessionScope::Active,
             &record.session_id,
             SessionTurnRequest {
+                project_notes: None,
+                managed_ownership_recorded: false,
+                managed_owner: None,
                 version: 1,
                 request_id: format!("req_{index}"),
                 run_id: run_id.clone(),
@@ -55,6 +58,7 @@ async fn orchestration_is_assembled_in_real_session_turns_and_survives_disable()
             &global,
             r#"[{"AssistantText":{"text":"session turn done","stop":"end_turn"}}]"#,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: run_id.clone(),
                 prompt: "go".into(),

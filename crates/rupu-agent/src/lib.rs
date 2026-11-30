@@ -67,3 +67,6 @@ pub use rupu_providers::types::StopReason;
 pub use skills_reattach::{reattach_block, Reattach, Reattached};
 pub use spec::{AgentSpec, AgentSpecParseError};
 pub use tool_registry::ToolRegistry;
+
+/// Explicitly prepared project context and its transcript provenance.
+pub mod project_notes;

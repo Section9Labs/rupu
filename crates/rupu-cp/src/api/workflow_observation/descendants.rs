@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
@@ -229,7 +229,8 @@ fn decode(cache: &Cache, token: &str) -> ApiResult<Cursor> {
 /// One exact optional registration per chain, held open through final verification.
 /// Candidate run directories are still reopened no-follow for every edge proof.
 pub(super) struct DirectoryScope {
-    roots: Vec<PathBuf>,
+    active_root: PathBuf,
+    other_roots: Vec<PathBuf>,
     inline: BTreeMap<String, PathBuf>,
     registration: Option<File>,
     project: Option<String>,
@@ -239,15 +240,15 @@ pub(super) fn scope(s: &AppState, a: &Authority) -> ApiResult<DirectoryScope> {
         .global_dir
         .canonicalize()
         .map_err(|_| fail("descendant_global_unavailable"))?;
-    let mut roots = vec![s.run_store.root.clone(), s.run_store.archive_root()];
+    let mut other_roots = vec![s.run_store.archive_root()];
     let mut registration = None;
     let mut project_path = None;
     match super::input::Input::open(&global.join("workspaces")) {
         Ok(mut input) => {
             match super::owner::registration(&mut input, &a.workspace_id) {
                 Ok(project) => {
-                    roots.push(PathBuf::from(&project.path).join(".rupu/runs"));
-                    roots.push(PathBuf::from(&project.path).join(".rupu/runs-archive"));
+                    other_roots.push(PathBuf::from(&project.path).join(".rupu/runs"));
+                    other_roots.push(PathBuf::from(&project.path).join(".rupu/runs-archive"));
                     project_path = Some(project.path);
                 }
                 Err(e) if e.0 == StatusCode::NOT_FOUND => {}
@@ -274,7 +275,8 @@ pub(super) fn scope(s: &AppState, a: &Authority) -> ApiResult<DirectoryScope> {
         }
     }
     Ok(DirectoryScope {
-        roots,
+        active_root: s.run_store.root.clone(),
+        other_roots,
         inline,
         registration,
         project: project_path,
@@ -288,25 +290,37 @@ impl DirectoryScope {
         if !valid_id(parent) {
             return Err(fail("descendant_parent_invalid"));
         }
-        let mut candidates = BTreeSet::new();
-        let candidates_to_check = self
-            .roots
-            .iter()
-            .map(|root| root.join(parent))
-            .chain(self.inline.get(parent).cloned());
+        let inline = self.inline.get(parent);
+        let active = self.active_root.join(parent);
+        let mut candidates = BTreeMap::new();
+        let candidates_to_check = std::iter::once(active.clone())
+            .chain(self.other_roots.iter().map(|root| root.join(parent)))
+            .chain(inline.cloned());
         for candidate in candidates_to_check {
             match super::input::Input::open(&candidate) {
-                Ok(_) => {
-                    candidates.insert(candidate);
+                Ok(input) => {
+                    candidates.insert(candidate, input.dir);
                 }
                 Err(e) if e.0 == StatusCode::NOT_FOUND => {}
                 Err(e) => return Err(e),
             }
         }
+        // Inline execution keeps its transcript under its sealed parent edge.
+        // The active run collection can also hold a separate lease directory.
+        if let (2, Some(inline), Some(active_dir)) =
+            (candidates.len(), inline, candidates.get(&active))
+        {
+            if *inline != active
+                && candidates.contains_key(inline)
+                && execution_lease_only(&active, active_dir)
+            {
+                return Ok(Some(inline.clone()));
+            }
+        }
         if candidates.len() > 1 {
             return Err(fail("descendant_parent_store_ambiguous"));
         }
-        Ok(candidates.into_iter().next())
+        Ok(candidates.into_keys().next())
     }
     pub(super) fn verify(&self, s: &AppState, a: &Authority) -> ApiResult<()> {
         let after = scope(s, a)?;
@@ -319,7 +333,8 @@ impl DirectoryScope {
                 })
                 .transpose()
         };
-        if self.roots != after.roots
+        if self.active_root != after.active_root
+            || self.other_roots != after.other_roots
             || self.inline != after.inline
             || self.project != after.project
             || identity(&self.registration)? != identity(&after.registration)?
@@ -328,6 +343,40 @@ impl DirectoryScope {
         }
         Ok(())
     }
+}
+/// Check the complete directory through its no-follow descriptor. Any other
+/// entry, invalid marker or unreadable metadata leaves the conflict intact.
+fn execution_lease_only(path: &Path, directory: &File) -> bool {
+    use rupu_runtime::managed_execution::LEASE_FILE_NAME;
+    use rustix::fs::{statat, AtFlags, Dir, FileType};
+
+    let stamp = |dir: &File| Stamp::of(&dir.metadata().ok()?).ok();
+    let Some(before) = stamp(directory) else {
+        return false;
+    };
+    let Ok(entries) = Dir::read_from(directory) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        match entry.file_name().to_bytes() {
+            b"." | b".." => continue,
+            name if name == LEASE_FILE_NAME.as_bytes() => found = true,
+            _ => return false,
+        }
+    }
+    found
+        && statat(directory, LEASE_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && stat.st_nlink == 1
+                && stat.st_size == 0
+        })
+        // A rename, replacement or new catalog entry during enumeration must
+        // not turn conflicting locations into an empty catalog.
+        && super::input::Input::open(path).ok().and_then(|input| stamp(&input.dir)) == Some(before)
 }
 fn open(path: &Path) -> ApiResult<File> {
     crate::api::fs_open::open_anchored_regular_file(path)

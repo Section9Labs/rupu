@@ -202,8 +202,9 @@ async fn operator_reaches_any_participant() {
     // Step b's second call carried the operator's instruction; step a's
     // calls never did.
     let framed = format!(
-        "**Message from your operator** (the human running this run)\n{BODY}\n\
-         Act on it as an instruction from your operator."
+        "**Message from your operator** (the human running this run)\n{BODY}\n[Message ID: {}]\n\
+         Act on it as an instruction from your operator.",
+        receipt.id()
     );
     let calls = |agent: &str| -> Vec<String> {
         requests

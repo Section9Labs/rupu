@@ -69,9 +69,22 @@ fn response(
     }
     let settings = rupu_runtime::session_settings::SessionSettings::read(&dir)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    settings
-        .validate()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if settings.effort.is_some() {
+        let scope: super::SettingsScope = serde_json::from_value(record.clone())
+            .map_err(|_| ApiError::conflict("session configuration scope is missing or invalid"))?;
+        let config = super::session_config(
+            s,
+            scope.project_root.as_deref(),
+            scope.launch_dir.as_deref(),
+            &scope.workspace_path,
+        )?;
+        settings.validate_with_config(&config)
+    } else {
+        // Tool inventory alone does not depend on a provider. Preserve useful
+        // inspection and orchestration edits while unrelated config is broken.
+        settings.validate()
+    }
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let declared: Option<Vec<String>> = settings
         .tools
         .or(serde_json::from_value(record["agent_tools"].clone())
@@ -242,6 +255,91 @@ mod tests {
         assert_eq!(
             response.status(),
             axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[tokio::test]
+    async fn account_effort_orchestration_get_and_put_use_recorded_project_scope() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+        };
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+        async fn request(s: AppState, method: &str, body: Value) -> (StatusCode, Value) {
+            let response = crate::api::sessions::routes()
+                .with_state(s)
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/api/sessions/ses_test/orchestration")
+                        .header("content-type", "application/json")
+                        .body(if method == "GET" {
+                            Body::empty()
+                        } else {
+                            Body::from(body.to_string())
+                        })
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let (tmp, state) = fixture();
+        let state = state.with_launcher(Some(std::sync::Arc::new(NoLaunch)));
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".rupu")).unwrap();
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            "[providers.review]\nkind='anthropic'\n",
+        )
+        .unwrap();
+        let project_config = project.join(".rupu/config.toml");
+        std::fs::write(&project_config, "[providers.review]\nkind='openai_codex'\n").unwrap();
+        let dir = tmp.path().join("sessions/ses_test");
+        let record = serde_json::to_vec(&json!({"session_id":"ses_test","agent_tools":[],"permission_mode":"readonly","workspace_path":project,"project_root":project,"launch_dir":project})).unwrap();
+        std::fs::write(dir.join("session.json"), &record).unwrap();
+        let settings = serde_json::to_vec(&json!({"revision":4,"provider":"review","model":"gpt-6.1-sol","effort":"high","tools":null})).unwrap();
+        std::fs::write(dir.join("settings.json"), &settings).unwrap();
+        let (status, body) = request(state.clone(), "GET", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 0);
+        let (status, body) =
+            request(state.clone(), "PUT", json!({"revision":0,"enabled":true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 1);
+        assert_eq!(std::fs::read(dir.join("session.json")).unwrap(), record);
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), settings);
+        let orchestration = std::fs::read(dir.join("orchestration.json")).unwrap();
+        std::fs::write(&project_config, "invalid=[").unwrap();
+        assert_eq!(
+            request(state.clone(), "GET", Value::Null).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            request(state.clone(), "PUT", json!({"revision":1,"enabled":false}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            std::fs::read(dir.join("orchestration.json")).unwrap(),
+            orchestration
+        );
+        // Without effort, inspecting/editing orchestration remains independent
+        // of the broken provider config, as it was before account support.
+        std::fs::write(dir.join("settings.json"), b"{}").unwrap();
+        assert_eq!(
+            request(state.clone(), "GET", Value::Null).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(state, "PUT", json!({"revision":1,"enabled":false}))
+                .await
+                .0,
+            StatusCode::OK
         );
     }
 }

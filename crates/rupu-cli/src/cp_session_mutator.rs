@@ -69,6 +69,10 @@ pub(crate) fn classify_failure(action: SessionAction, stderr: &str) -> SessionMu
 
 #[async_trait::async_trait]
 impl SessionMutator for SubprocessSessionMutator {
+    fn supports_managed_admission(&self) -> bool {
+        true
+    }
+
     fn supports_commands(&self) -> bool {
         true
     }

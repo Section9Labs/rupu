@@ -234,7 +234,8 @@ async fn planning_is_readonly_explicit_and_unassembled_on_a_readonly_deployment(
         assert_eq!(response["skills"]["selected"].as_array().unwrap().len(), 1);
         assert_eq!(
             response["declared_tools"],
-            json!(rupu_agent::builtin::session_agent().tools)
+            json!(rupu_agent::builtin::session_agent().tools.map(|tools| tools.into_iter()
+                .filter(|name| !name.starts_with("project.notes.")).collect::<Vec<_>>()))
         );
         assert_eq!(response["permission_mode"], "readonly");
         assert_eq!(response["applies"], "new_session");
@@ -313,7 +314,8 @@ async fn planning_preloads_only_operating_instructions_without_granting_tools() 
     }
     assert_eq!(
         response["declared_tools"],
-        json!(rupu_agent::builtin::session_agent().tools)
+        json!(rupu_agent::builtin::session_agent().tools.map(|tools| tools.into_iter()
+                .filter(|name| !name.starts_with("project.notes.")).collect::<Vec<_>>()))
     );
     assert!(response["effective"].is_null());
     let (status, disabled) = get(state, &format!("{path}?skill_preset=none")).await;
@@ -665,11 +667,12 @@ async fn tool_preset_provenance_is_gated_and_never_replaces_frozen_or_empty_decl
     assert_eq!(planned["scoped_reads_version"], json!(1));
     assert_eq!(
         planned["builtin_tools_preset"],
-        rupu_agent::builtin::SESSION_TOOLS_PRESET
+        "rupu-session-tools-v2"
     );
     assert_eq!(
         planned["declared_tools"],
-        serde_json::to_value(rupu_agent::builtin::session_agent().tools).unwrap()
+        serde_json::to_value(rupu_agent::builtin::session_agent().tools.map(|tools| tools.into_iter()
+            .filter(|name| !name.starts_with("project.notes.")).collect::<Vec<_>>())).unwrap()
     );
     let session_path = format!("/api/sessions/{SESSION}/capabilities?host=local");
     let (_, legacy) = get(state.clone(), &session_path).await;
@@ -697,4 +700,63 @@ async fn tool_preset_provenance_is_gated_and_never_replaces_frozen_or_empty_decl
     assert_eq!(current["declared_tools"], json!([]));
     assert!(current["effective"].is_null());
     assert_eq!(tree(tmp.path()), before);
+}
+
+#[tokio::test]
+async fn account_effort_capability_read_uses_project_kind_without_changing_recorded_settings() {
+    let (_tmp, state, _) = fixture();
+    fs::write(
+        state.global_dir.join("config.toml"),
+        "[providers.review]\nkind='anthropic'\n",
+    )
+    .unwrap();
+    let record: Value =
+        serde_json::from_slice(&fs::read(session_dir(&state).join("session.json")).unwrap())
+            .unwrap();
+    let project = PathBuf::from(record["project_root"].as_str().unwrap());
+    fs::create_dir_all(project.join(".rupu")).unwrap();
+    let path = project.join(".rupu/config.toml");
+    fs::write(&path, "[providers.review]\nkind='openai_codex'\n").unwrap();
+    write_json(
+        &session_dir(&state).join("settings.json"),
+        &json!({"revision":3,"provider":"review","model":"gpt-6.1-sol","effort":"high","tools":null}),
+    );
+    let before = tree(&state.global_dir);
+    let (status, body) = get(
+        state.clone(),
+        &format!("/api/sessions/{SESSION}/capabilities"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settings_revision"], 3);
+    assert_eq!(tree(&state.global_dir), before);
+    fs::write(path, "invalid=[").unwrap();
+    let (status, _) = get(state, &format!("/api/sessions/{SESSION}/capabilities")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn project_note_retrieval_plan_requires_an_actual_supporting_worker() {
+    struct NotesStarter;
+    #[async_trait::async_trait]
+    impl crate::session_starter::SessionStarter for NotesStarter {
+        fn supports_session_scoped_reads(&self) -> bool { true }
+        fn supports_session_project_note_reads(&self) -> bool { true }
+        async fn start(&self, _: crate::session_starter::SessionStartRequest)
+            -> Result<String, crate::session_starter::SessionStartError> {
+            panic!("capability planning never starts a session")
+        }
+    }
+    let (_tmp, state, workspace) = fixture();
+    let path = format!("/api/projects/{workspace}/session-capabilities?host=local");
+    let (_, unsupported) = get(state.clone(), &path).await;
+    assert!(!unsupported["declared_tools"].as_array().unwrap().iter()
+        .any(|value| value.as_str().is_some_and(|name| name.starts_with("project.notes."))));
+    let supported = state.with_session_starter(Some(Arc::new(NotesStarter)));
+    let (_, body) = get(supported, &path).await;
+    assert_eq!(body["scoped_reads_version"], 2);
+    assert_eq!(body["builtin_tools_preset"], rupu_agent::builtin::SESSION_TOOLS_PRESET);
+    for name in ["project.notes.list", "project.notes.read"] {
+        assert!(body["declared_tools"].as_array().unwrap().contains(&json!(name)));
+    }
 }

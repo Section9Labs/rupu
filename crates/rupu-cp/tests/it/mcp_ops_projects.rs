@@ -46,6 +46,7 @@ async fn projects_tools_are_listed_with_their_required_arguments() {
         ("projects.runs", &["ws_id"]),
         ("projects.sessions", &["ws_id"]),
         ("projects.start_session", &["ws_id"]),
+        ("projects.session_start_receipt", &["ws_id", "creation_id"]),
         ("projects.workflow_history", &["id"]),
         ("projects.agents", &["ws_id"]),
         ("projects.workflows", &["ws_id"]),

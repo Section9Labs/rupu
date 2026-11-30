@@ -1,6 +1,7 @@
 /// A request to start a fresh agent session.
 #[derive(Debug, Clone)]
 pub struct SessionStartRequest {
+    pub project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
     /// Immutable own-turn tool cap, distinct from declared tools.
     pub tool_ceiling: Option<Vec<String>>,
     pub effort: Option<String>,
@@ -46,6 +47,18 @@ pub enum SessionStartError {
 /// provides the subprocess-spawning adapter. Returns the new session id.
 #[async_trait::async_trait]
 pub trait SessionStarter: Send + Sync {
+    /// Explicit contract for managed-local drain: every work-producing path
+    /// durably admits before acceptance and preserves ownership in descendants.
+    /// Merely installing an adapter does not establish this guarantee.
+    fn supports_managed_admission(&self) -> bool {
+        false
+    }
+
+    /// Exact, bounded notes are frozen before the first turn is admitted.
+    fn supports_initial_project_notes(&self) -> bool {
+        false
+    }
+
     fn supports_session_tool_ceiling(&self) -> bool {
         false
     }
@@ -64,6 +77,10 @@ pub trait SessionStarter: Send + Sync {
     }
     /// The worker provides owner-bound, bounded builtin session read bindings.
     fn supports_session_scoped_reads(&self) -> bool {
+        false
+    }
+    /// The worker can retrieve shared notes under an exact builtin session owner.
+    fn supports_session_project_note_reads(&self) -> bool {
         false
     }
     /// True only for an authenticated, live, private-channel approval adapter.

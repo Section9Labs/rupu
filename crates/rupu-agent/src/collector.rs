@@ -52,6 +52,7 @@ impl InjectionKind {
 /// has seen it, tells its collector ([`TurnCollector::seen`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectedMessage {
+    pub reply_to: Option<String>,
     pub id: String,
     pub from: String,
     pub from_codename: Option<String>,

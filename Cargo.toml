@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rupu-ast",
     "crates/rupu-codename",
+    "crates/rupu-project-notes",
     "crates/rupu-skills",
     "crates/rupu-templates",
     "crates/rupu-app-canvas",

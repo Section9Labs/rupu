@@ -14,16 +14,22 @@ use axum::{
 };
 use rupu_agent::builtin::SESSION_AGENT_NAME;
 use rupu_runtime::{provider_factory, session_settings::SessionSettings};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+#[path = "project_session_receipt.rs"]
+mod receipt;
 use serde_json::{json, Value};
+
+pub const CAP_INITIAL_PROJECT_NOTES: &str = "session.project_notes.start.v1";
 
 pub const CAP_BUILTIN_HARNESS: &str = "session.builtin_harness";
 pub const CAP_TOOL_SELECTION: &str = "session.tool_selection.v1";
 pub const CAP_IDLE_HARNESS: &str = "session.idle_harness";
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StartBody {
+    creation_id: Option<String>,
+    project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
     prompt: Option<String>,
     #[serde(default)]
     idle: bool,
@@ -74,6 +80,18 @@ pub(crate) fn tool_selection_available(s: &AppState) -> bool {
 /// Resolve and pin the selection before the subprocess starts. Configuration
 /// comes from the selected instance and exact project, including its customer.
 fn prepare(s: &AppState, id: &str, body: StartBody) -> ApiResult<SessionStartRequest> {
+    if let Some(notes) = &body.project_notes {
+        notes.validate().map_err(ApiError::bad_request)?;
+        if body.idle || notes.project_id != id || body.creation_id.is_none() {
+            return Err(ApiError::bad_request(
+                "Initial notes require this exact project, a prompt, and creation_id",
+            ));
+        }
+    } else if body.creation_id.is_some() {
+        return Err(ApiError::bad_request(
+            "creation_id currently requires an explicit project_notes selection",
+        ));
+    }
     if body.idle {
         if body.prompt.is_some() {
             return Err(ApiError::bad_request(
@@ -111,9 +129,14 @@ fn prepare(s: &AppState, id: &str, body: StartBody) -> ApiResult<SessionStartReq
         effort: body.effort,
         ..Default::default()
     };
-    settings
-        .validate()
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    // Identifiers and grants can be checked before project lookup. Effort
+    // needs the exact configured account kind, resolved below from this owner.
+    SessionSettings {
+        effort: None,
+        ..settings.clone()
+    }
+    .validate()
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let mode = rupu_tools::PermissionMode::parse(body.mode.as_deref().unwrap_or("readonly"))
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     #[cfg(unix)]
@@ -136,9 +159,25 @@ fn prepare(s: &AppState, id: &str, body: StartBody) -> ApiResult<SessionStartReq
             "registered project path must name a directory",
         ));
     }
+    if let Some(notes) = &body.project_notes {
+        // Preflight before claiming a durable launch or invoking the adapter.
+        // The CLI repeats this exact revision check and owns the frozen bytes.
+        let store = rupu_project_notes::ProjectNotesStore::new(&s.global_dir, id, &path)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let frozen = notes.freeze(&store).map_err(ApiError::bad_request)?;
+        rupu_agent::project_notes::PreparedProjectNotes::new(
+            "ses_preflight",
+            "run_preflight",
+            frozen,
+        )
+        .map_err(ApiError::bad_request)?;
+    }
     let config_paths = rupu_workspace::config_paths(&s.global_dir, Some(&path), &path)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let config = rupu_config::layer_files_locked(config_paths.layers())
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    settings
+        .validate_with_config(&config)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let provider = provider_factory::resolve_provider_name(
         settings.provider.as_deref(),
@@ -173,6 +212,7 @@ fn prepare(s: &AppState, id: &str, body: StartBody) -> ApiResult<SessionStartReq
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
     Ok(SessionStartRequest {
+        project_notes: body.project_notes,
         effort: settings.effort.clone(),
         skill_preset: body.skill_preset,
         agent: SESSION_AGENT_NAME.into(),
@@ -212,6 +252,11 @@ pub(crate) async fn start(
                 "the bundled session harness requires an updated `rupu cp serve` session starter",
             )
         })?;
+    if body.project_notes.is_some() && !starter.supports_initial_project_notes() {
+        return Err(ApiError::not_available(
+            "this session starter cannot freeze notes for the first turn",
+        ));
+    }
     if (body.mcp_tools.is_some() || body.mcp_catalog_revision.is_some())
         && !starter.supports_session_mcp()
     {
@@ -253,18 +298,61 @@ pub(crate) async fn start(
             "this session starter cannot apply session skill selections",
         ));
     }
+    let receipt = body
+        .creation_id
+        .as_deref()
+        .map(|key| {
+            let value =
+                serde_json::to_value(&body).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            receipt::Receipt::new(&s.global_dir, &id, key, &value)
+        })
+        .transpose()?;
+    if let Some(receipt) = &receipt {
+        if let Some(response) = receipt.existing()? {
+            return Ok(Json(response));
+        }
+    }
     let request = super::runs::blocking(move || prepare(&s, &id, body)).await?;
+    if let Some(receipt) = &receipt {
+        if let Some(response) = receipt.claim()? {
+            return Ok(Json(response));
+        }
+    }
     let (provider, model) = (request.provider.clone(), request.model.clone());
-    let session_id = starter.start(request).await.map_err(|e| match e {
+    let session_id = starter.start(request).await.map_err(|e| {
+        if receipt.is_some() {
+            // Once invoked, the adapter may have published a session or turn.
+            // Preserve the claim even if its error resembles a local refusal.
+            return ApiError::conflict(format!("Session creation has an uncertain outcome: {e}. Check delivery before starting another session."));
+        }
+        match e {
         SessionStartError::Invalid(message) => ApiError::bad_request(message),
         SessionStartError::Conflict(message) => ApiError::conflict(message),
         SessionStartError::Spawn(message) => ApiError::internal(message),
+        }
     })?;
-    Ok(Json(
-        json!({ "session_id": session_id, "host_id": "local", "agent": SESSION_AGENT_NAME, "provider": provider, "model": model }),
-    ))
+    let response = json!({ "session_id": session_id, "host_id": "local", "agent": SESSION_AGENT_NAME, "provider": provider, "model": model });
+    if let Some(receipt) = &receipt {
+        receipt.complete(&response)?;
+    }
+    Ok(Json(response))
 }
 
 #[cfg(test)]
 #[path = "project_session_start_tests.rs"]
 mod tests;
+
+/// Read-only recovery; never invokes a starter, worker, or provider.
+pub(crate) async fn creation_receipt(
+    State(s): State<AppState>,
+    Path((id, creation_id)): Path<(String, String)>,
+    query: Result<Query<StartQuery>, QueryRejection>,
+) -> ApiResult<Json<Value>> {
+    let Query(query) = query.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    super::fleet::require_local(query.host.as_deref(), "project session creation receipt")?;
+    super::runs::blocking(move || {
+        super::projects::load_workspace(&s, &id)?;
+        receipt::Receipt::lookup(&s.global_dir, &id, &creation_id).map(Json)
+    })
+    .await
+}

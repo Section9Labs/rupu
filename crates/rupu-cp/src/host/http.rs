@@ -467,6 +467,10 @@ impl HttpHostConnector {
 
 #[async_trait::async_trait]
 impl HostConnector for HttpHostConnector {
+    fn managed_execution_is_external(&self) -> bool {
+        true
+    }
+
     /// Fetch health + version info.
     ///
     /// Unlike every other method, an unreachable host is **not** an error here:
@@ -650,6 +654,11 @@ impl HostConnector for HttpHostConnector {
     }
 
     async fn start_session(&self, req: SessionStartRequest) -> Result<String, HostConnectorError> {
+        if req.project_notes.is_some() {
+            return Err(HostConnectorError::Unsupported(
+                "remote initial project notes require end-to-end support".into(),
+            ));
+        }
         if req.idle
             || req.tool_ceiling.is_some()
             || req.effort.is_some()
@@ -699,6 +708,9 @@ impl HostConnector for HttpHostConnector {
         &self,
         req: SendMessageRequest,
     ) -> Result<String, HostConnectorError> {
+        if req.project_notes.is_some() {
+            return Err(HostConnectorError::Unsupported("Project-note inputs require a direct local session connection".into()));
+        }
         let mut body = serde_json::json!({ "prompt": req.prompt });
         if !req.skills.is_empty() {
             self.require_feature(CAP_SESSION_SKILLS, "this turn's skills cannot be invoked")

@@ -4591,6 +4591,7 @@ dependencies = [
  "rupu-coverage",
  "rupu-fleet",
  "rupu-netflow",
+ "rupu-project-notes",
  "rupu-providers",
  "rupu-scm",
  "rupu-skills",
@@ -4712,8 +4713,10 @@ dependencies = [
  "rupu-scm",
  "rupu-transcript",
  "rupu-workspace",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -4764,6 +4767,7 @@ dependencies = [
  "rupu-mcp-client",
  "rupu-netflow",
  "rupu-orchestrator",
+ "rupu-project-notes",
  "rupu-providers",
  "rupu-runtime",
  "rupu-scm",
@@ -4886,6 +4890,7 @@ dependencies = [
  "rupu-mcp-client",
  "rupu-netflow",
  "rupu-orchestrator",
+ "rupu-project-notes",
  "rupu-providers",
  "rupu-query",
  "rupu-runtime",
@@ -5105,6 +5110,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rupu-project-notes"
+version = "0.89.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ulid",
+]
+
+[[package]]
 name = "rupu-providers"
 version = "0.89.0"
 dependencies = [
@@ -5161,12 +5181,14 @@ dependencies = [
  "rupu-mcp-client",
  "rupu-netflow",
  "rupu-netwatch",
+ "rupu-project-notes",
  "rupu-providers",
  "rupu-scm",
  "rupu-skills",
  "rupu-tools",
  "rupu-transcript",
  "rustix 1.1.4",
+ "schemars",
  "serde",
  "serde_json",
  "serial_test",
@@ -5266,6 +5288,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "which",
 ]

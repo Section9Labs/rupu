@@ -11,6 +11,7 @@
 //! `seen` line says otherwise), never a received message the log lacks.
 
 mod operator_board;
+mod replies;
 mod work_queue;
 pub use operator_board::OperatorBoardWrite;
 
@@ -348,6 +349,25 @@ impl Bus {
     /// the operator (each resolved recipient's inbox), or to `broadcast`
     /// (the broadcast log).
     pub fn send(&self, to: &Address, body: &str) -> Result<SendReceipt, BusError> {
+        self.send_with_reply(to, body, None)
+    }
+
+    /// An explicitly linked direct response. Older senders omit the reference.
+    pub fn send_with_reply(
+        &self,
+        to: &Address,
+        body: &str,
+        reply_to: Option<&str>,
+    ) -> Result<SendReceipt, BusError> {
+        if let Some(id) = reply_to {
+            if !id
+                .strip_prefix("msg_")
+                .is_some_and(|value| value.len() == 26 && ulid::Ulid::from_string(value).is_ok())
+                || matches!(to, Address::Role(_) | Address::Step(_) | Address::Broadcast)
+            {
+                return Err(replies::invalid_reply());
+            }
+        }
         let kind = match to {
             Address::Broadcast => MessageKind::Broadcast,
             _ => MessageKind::Direct,
@@ -358,7 +378,10 @@ impl Bus {
                 to: Some(to),
                 post_kind: None,
                 body,
-                refs: Refs::default(),
+                refs: Refs {
+                    reply_to: reply_to.map(str::to_owned),
+                    ..Refs::default()
+                },
                 ..Draft::plain()
             },
             |m| self.deliver(m, kind == MessageKind::Broadcast),
@@ -417,6 +440,8 @@ impl Bus {
     fn deliver(&self, m: &LogMessage, broadcast: bool) -> Result<(), FleetError> {
         let line = FleetMessage {
             id: Some(m.id.clone()),
+            reply_to: m.refs.reply_to.clone(),
+            reply_recipient: m.direct_route.as_ref().map(|r| r.recipient.clone()),
             from: m.from.clone(),
             from_codename: m.from_codename.clone(),
             to: m.to.clone(),
@@ -493,12 +518,17 @@ impl Bus {
         }
         let _lock = self.lock()?;
         let at = now();
+        let actor = (self.participant == by)
+            .then(|| self.member())
+            .flatten()
+            .and_then(|member| replies::run_actor(by, &member));
         for id in ids {
             append(
                 &self.log_path(),
                 &LogLine::Seen {
                     id: id.clone(),
                     by: by.to_string(),
+                    actor: actor.clone(),
                     turn,
                     at: at.clone(),
                 },
@@ -556,9 +586,15 @@ impl Bus {
         check: impl FnOnce() -> Result<(), FleetError>,
         apply: impl FnOnce(&LogMessage) -> Result<(), FleetError>,
     ) -> Result<SendReceipt, BusError> {
+        let log_path = self.log_path();
+        let anchor = draft
+            .refs
+            .reply_to
+            .as_deref()
+            .map(|id| replies::seen_route(&log_path, id, self.caps.log_max_bytes))
+            .transpose()?;
         let _lock = self.lock()?;
         check()?;
-        let log_path = self.log_path();
         let size = std::fs::metadata(&log_path).map_or(0, |m| m.len());
         if size >= self.caps.log_max_bytes {
             return Err(FleetError::LogFull {
@@ -566,10 +602,16 @@ impl Bus {
             });
         }
         let member = self.member();
-        let (to, delivery) = match draft.to {
-            None => (None, self.unaddressed(draft.kind)?),
+        let (to, delivery, direct_route) = match draft.to {
+            None => (None, self.unaddressed(draft.kind)?, None),
             Some(to) => {
-                let roster = self.roster()?;
+                let roster = if anchor.is_some() {
+                    // A corrupt later join must not let a replaced slot answer for its predecessor.
+                    Roster::read_work_authority(&self.participants_path())
+                        .map_err(|_| replies::invalid_reply())?
+                } else {
+                    self.roster()?
+                };
                 let resolution = if let Some(expected) = draft.expected_run_id {
                     // The same lock protects join/leave, resolution, log append and delivery.
                     // Bypass role/codename/legacy resolution entirely: a registered
@@ -601,10 +643,23 @@ impl Bus {
                     )
                 };
                 let to_string = resolution.to.clone();
-                (
-                    Some(to_string),
-                    self.delivery(draft.kind, &draft.to, resolution)?,
-                )
+                let delivery = self.delivery(draft.kind, &draft.to, resolution)?;
+                let route = replies::direct_route(
+                    draft.kind,
+                    to,
+                    from,
+                    member.as_ref(),
+                    &roster,
+                    &delivery,
+                );
+                if let Some(anchor) = &anchor {
+                    if !route.as_ref().is_some_and(|r| {
+                        r.sender == anchor.recipient && r.recipient == anchor.sender
+                    }) {
+                        return Err(replies::invalid_reply());
+                    }
+                }
+                (Some(to_string), delivery, route)
             }
         };
         let message = LogMessage {
@@ -618,6 +673,7 @@ impl Bus {
             body: draft.body.to_string(),
             urgent: draft.urgent,
             refs: draft.refs,
+            direct_route,
             delivery,
             via: draft.via,
             viewer: draft.viewer,

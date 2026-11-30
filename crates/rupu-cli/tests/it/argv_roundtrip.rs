@@ -341,6 +341,7 @@ fn sessions() -> Vec<RunArgv> {
         let on = |bit: u32| mask & (1 << bit) != 0;
         let target = on(0).then(|| "github:o/r".to_string());
         out.push(RunArgv::SessionStart(SessionStart {
+            project_notes: None,
             tool_ceiling: None,
             mcp_tools: None,
             mcp_catalog_revision: None,
@@ -365,6 +366,7 @@ fn sessions() -> Vec<RunArgv> {
         }));
     }
     out.push(RunArgv::SessionStart(SessionStart {
+        project_notes: None,
         tool_ceiling: None,
         mcp_tools: None,
         mcp_catalog_revision: None,
@@ -429,11 +431,24 @@ fn sessions() -> Vec<RunArgv> {
             out.push(RunArgv::SessionStart(selected));
         }
     }
+    if let RunArgv::SessionStart(mut selected) = out[0].clone() {
+        selected.agent = "rupu-session".into();
+        selected.workspace_id = Some("ws_selected".into());
+        selected.project_notes = Some(rupu_runtime::session_notes::ProjectNotesInput {
+            project_id: "ws_selected".into(),
+            notes: vec![rupu_runtime::session_notes::ProjectNoteRef {
+                note_id: "note_selected".into(),
+                expected_revision: 7,
+            }],
+        });
+        out.push(RunArgv::SessionStart(selected));
+    }
     let skill_sets = [skills(0), skills(1), skills(2)];
     for prompt in PROMPTS {
         for detach in [false, true] {
             for skills in &skill_sets {
                 out.push(RunArgv::SessionSend(SessionSend {
+                    project_notes: None,
                     session_id: "ses_01X".into(),
                     prompt: Some(prompt.to_string()),
                     detach,
@@ -444,12 +459,26 @@ fn sessions() -> Vec<RunArgv> {
     }
     for skills in &skill_sets[1..] {
         out.push(RunArgv::SessionSend(SessionSend {
+            project_notes: None,
             session_id: "ses_01X".into(),
             prompt: None,
             detach: true,
             skills: skills.clone(),
         }));
     }
+    out.push(RunArgv::SessionSend(SessionSend {
+        session_id: "ses_01X".into(),
+        prompt: Some("--quoted prompt".into()),
+        detach: true,
+        skills: vec![],
+        project_notes: Some(rupu_runtime::session_notes::ProjectNotesInput {
+            project_id: "ws_one".into(),
+            notes: vec![rupu_runtime::session_notes::ProjectNoteRef {
+                note_id: "note_one".into(),
+                expected_revision: 7,
+            }],
+        }),
+    }));
     out.push(RunArgv::SessionWorker(SessionWorker {
         approval_channel: false,
         session_id: "ses_01X".into(),
@@ -492,6 +521,7 @@ fn autoflow_runs() -> Vec<RunArgv> {
                 Some(PermissionMode::Readonly),
             ] {
                 out.push(RunArgv::AutoflowRun(AutoflowRun {
+                    source_pin: None,
                     name: name.into(),
                     target: "github:acme/widgets/issues/42".into(),
                     repo: repo.clone(),
@@ -499,6 +529,10 @@ fn autoflow_runs() -> Vec<RunArgv> {
                 }));
             }
         }
+    }
+    if let Some(RunArgv::AutoflowRun(mut pinned)) = out.first().cloned() {
+        pinned.source_pin = Some(r#"{"path":"/selected/source.yaml","scope":"project"}"#.into());
+        out.push(RunArgv::AutoflowRun(pinned));
     }
     out
 }
@@ -631,6 +665,7 @@ fn back(cli: Cli) -> RunArgv {
             cmd::session::Action::Start(s) => {
                 assert_eq!(s.prompt, None, "the prompt is never positional");
                 RunArgv::SessionStart(SessionStart {
+                    project_notes: s.project_notes,
                     tool_ceiling: s
                         .tool_ceiling
                         .as_deref()
@@ -662,6 +697,7 @@ fn back(cli: Cli) -> RunArgv {
                 })
             }
             cmd::session::Action::Send(s) => RunArgv::SessionSend(SessionSend {
+                project_notes: s.project_notes,
                 session_id: s.session_id,
                 prompt: s.prompt,
                 detach: s.detach,
@@ -705,8 +741,10 @@ fn back(cli: Cli) -> RunArgv {
                     target,
                     repo,
                     mode: m,
+                    source_pin,
                 },
         } => RunArgv::AutoflowRun(AutoflowRun {
+            source_pin,
             name,
             target,
             repo,

@@ -424,6 +424,8 @@ async fn an_autoflow_run_is_prechecked_then_reaches_the_port() {
     assert_eq!(
         ops.calls(),
         vec![Call::Run(AutoflowRunRequest {
+            source_pin: None,
+            working_directory: None,
             name: "fix-issues".into(),
             issue: ISSUE.into(),
             repo: None,

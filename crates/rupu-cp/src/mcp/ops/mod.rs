@@ -10,6 +10,7 @@ mod findings;
 mod fleet;
 mod observe;
 mod ops_admin;
+mod project_notes;
 mod projects;
 mod query;
 mod runs;
@@ -141,6 +142,7 @@ pub fn ops() -> &'static [OpSpec] {
             observe::ops(),
             fleet::ops(),
             projects::ops(),
+            project_notes::ops(),
             query::ops(),
             scm::ops(),
             setup::ops(),
@@ -156,6 +158,12 @@ pub fn ops() -> &'static [OpSpec] {
 /// `tests/it/mcp_routes.rs` holds this list and `ops()` in lockstep with the
 /// registered routes.
 pub const EXCLUDED: &[(&str, &str, &str)] = &[
+    ("GET", "/api/autoflows/:name/preview", "revision-bound operator launch review; existing automation tools retain their contract"),
+    ("PUT", "/api/autoflows/:name", "reviewed operator source replacement; no new model write grant"),
+    ("GET", "/api/coverage/:target/observation", "bounded operator display snapshot; existing coverage tools retain their contract"),
+    ("GET", "/api/sessions/:id/context", "lead-only composer context measurement; existing session tools retain their contract"),
+    ("GET", "/api/scm/rules/snapshot", "revision-bound operator routing review; existing SCM tools retain their legacy contract"),
+    ("PUT", "/api/scm/rules/snapshot", "revision-bound operator routing replacement; no new model write grant"),
     ("POST", "/api/workflows/validate/projection", "operator stateless authoring projection; no execution dependency or model grant"),
     ("POST", "/api/runs/agents/:id/continue-options", "operator HTTP explicit continuation list review; no additional model grant or legacy fallback"),
     ("GET", "/api/transcripts/:id/delete-context", "operator exact source deletion review; no additional model mutation grant"),
@@ -356,6 +364,11 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
         "/api/sessions/:id/orchestration",
         "operator-only session orchestration configuration",
     ),
+    ("GET", "/api/managed-runtime/drain", "operator-only managed lifecycle inventory; never a model tool"),
+    ("GET", "/api/managed-runtime/drain/intents/:id", "operator-only exact managed intent outcome; never a model tool"),
+    ("POST", "/api/managed-runtime/drain/fence", "operator-only exact-generation managed admission fence"),
+    ("POST", "/api/managed-runtime/drain/cancel", "operator-only reviewed managed work cancellation"),
+    ("POST", "/api/managed-runtime/drain/stop", "operator-only proven drained managed process graceful shutdown"),
     ("GET", "/api/runs/:id/log", "SSE stream"),
     ("GET", "/api/events/stream", "SSE stream"),
     (

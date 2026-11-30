@@ -244,6 +244,71 @@ fn operator_claim_inspection_refuses_oversize_records() {
     assert!(board.operator_leases().is_err());
 }
 
+/// Explicit local-storage acceptance: no clock or stored-record edits. Kept
+/// opt-in because the product's minimum operator lease is thirty seconds.
+#[test]
+#[ignore = "bounded real-time lease expiry; run explicitly for Board acceptance"]
+fn natural_operator_expiry_and_concurrent_reassignment_preserve_exact_tokens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let board = Board::new(tmp.path());
+    let OperatorClaimOutcome::Granted { lease: first } = board
+        .operator_claim("expiry-review", Duration::from_secs(30))
+        .unwrap()
+    else {
+        panic!("initial claim")
+    };
+    assert!(matches!(
+        board
+            .operator_claim("expiry-review", Duration::from_secs(30))
+            .unwrap(),
+        OperatorClaimOutcome::Denied { .. }
+    ));
+    let started = std::time::Instant::now();
+    while !board.operator_leases().unwrap().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(35),
+            "lease did not naturally expire"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!board
+        .operator_release("expiry-review", &first.token)
+        .unwrap());
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let root = tmp.path().to_path_buf();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                Board::new(&root).operator_claim("expiry-review", Duration::from_secs(30))
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap().unwrap())
+        .collect();
+    let granted: Vec<_> = results
+        .into_iter()
+        .filter_map(|outcome| match outcome {
+            OperatorClaimOutcome::Granted { lease } => Some(lease),
+            OperatorClaimOutcome::Denied { .. } => None,
+        })
+        .collect();
+    assert_eq!(granted.len(), 1);
+    let second = &granted[0];
+    assert_ne!(second.token, first.token);
+    assert!(!board
+        .operator_release("expiry-review", &first.token)
+        .unwrap());
+    assert_eq!(board.operator_leases().unwrap(), granted);
+    assert!(board
+        .operator_release("expiry-review", &second.token)
+        .unwrap());
+    assert!(board.operator_leases().unwrap().is_empty());
+}
+
 #[test]
 fn bounded_operator_directive_reader_preserves_existing_fold_semantics() {
     let tmp = tempfile::tempdir().unwrap();

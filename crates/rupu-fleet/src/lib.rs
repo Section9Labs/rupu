@@ -22,8 +22,8 @@ pub use board::{Board, OperatorClaimLease, OperatorClaimOutcome};
 pub use bus::{Bus, BusCaps, ClaimTable, OperatorBoardWrite, OperatorMessage, DEFAULT_LOG_MAX_MB};
 pub use error::{BusError, FleetError};
 pub use log::{
-    Delivery, LogLine, LogMessage, LogPage, MessageKind, OperatorVia, Refs, SendReceipt,
-    Undelivered,
+    Delivery, DirectRoute, LogLine, LogMessage, LogPage, MessageActor, MessageKind, OperatorVia,
+    Refs, SendReceipt, Undelivered,
 };
 pub use mailbox::Mailbox;
 pub use participants::{

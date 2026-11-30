@@ -12,6 +12,10 @@ pub mod credential_manifest;
 pub mod file_cache;
 pub mod findings_opts;
 pub mod hop_builder;
+pub mod managed_execution;
+pub mod managed_subprocess;
+pub mod managed_operation;
+pub mod managed_work;
 pub mod model_limits;
 pub mod net_capture;
 pub mod netflow;
@@ -55,6 +59,8 @@ pub use wake::{
 pub use worker::{WorkerCapabilities, WorkerKind, WorkerRecord};
 
 pub mod session_cancel;
+pub mod session_pending_cancel;
+pub mod session_persistence;
 pub mod session_commands;
 pub mod session_orchestration;
 pub mod session_readiness;
@@ -66,3 +72,6 @@ pub mod strict_approval;
 /// Local exact installed definition and independent execution project binding.
 #[cfg(unix)]
 pub mod exact_agent;
+
+/// Frozen, explicitly selected next-turn project context.
+pub mod session_notes;

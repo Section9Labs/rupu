@@ -386,6 +386,22 @@ pub(crate) async fn tick(
     only_events: bool,
     would_fire: &mut (dyn FnMut(WouldFire) + Send),
 ) -> anyhow::Result<()> {
+    if dry_run {
+        return tick_inner(dry_run, skip_events, only_events, would_fire).await;
+    }
+    crate::managed_producer::run(
+        "cron_tick",
+        tick_inner(dry_run, skip_events, only_events, would_fire),
+    )
+    .await
+}
+
+async fn tick_inner(
+    dry_run: bool,
+    skip_events: bool,
+    only_events: bool,
+    would_fire: &mut (dyn FnMut(WouldFire) + Send),
+) -> anyhow::Result<()> {
     let global = paths::global_dir()?;
 
     if !only_events {

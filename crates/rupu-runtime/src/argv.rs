@@ -337,6 +337,7 @@ pub enum WorkflowControl {
 /// `rupu session start <agent> …`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStart {
+    pub project_notes: Option<crate::session_notes::ProjectNotesInput>,
     pub tool_ceiling: Option<Vec<String>>,
     pub mcp_tools: Option<Vec<crate::session_mcp::ToolRef>>,
     pub mcp_catalog_revision: Option<String>,
@@ -368,6 +369,7 @@ pub struct SessionStart {
 /// `rupu session send <session_id> [prompt] …`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSend {
+    pub project_notes: Option<crate::session_notes::ProjectNotesInput>,
     pub session_id: String,
     /// `None` only when the turn invokes `skills`.
     pub prompt: Option<String>,
@@ -406,6 +408,8 @@ pub struct AgentiflowRun {
 /// `rupu autoflow run [--repo <repo>] [--mode <mode>] -- <name> <target>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoflowRun {
+    /// Exact reviewed source; serialized by the owning control plane.
+    pub source_pin: Option<String>,
     /// The autoflow-enabled workflow.
     pub name: String,
     /// The issue in full run-target form (`github:owner/repo/issues/42`).
@@ -655,6 +659,12 @@ impl RunArgv {
                 a.push("session");
                 a.push("start");
                 a.push(&s.agent);
+                if let Some(notes) = &s.project_notes {
+                    a.flag_value(
+                        "--project-notes",
+                        &serde_json::to_string(notes).expect("note refs serialize"),
+                    );
+                }
                 if let Some(ceiling) = &s.tool_ceiling {
                     a.flag_value(
                         "--tool-ceiling",
@@ -713,6 +723,12 @@ impl RunArgv {
                 for skill in &s.skills {
                     a.flag_value("--skill", skill);
                 }
+                if let Some(notes) = &s.project_notes {
+                    a.flag_value(
+                        "--project-notes",
+                        &serde_json::to_string(notes).expect("note references serialize"),
+                    );
+                }
                 // The prompt is positional: `--` keeps one starting with `-`
                 // from being read as a flag.
                 a.push("--");
@@ -753,6 +769,7 @@ impl RunArgv {
                 a.push("autoflow");
                 a.push("run");
                 a.opt_flag_value("--repo", r.repo.as_deref());
+                a.opt_flag_value("--source-pin", r.source_pin.as_deref());
                 a.opt_flag_value("--mode", r.mode.map(PermissionMode::as_str));
                 // `--` keeps a name or target from being read as a flag.
                 a.push("--");
@@ -1143,6 +1160,7 @@ mod tests {
     #[test]
     fn a_session_send_prompt_follows_the_separator() {
         let send = RunArgv::SessionSend(SessionSend {
+            project_notes: None,
             session_id: "ses_1".into(),
             prompt: Some("--help me".into()),
             detach: true,
@@ -1158,6 +1176,7 @@ mod tests {
     fn session_skills_render_as_repeated_flags_before_the_separator() {
         let send = |prompt: Option<&str>| {
             RunArgv::SessionSend(SessionSend {
+                project_notes: None,
                 session_id: "ses_1".into(),
                 prompt: prompt.map(str::to_owned),
                 detach: true,
@@ -1194,6 +1213,7 @@ mod tests {
             ]
         );
         let start = RunArgv::SessionStart(SessionStart {
+            project_notes: None,
             tool_ceiling: None,
             mcp_tools: None,
             mcp_catalog_revision: None,
@@ -1315,6 +1335,7 @@ mod tests {
             RunArgv::Agent(nasty),
             RunArgv::Workflow(wf),
             RunArgv::SessionSend(SessionSend {
+                project_notes: None,
                 session_id: "ses_1".into(),
                 prompt: Some("-x 'y'".into()),
                 detach: true,

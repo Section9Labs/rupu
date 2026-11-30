@@ -56,6 +56,20 @@ pub const TERM_GRACE: Duration = Duration::from_secs(12);
 /// before it drops the task.
 const SUBAGENT_STOP_GRACE: Duration = Duration::from_secs(30);
 
+/// Keep explicit operator intent through recursive child cleanup. The signal
+/// flag is an input so its precedence can be verified without global signals.
+fn finish_disposition(how: ParentEnd, process_stopping: bool) -> (ChildState, ParentEnd, bool) {
+    if how == ParentEnd::OperatorStopped {
+        return (ChildState::Abandoned, ParentEnd::OperatorStopped, false);
+    }
+    let signalled = how != ParentEnd::Paused && process_stopping;
+    if how == ParentEnd::Paused || signalled {
+        (ChildState::Interrupted, ParentEnd::Paused, signalled)
+    } else {
+        (ChildState::Abandoned, ParentEnd::Stopped, false)
+    }
+}
+
 /// The default `[dispatch].max_concurrent_children`.
 pub const DEFAULT_MAX_CONCURRENT_CHILDREN: usize = 8;
 
@@ -1340,16 +1354,11 @@ impl RunLauncher {
                 .filter(|c| !c.state().is_terminal())
                 .cloned()
                 .collect();
-            let signalled = how != ParentEnd::Paused && crate::reaper::stopping();
+            let (state, nested, signalled) = finish_disposition(how, crate::reaper::stopping());
             let why = if signalled {
                 STOPPING.to_string()
             } else {
                 format!("its parent run {} without joining it", how.as_str())
-            };
-            let (state, nested) = if how == ParentEnd::Paused || signalled {
-                (ChildState::Interrupted, ParentEnd::Paused)
-            } else {
-                (ChildState::Abandoned, ParentEnd::Stopped)
             };
             let at = Utc::now();
             for c in &live {
@@ -1380,6 +1389,20 @@ impl RunLauncher {
                 for c in mine.iter().filter(|c| lock(&c.st).below_pending) {
                     self.abandon_below(c.kind, &c.run_id, "its parent ended without continuing it")
                         .await;
+                }
+            }
+            if how == ParentEnd::OperatorStopped {
+                if let Some(child) = mine.first() {
+                    // A signal reaper may have checkpointed this ledger before
+                    // the run reached finish. Interrupted entries are not final;
+                    // close them too. Final/continued results are preserved by
+                    // the ledger lock, including a later racing signal write.
+                    let directory = child.ledger_dir.clone();
+                    let reason = why.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::reaper::abandon_unfinished(&directory, &reason, Duration::ZERO)
+                    })
+                    .await;
                 }
             }
             lock(&self.children).retain(|c| c.parent_run != run_id);
@@ -1423,6 +1446,11 @@ impl RunLauncher {
     /// means it exists; a refused spawn is the caller's error, and leaves no
     /// record. Any other child is recorded at once, queued or not.
     fn start(&self, child: Arc<Child>, work: Work, from: Caller) -> Result<(), LaunchError> {
+        // The queued child's task can run on a different runtime after this
+        // caller returns. Preserve both owned and explicitly unowned scopes.
+        let managed = rupu_runtime::managed_work::Context::current().map_err(|error| {
+            LaunchError::new("managed_ownership_unavailable", error.to_string())
+        })?;
         // The private broker channel is inherited only by in-process agents.
         // Refuse unsupported process dispatch explicitly; never silently turn
         // an operator's Ask selection into readonly or unattended execution.
@@ -1452,67 +1480,74 @@ impl RunLauncher {
             self.record_launch(&child);
         }
         lock(&self.children).push(Arc::clone(&child));
-        let task = self.env.runtime.spawn(async move {
-            let queued = Instant::now();
-            // One slot per running child, per parent (`[dispatch].max_concurrent_children`).
-            let (_permit, process) = match early {
-                Some((permit, process)) => (Some(permit), Some(process)),
-                None => tokio::select! {
-                    biased;
-                    () = task_child.stop.cancelled() => {
-                        return me.settle(
-                            &task_child,
-                            End::stopped(&task_child, "its parent ended before it started"),
-                            queued,
-                        );
+        let task = self
+            .env
+            .runtime
+            .spawn(rupu_runtime::managed_work::scope(managed, async move {
+                let queued = Instant::now();
+                // One slot per running child, per parent (`[dispatch].max_concurrent_children`).
+                let (_permit, process) = match early {
+                    Some((permit, process)) => (Some(permit), Some(process)),
+                    None => tokio::select! {
+                        biased;
+                        () = task_child.stop.cancelled() => {
+                            return me.settle(
+                                &task_child,
+                                End::stopped(&task_child, "its parent ended before it started"),
+                                queued,
+                            );
+                        }
+                        () = stopping.cancelled() => {
+                            return me.settle(&task_child, End::interrupted(STOPPING), queued);
+                        }
+                        p = slot.acquire_owned() => (p.ok(), None),
+                    },
+                };
+                match work {
+                    Work::Subagent {
+                        spec,
+                        prompt,
+                        ceiling,
+                        continues,
+                    } => {
+                        Arc::clone(&me)
+                            .run_subagent(
+                                Arc::clone(&task_child),
+                                *spec,
+                                *prompt,
+                                ceiling,
+                                from,
+                                continues,
+                            )
+                            .await
                     }
-                    () = stopping.cancelled() => {
-                        return me.settle(&task_child, End::interrupted(STOPPING), queued);
+                    Work::Process(launch) => {
+                        let process = match process {
+                            Some(process) => process,
+                            None => match me.spawn_process(&task_child, &launch, true) {
+                                Ok(process) => process,
+                                Err(Refused::Stopping) => {
+                                    return me.settle(
+                                        &task_child,
+                                        End::interrupted(STOPPING),
+                                        queued,
+                                    )
+                                }
+                                Err(Refused::Spawn(e)) => {
+                                    return me.settle(
+                                        &task_child,
+                                        End::failed(format!("spawn failed: {e}")),
+                                        queued,
+                                    )
+                                }
+                            },
+                        };
+                        Arc::clone(&me)
+                            .watch_process(Arc::clone(&task_child), process)
+                            .await
                     }
-                    p = slot.acquire_owned() => (p.ok(), None),
-                },
-            };
-            match work {
-                Work::Subagent {
-                    spec,
-                    prompt,
-                    ceiling,
-                    continues,
-                } => {
-                    Arc::clone(&me)
-                        .run_subagent(
-                            Arc::clone(&task_child),
-                            *spec,
-                            *prompt,
-                            ceiling,
-                            from,
-                            continues,
-                        )
-                        .await
                 }
-                Work::Process(launch) => {
-                    let process = match process {
-                        Some(process) => process,
-                        None => match me.spawn_process(&task_child, &launch, true) {
-                            Ok(process) => process,
-                            Err(Refused::Stopping) => {
-                                return me.settle(&task_child, End::interrupted(STOPPING), queued)
-                            }
-                            Err(Refused::Spawn(e)) => {
-                                return me.settle(
-                                    &task_child,
-                                    End::failed(format!("spawn failed: {e}")),
-                                    queued,
-                                )
-                            }
-                        },
-                    };
-                    Arc::clone(&me)
-                        .watch_process(Arc::clone(&task_child), process)
-                        .await
-                }
-            }
-        });
+            }));
         self.supervise(&child, task);
         Ok(())
     }
@@ -2396,96 +2431,211 @@ impl WorkflowGenerator for RunLauncher {
         description: &str,
         from: &ToolContext,
     ) -> Result<GeneratedWorkflow, LaunchError> {
-        let id = &from.identity;
-        if id.depth >= MAX_LAUNCH_DEPTH {
-            return Err(LaunchError::new(
-                "max_dispatch_depth_exceeded",
-                format!("workflows.generate refused: maximum dispatch depth ({MAX_LAUNCH_DEPTH}) reached"),
-            ));
-        }
-        let Some(dir) = id.launch.children_dir.clone() else {
-            return Err(LaunchError::new(
-                "no_parent_run_id",
-                "this run has no run directory to save a workflow under",
-            ));
-        };
-        let Some(generation) = self.generation(from).await else {
-            return Err(LaunchError::new(
-                "generation_unavailable",
-                "workflow generation is unavailable: no credential for a generating provider",
-            ));
-        };
-        let req = rupu_orchestrator::generate::GenerateRequest {
-            kind: rupu_orchestrator::generate::GenKind::Workflow,
-            description: format!("{description}{GENERATE_CONSTRAINT}"),
-            provider: generation.provider.clone(),
-            model: generation.model.clone(),
-            available_agents: id.launch.agents.clone(),
-            available_skills: rupu_orchestrator::generate::installed_skill_names(
-                self.global(),
-                self.project_rupu().as_deref(),
-            ),
-        };
-        let mut provider = (generation.factory)();
-        let outcome =
-            rupu_orchestrator::generate::generate_definition_with_provider(&req, provider.as_mut())
-                .await
-                .map_err(|e| {
-                    LaunchError::new(
-                        "generation_failed",
-                        format!("workflow generation failed: {e}"),
-                    )
-                })?;
-        let wf = Workflow::parse(&outcome.content).map_err(|e| {
-            LaunchError::new(
-                "generation_failed",
-                format!("generated workflow did not parse: {e}"),
-            )
-        })?;
-        if wf.has_approval_gate() || wf.has_placed_step() {
-            return Err(LaunchError::new(
-                "generation_failed",
-                "generated workflow cannot run as a child: it uses an approval gate or \
-                 host/distribute placement",
-            ));
-        }
-        let missing: Vec<String> = wf
-            .dispatched_agents()
-            .into_iter()
-            .filter(|a| !id.launch.agents.contains(a))
-            .collect();
-        if !missing.is_empty() {
-            let place = if id.launch.pool.is_some() {
-                "not in this flow's pool"
-            } else {
-                "you may not dispatch"
+        rupu_runtime::managed_operation::run_bounded("definition_generation", async {
+            let id = &from.identity;
+            if id.depth >= MAX_LAUNCH_DEPTH {
+                return Err(LaunchError::new(
+                    "max_dispatch_depth_exceeded",
+                    format!("workflows.generate refused: maximum dispatch depth ({MAX_LAUNCH_DEPTH}) reached"),
+                ));
+            }
+            let Some(dir) = id.launch.children_dir.clone() else {
+                return Err(LaunchError::new(
+                    "no_parent_run_id",
+                    "this run has no run directory to save a workflow under",
+                ));
             };
-            return Err(LaunchError::new(
-                "generation_failed",
-                format!("generated workflow dispatches agents {place}: {missing:?}"),
-            ));
-        }
-        if let Some(why) = connector_actions_not_granted(&wf, id) {
-            return Err(LaunchError::new("generation_failed", why));
-        }
-        let dir = dir.join("generated");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| LaunchError::new("io", format!("could not create generated/ dir: {e}")))?;
-        let file = dir.join(format!("{}-{}.yaml", slug(&wf.name), ulid::Ulid::new()));
-        std::fs::write(&file, &outcome.content).map_err(|e| {
-            LaunchError::new("io", format!("could not write generated workflow: {e}"))
-        })?;
-        Ok(GeneratedWorkflow {
-            file,
-            name: wf.name.clone(),
-            steps: wf.steps.len(),
-            input_keys: wf.inputs.keys().cloned().collect(),
+            let Some(generation) = self.generation(from).await else {
+                return Err(LaunchError::new(
+                    "generation_unavailable",
+                    "workflow generation is unavailable: no credential for a generating provider",
+                ));
+            };
+            let req = rupu_orchestrator::generate::GenerateRequest {
+                kind: rupu_orchestrator::generate::GenKind::Workflow,
+                description: format!("{description}{GENERATE_CONSTRAINT}"),
+                provider: generation.provider.clone(),
+                model: generation.model.clone(),
+                available_agents: id.launch.agents.clone(),
+                available_skills: rupu_orchestrator::generate::installed_skill_names(
+                    self.global(),
+                    self.project_rupu().as_deref(),
+                ),
+            };
+            let mut provider = (generation.factory)();
+            let outcome =
+                rupu_orchestrator::generate::generate_definition_with_provider(&req, provider.as_mut())
+                    .await
+                    .map_err(|e| {
+                        LaunchError::new(
+                            "generation_failed",
+                            format!("workflow generation failed: {e}"),
+                        )
+                    })?;
+            let wf = Workflow::parse(&outcome.content).map_err(|e| {
+                LaunchError::new(
+                    "generation_failed",
+                    format!("generated workflow did not parse: {e}"),
+                )
+            })?;
+            if wf.has_approval_gate() || wf.has_placed_step() {
+                return Err(LaunchError::new(
+                    "generation_failed",
+                    "generated workflow cannot run as a child: it uses an approval gate or \
+                     host/distribute placement",
+                ));
+            }
+            let missing: Vec<String> = wf
+                .dispatched_agents()
+                .into_iter()
+                .filter(|a| !id.launch.agents.contains(a))
+                .collect();
+            if !missing.is_empty() {
+                let place = if id.launch.pool.is_some() {
+                    "not in this flow's pool"
+                } else {
+                    "you may not dispatch"
+                };
+                return Err(LaunchError::new(
+                    "generation_failed",
+                    format!("generated workflow dispatches agents {place}: {missing:?}"),
+                ));
+            }
+            if let Some(why) = connector_actions_not_granted(&wf, id) {
+                return Err(LaunchError::new("generation_failed", why));
+            }
+            let dir = dir.join("generated");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| LaunchError::new("io", format!("could not create generated/ dir: {e}")))?;
+            let file = dir.join(format!("{}-{}.yaml", slug(&wf.name), ulid::Ulid::new()));
+            std::fs::write(&file, &outcome.content).map_err(|e| {
+                LaunchError::new("io", format!("could not write generated workflow: {e}"))
+            })?;
+            Ok(GeneratedWorkflow {
+                file,
+                name: wf.name.clone(),
+                steps: wf.steps.len(),
+                input_keys: wf.inputs.keys().cloned().collect(),
+            })
         })
+        .await
+        .map_err(|error| LaunchError::new("managed_generation", error.to_string()))?
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn operator_stop_remains_terminal_during_process_shutdown() {
+        use super::*;
+        for process_stopping in [false, true] {
+            let (state, nested, signalled) =
+                finish_disposition(ParentEnd::OperatorStopped, process_stopping);
+            assert_eq!(state, ChildState::Abandoned);
+            assert_eq!(nested, ParentEnd::OperatorStopped);
+            assert!(!signalled);
+            assert_eq!(finish_disposition(nested, true).0, ChildState::Abandoned);
+        }
+        for how in [ParentEnd::Completed, ParentEnd::Failed, ParentEnd::Stopped] {
+            assert_eq!(
+                finish_disposition(how, true),
+                (ChildState::Interrupted, ParentEnd::Paused, true)
+            );
+        }
+        assert_eq!(
+            finish_disposition(ParentEnd::Paused, false),
+            (ChildState::Interrupted, ParentEnd::Paused, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_stop_closes_already_checkpointed_children_without_changing_results() {
+        let global = tempfile::tempdir().unwrap();
+        let context = rupu_runtime::assembly::AssemblyContext::minimal(global.path().to_path_buf());
+        let backend = Arc::new(crate::testing::ScriptedProcesses::done("unused"));
+        let launcher = RunLauncher::new(LaunchEnv {
+            assembler: Arc::new(RunAssembler::new(context)),
+            store: Arc::new(RunStore::new(global.path().join("runs"))),
+            events: None,
+            namer: None,
+            backend: backend.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            max_concurrent: 1,
+            generation: None,
+            project: None,
+        });
+        let directory = global.path().join("runs/parent");
+        let mut ctx = ToolContext::in_workspace(global.path());
+        ctx.identity_mut().run_id = "parent".into();
+        ctx.identity_mut().launch.children_dir = Some(directory.clone());
+        let from = Caller::of(&ctx);
+        for (handle, state) in [
+            ("checkpoint", ChildState::Interrupted),
+            ("result", ChildState::Done),
+        ] {
+            let child = Arc::new(launcher.new_child(
+                ChildHandle {
+                    handle: handle.into(),
+                    kind: ChildKind::Agent,
+                    name: "probe".into(),
+                    run_id: format!("run_{handle}"),
+                    codename: None,
+                    address: None,
+                    transcript: None,
+                },
+                &from,
+                LaunchRecord::default(),
+            ));
+            // Both the in-memory scheduler and durable ledger have already
+            // observed the end, so ordinary settle's idempotence skips them.
+            ledger::append(&directory, &LedgerLine::Started(started_of(&child)));
+            launcher.settle(
+                &child,
+                End {
+                    state,
+                    ..End::failed("already observed")
+                },
+                child.born,
+            );
+            lock(&launcher.children).push(child);
+        }
+        launcher
+            .finish_run("parent", ParentEnd::OperatorStopped)
+            .await;
+        // The other ordering: a reaper that read the checkpoint earlier
+        // cannot replace the operator's final record after cleanup.
+        ledger::append(
+            &directory,
+            &LedgerLine::Finished(Finished::new(
+                "checkpoint",
+                ChildState::Interrupted,
+                Some("late process checkpoint".into()),
+            )),
+        );
+        let entries = ledger::read(&directory);
+        assert_eq!(
+            entries
+                .iter()
+                .find(|c| c.started.handle == "checkpoint")
+                .unwrap()
+                .state(),
+            ChildState::Abandoned
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|c| c.started.handle == "result")
+                .unwrap()
+                .state(),
+            ChildState::Done
+        );
+        assert!(backend.spawned().is_empty());
+        assert!(
+            backend.terminated().is_empty(),
+            "checkpoint recovery must not signal an old PID"
+        );
+    }
+
     /// Inside means under a real `generated/` directory: not reached by `..`
     /// or a symlinked file, and not through a symlinked `generated/`.
     #[test]

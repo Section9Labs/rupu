@@ -184,6 +184,19 @@ pub enum RunStartEvidence {
 /// `RunStore`; the HTTP impl proxies over the wire.
 #[async_trait::async_trait]
 pub trait HostConnector: Send + Sync {
+    /// Only a local connector with an independently journalled executor may
+    /// close its coordinator receipt when the awaiting future is dropped.
+    fn managed_local_execution_is_independent(&self) -> bool {
+        false
+    }
+
+    /// True only for a transport executing in a separately selected service or
+    /// worker domain. Names and aliases are not evidence: a Local transport,
+    /// including one registered under another name, keeps the default false.
+    fn managed_execution_is_external(&self) -> bool {
+        false
+    }
+
     /// Fetch health + version info for this host.
     async fn info(&self) -> Result<HostInfo, HostConnectorError>;
 

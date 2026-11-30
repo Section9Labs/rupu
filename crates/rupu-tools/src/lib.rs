@@ -29,6 +29,7 @@ pub mod bodies;
 pub mod budget;
 pub mod call;
 pub mod catalog;
+pub mod command_process;
 pub mod connector;
 pub mod coverage;
 pub mod coverage_emit;
@@ -50,12 +51,12 @@ pub mod roster;
 pub mod scm;
 pub mod session_reads;
 pub mod skills;
+pub mod subprocess_environment;
 pub mod tool;
 pub mod tool_ceiling;
 pub mod work_queue;
 
 mod path_scope;
-mod proc_tree;
 
 pub mod permission;
 // implemented in Task 19 (line-numbered output + workspace-scope check)
@@ -95,9 +96,10 @@ pub use ports::{
     RunStatus, Until, WorkflowGenerator, MAX_LAUNCH_DEPTH,
 };
 pub use read_file::ReadFileTool;
+pub use subprocess_environment::SubprocessEnvironment;
 pub use tool::{
     BashConfig, CallContext, DerivedEvent, LaunchPool, LaunchScope, ParentLink, RunIdentity,
-    SpawnPermission, Surface, Tool, ToolContext, ToolError, ToolOutput, ToolServices,
-    WorkspaceScope,
+    SpawnPermission, Surface, Tool, ToolCancellationSafety, ToolContext, ToolError, ToolOutput,
+    ToolServices, WorkspaceScope,
 };
 pub use write_file::WriteFileTool;

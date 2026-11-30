@@ -1,5 +1,7 @@
 #[path = "session_orchestration.rs"]
 mod orchestration;
+#[path = "session_runtime_observation.rs"]
+pub(super) mod runtime_observation;
 
 use crate::api::host_fanout::{fan_out_sessions, sort_values_newest_first};
 use crate::{
@@ -56,7 +58,9 @@ pub(crate) struct SessionDto {
     model: String,
     #[serde(default)]
     provider_name: String,
-    /// Accepts whatever enum variant the serialiser produces.
+    /// Accepts whatever enum variant the serialiser produces. Local read
+    /// projections may report a proven orphan as failed; runtime_observation
+    /// retains its original recorded status and exact active-run identity.
     #[serde(default)]
     status: serde_json::Value,
     #[serde(default)]
@@ -97,14 +101,26 @@ pub(crate) struct SessionDto {
     )]
     customer: crate::customers::RecordedField,
     /// The recorded turns — read for [`session_usage`], never serialized
-    /// (the list/detail wire shape is unchanged; `/api/sessions/:id/runs`
-    /// serves the turns). Parsed leniently: an unexpected shape reads as no
+    /// (`/api/sessions/:id/runs` serves the turns). Parsed leniently: an unexpected shape reads as no
     /// turns, never as a session that fails to load.
     #[serde(default, skip_serializing, deserialize_with = "lenient_runs")]
     runs: Vec<SessionRunEntry>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    runtime_observation: Option<runtime_observation::Observation>,
 }
 
 impl SessionDto {
+    fn observe_runtime(&mut self, dir: &std::path::Path, text: &str) {
+        if self.status != "running" || self.active_run_id.is_none() {
+            return;
+        }
+        if let Some(observation) = runtime_observation::observe(dir, text) {
+            self.status = serde_json::json!("failed");
+            self.active_run_id = None;
+            self.last_error = Some(runtime_observation::EXITED.into());
+            self.runtime_observation = Some(observation);
+        }
+    }
     /// The session's status when it is a plain word (`running`, `stopped`, …).
     pub(crate) fn status_word(&self) -> String {
         match &self.status {
@@ -147,6 +163,15 @@ where
 /// - `Ok(Some)`  — file exists and parsed successfully
 /// - `Err(_)`    — file exists but could not be read or parsed (→ 500)
 pub(crate) fn load_session_file(dir: &std::path::Path) -> Result<Option<SessionDto>, ApiError> {
+    load_session_file_with_observation(dir, false)
+}
+
+// Mutation eligibility continues to use the recorded state. Observation is an
+// explicitly selected read projection, never authority to enable a mutation.
+fn load_session_file_with_observation(
+    dir: &std::path::Path,
+    observe: bool,
+) -> Result<Option<SessionDto>, ApiError> {
     let path = dir.join("session.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -159,7 +184,12 @@ pub(crate) fn load_session_file(dir: &std::path::Path) -> Result<Option<SessionD
         }
     };
     match serde_json::from_str::<SessionDto>(&text) {
-        Ok(dto) => Ok(Some(dto)),
+        Ok(mut dto) => {
+            if observe {
+                dto.observe_runtime(dir, &text);
+            }
+            Ok(Some(dto))
+        }
         Err(e) => Err(ApiError::internal(format!(
             "failed to parse {}: {e}",
             path.display()
@@ -225,7 +255,10 @@ fn try_load_session(dir: &std::path::Path) -> Option<SessionDto> {
         }
     };
     match serde_json::from_str::<SessionDto>(&text) {
-        Ok(dto) => Some(dto),
+        Ok(mut dto) => {
+            dto.observe_runtime(dir, &text);
+            Some(dto)
+        }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "skipping unparseable session.json");
             None
@@ -906,7 +939,7 @@ async fn get_session(
 
     // load_session_file distinguishes missing (Ok(None)→404) from IO/parse
     // errors on an existing file (Err→500).
-    let dto = match load_session_file(&dir)? {
+    let dto = match load_session_file_with_observation(&dir, true)? {
         Some(dto) => dto,
         None => return Err(ApiError::not_found(format!("session {id} not found"))),
     };
@@ -948,17 +981,32 @@ async fn get_session(
                 serde_json::json!(who.derived),
             );
         }
-        let (live, last) = {
+        let (observation, last) = {
             let dir = dir.clone();
             crate::api::runs::blocking(move || {
-                let live = compaction::live(&dir, rupu_launch::proc::process_alive)
-                    .map_err(|e| ApiError::internal(format!("compaction marker: {e}")))?;
-                Ok((live, compaction::last_result(&dir)))
+                // A GET observes published bytes; it must not create a write
+                // lock or clean up stale markers in a recorded/read-only home.
+                Ok((
+                    compaction::observe(&dir, rupu_launch::proc::process_alive),
+                    compaction::last_result(&dir),
+                ))
             })
             .await?
         };
-        map.insert("compacting".to_string(), serde_json::json!(live.is_some()));
+        let live = if observation.status == compaction::ObservationStatus::Live {
+            observation.marker.as_ref()
+        } else {
+            None
+        };
+        map.insert(
+            "compacting".to_string(),
+            serde_json::json!(observation.compacting()),
+        );
         map.insert("compaction".to_string(), serde_json::json!(live));
+        map.insert(
+            "compaction_observation".to_string(),
+            serde_json::json!(observation),
+        );
         map.insert("last_compaction".to_string(), serde_json::json!(last));
     }
     crate::codename::inject_codename(&mut val, &dto.session_id, Some(&dto.agent_name));
@@ -1090,6 +1138,8 @@ struct SessionRunRow {
     tokens_cached: u64,
     duration_ms: u64,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_observation: Option<runtime_observation::Observation>,
 }
 
 impl From<SessionRunChatRecord> for SessionRunRow {
@@ -1111,6 +1161,7 @@ impl From<SessionRunChatRecord> for SessionRunRow {
             tokens_cached: r.total_tokens_cached,
             duration_ms: r.duration_ms,
             error: r.error,
+            runtime_observation: None,
         }
     }
 }
@@ -1130,6 +1181,9 @@ fn session_runs_from_json(text: &str) -> Result<Vec<SessionRunRow>, serde_json::
 /// With `?host=<remote-id>`: proxies to the owning host and forwards the
 /// response verbatim. Local/absent: resolves active dir first, then archive;
 /// 404 when neither exists or `session.json` is missing; 500 on a parse error.
+/// A proven exited local worker projects only its exact incomplete run as an
+/// error, preserving recorded state in runtime_observation. No file is changed
+/// and no completion timestamp is synthesized.
 async fn get_session_runs(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -1170,8 +1224,19 @@ async fn get_session_runs(
             )));
         }
     };
-    let rows = session_runs_from_json(&text)
+    let mut rows = session_runs_from_json(&text)
         .map_err(|e| ApiError::internal(format!("failed to parse {}: {e}", path.display())))?;
+    if let Some(observation) = runtime_observation::observe(&dir, &text) {
+        for row in &mut rows {
+            if row.run_id == observation.recorded_active_run_id
+                && row.transcript_path == observation.transcript_path
+            {
+                row.status = Some("error".into());
+                row.error = Some(runtime_observation::EXITED.into());
+                row.runtime_observation = Some(observation.clone());
+            }
+        }
+    }
     let v = serde_json::to_value(rows).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(v))
 }
@@ -1180,6 +1245,8 @@ async fn get_session_runs(
 /// prompt, skills to invoke (`rupu session send --skill`), or both.
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(crate) struct SendBody {
+    #[serde(default)]
+    project_notes: Option<rupu_runtime::session_notes::ProjectNotesInput>,
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
@@ -1211,7 +1278,11 @@ impl SendBody {
             let refusal = rupu_skills::RunSkillsError::Wildcard(entry.clone());
             return Err(ApiError::bad_request(format!("skills: {refusal}")));
         }
+        if let Some(notes) = &self.project_notes {
+            notes.validate().map_err(ApiError::bad_request)?;
+        }
         Ok(crate::session_sender::SendMessageRequest {
+            project_notes: self.project_notes,
             session_id: id,
             prompt,
             skills: self.skills,
@@ -1253,6 +1324,11 @@ async fn send_session(
     let host = q.host.as_deref().unwrap_or("local").to_string();
 
     if host != "local" {
+        if req.project_notes.is_some() {
+            return Err(ApiError::not_available(
+                "Project-note inputs are available only on a local session connection.",
+            ));
+        }
         let conn = crate::api::runs::resolve_host(&s, &host)?;
         let run_id = conn.send_session_turn(req).await.map_err(|e| {
             crate::api::runs::host_session_request_error(e, |other| {
@@ -1270,6 +1346,11 @@ async fn send_session(
         .as_ref()
         .ok_or_else(|| ApiError::not_available("sending requires `rupu cp serve`"))?;
 
+    if req.project_notes.is_some() && !sender.supports_project_notes() {
+        return Err(ApiError::not_available(
+            "This session sender does not support project-note inputs.",
+        ));
+    }
     // Best-effort pre-check: 404 for a missing session, 409 for a stopped one.
     let active_dir = s.global_dir.join("sessions").join(&id);
     let archive_dir = s.global_dir.join("sessions-archive").join(&id);
@@ -1540,6 +1621,72 @@ pub(crate) async fn compact_session(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn session_get_observes_compaction_without_writes_or_hiding_readable_history() {
+        use tower::ServiceExt;
+        let global = tempfile::tempdir().unwrap();
+        let id = "ses_compaction_observe";
+        let dir = global.path().join("sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = serde_json::json!({"session_id": id, "status": "idle", "agent_name": "reader", "runs": []}).to_string();
+        std::fs::write(dir.join("session.json"), &session).unwrap();
+        // Deterministically impossible to write-open. Observation must not
+        // acquire this lock; locked mutation checks must continue refusing it.
+        std::fs::create_dir(dir.join("session.lock")).unwrap();
+        let state = AppState::new(global.path().into(), rupu_config::PricingConfig::default());
+        let app = routes().with_state(state.clone());
+        for (bytes, expected_status, expected_compacting) in [
+            (None, "missing", serde_json::json!(false)),
+            (
+                Some(b"invalid marker".to_vec()),
+                "unavailable",
+                serde_json::Value::Null,
+            ),
+            (
+                Some(
+                    serde_json::to_vec(&compaction::Compaction {
+                        id: "cmp_stale".into(),
+                        pid: u32::MAX,
+                        pid_start: Some(1),
+                        started_at: "2026-11-18T00:00:00Z".into(),
+                    })
+                    .unwrap(),
+                ),
+                "stale",
+                serde_json::json!(false),
+            ),
+        ] {
+            if let Some(bytes) = &bytes {
+                std::fs::write(dir.join("compaction.json"), bytes).unwrap();
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/api/sessions/{id}?host=local"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["session_id"], id);
+            assert_eq!(value["compaction_observation"]["status"], expected_status);
+            assert_eq!(value["compacting"], expected_compacting);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("session.json")).unwrap(),
+                session
+            );
+            assert_eq!(std::fs::read(dir.join("compaction.json")).ok(), bytes);
+            assert!(dir.join("session.lock").is_dir());
+            assert!(refuse_while_compacting(&state, id).await.is_err());
+        }
+    }
 
     #[tokio::test]
     async fn archive_sort_precedes_paging_for_instance_and_project_sessions() {
@@ -1852,6 +1999,7 @@ pub(crate) mod tests {
             workspace_id: "w".into(),
             codename: None,
             runs: Vec::new(),
+            runtime_observation: None,
             customer: None,
         };
         let u = session_usage_from_totals(&dto, &rupu_config::PricingConfig::default());
@@ -2006,6 +2154,7 @@ pub(crate) mod tests {
         };
         let dto = SessionDto {
             codename: None,
+            runtime_observation: None,
             session_id: "s1".into(),
             agent_name: "a".into(),
             model: "claude-sonnet-4-6".into(),
@@ -2375,6 +2524,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: Some("hi".into()),
                 skills: Vec::new(),
             }),
@@ -2401,6 +2551,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: Some("hi".into()),
                 skills: Vec::new(),
             }),
@@ -2428,6 +2579,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: Some("   ".into()),
                 skills: Vec::new(),
             }),
@@ -2465,6 +2617,51 @@ pub(crate) mod tests {
         .await;
         let captured = mock.last.lock().unwrap().clone();
         (out, captured)
+    }
+
+    #[tokio::test]
+    async fn project_notes_refuse_unsupported_sender_without_submission() {
+        let (result, sent) = send_json(serde_json::json!({"prompt":"Review", "project_notes": {
+            "project_id":"ws_one", "notes":[{"note_id":"note_one","expected_revision":1}]
+        }}))
+        .await;
+        assert_eq!(
+            result.unwrap_err().0,
+            axum::http::StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(sent.is_none());
+        let (result, sent) = send_json(serde_json::json!({"prompt":"Review", "project_notes": {
+            "project_id":"ws_one", "notes":[{"note_id":"note_one","expected_revision":0}]
+        }}))
+        .await;
+        assert_eq!(result.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(sent.is_none());
+    }
+
+    #[tokio::test]
+    async fn project_notes_refuse_remote_before_resolving_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new(
+            tmp.path().to_path_buf(),
+            rupu_config::PricingConfig::default(),
+        );
+        let body = serde_json::from_value(serde_json::json!({"prompt":"Review", "project_notes": {
+            "project_id":"ws_one", "notes":[{"note_id":"note_one","expected_revision":1}]
+        }}))
+        .unwrap();
+        let result = send_session(
+            State(state),
+            Path("ses_one".into()),
+            Query(SendQuery {
+                host: Some("remote_missing".into()),
+            }),
+            Json(body),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().0,
+            axum::http::StatusCode::NOT_IMPLEMENTED
+        );
     }
 
     #[tokio::test]
@@ -2566,6 +2763,7 @@ pub(crate) mod tests {
             Path("sess1".into()),
             Query(SendQuery { host: None }),
             Json(SendBody {
+                project_notes: None,
                 prompt: None,
                 skills: vec!["pdff".into()],
             }),
@@ -2796,6 +2994,40 @@ async fn put_settings(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
 }
+/// The same strict layer selection as session run_turn_inner: customer follows
+/// the recorded launch directory, with project-root fallback, never CP cwd.
+pub(super) fn session_config(
+    s: &AppState,
+    project_root: Option<&std::path::Path>,
+    launch_dir: Option<&std::path::Path>,
+    workspace_path: &std::path::Path,
+) -> ApiResult<rupu_config::Config> {
+    if !workspace_path.is_absolute()
+        || project_root.is_some_and(|path| !path.is_absolute())
+        || launch_dir.is_some_and(|path| !path.is_absolute())
+    {
+        return Err(ApiError::conflict(
+            "session configuration scope is missing or invalid",
+        ));
+    }
+    let paths = rupu_workspace::config_paths(
+        &s.global_dir,
+        project_root,
+        launch_dir.unwrap_or(workspace_path),
+    )
+    .map_err(|e| ApiError::conflict(format!("session configuration unavailable: {e}")))?;
+    rupu_config::layer_files_locked(paths.layers())
+        .map_err(|e| ApiError::conflict(format!("session configuration unavailable: {e}")))
+}
+
+#[derive(Deserialize)]
+struct SettingsScope {
+    session_id: String,
+    workspace_path: std::path::PathBuf,
+    project_root: Option<std::path::PathBuf>,
+    launch_dir: Option<std::path::PathBuf>,
+}
+
 fn settings_response(
     s: &AppState,
     id: &str,
@@ -2813,26 +3045,37 @@ fn settings_response(
     }
     let dto = active_session(s, id, "settings")?;
     let dir = s.global_dir.join("sessions").join(id);
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("session.json")).map_err(|e| ApiError::internal(e.to_string()))?,
+    )
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let settings = if let Some(mut settings) = update {
+        let scope: SettingsScope = serde_json::from_value(record.clone())
+            .map_err(|_| ApiError::conflict("session configuration scope is missing or invalid"))?;
+        if scope.session_id != id {
+            return Err(ApiError::conflict("session record identity mismatch"));
+        }
+        let config = session_config(
+            s,
+            scope.project_root.as_deref(),
+            scope.launch_dir.as_deref(),
+            &scope.workspace_path,
+        )?;
         // This existing endpoint edits builtin settings only. Older editors
         // cannot clear or replace a frozen MCP override by omitting its field.
         settings.mcp = rupu_runtime::session_settings::SessionSettings::read(&dir)
             .map_err(|e| ApiError::internal(e.to_string()))?
             .mcp;
         settings
-            .validate()
+            .validate_with_config(&config)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         settings
-            .save(&dir)
+            .save_with_config(&dir, &config)
             .map_err(|e| ApiError::conflict(e.to_string()))?
     } else {
         rupu_runtime::session_settings::SessionSettings::read(&dir)
             .map_err(|e| ApiError::internal(e.to_string()))?
     };
-    let record: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir.join("session.json")).map_err(|e| ApiError::internal(e.to_string()))?,
-    )
-    .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(serde_json::json!({
         "session_id": id, "host_id": "local", "settings": settings,
         "defaults": { "provider": dto.provider_name, "model": dto.model, "effort": record["effort"], "tools": record["agent_tools"] },
@@ -2860,7 +3103,7 @@ mod settings_tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("sessions/ses_settings");
         std::fs::create_dir_all(&dir).unwrap();
-        let record = serde_json::json!({"session_id":"ses_settings","provider_name":"anthropic","model":"original","status":"idle","agent_tools":["read_file"],"message_history":[{"private":"retained"}]});
+        let record = serde_json::json!({"session_id":"ses_settings","workspace_path":tmp.path(),"provider_name":"anthropic","model":"original","status":"idle","agent_tools":["read_file"],"message_history":[{"private":"retained"}]});
         let bytes = serde_json::to_vec(&record).unwrap();
         std::fs::write(dir.join("session.json"), &bytes).unwrap();
         let state = AppState::new(tmp.path().to_owned(), Default::default());
@@ -2922,6 +3165,122 @@ mod settings_tests {
                 .unwrap_err()
                 .0,
             axum::http::StatusCode::CONFLICT
+        );
+    }
+    #[test]
+    fn account_effort_settings_use_exact_project_layer_and_reject_invalid_scope_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".rupu")).unwrap();
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            "[providers.review]\nkind='anthropic'\n",
+        )
+        .unwrap();
+        let project_config = project.join(".rupu/config.toml");
+        std::fs::write(&project_config, "[providers.review]\nkind='openai_codex'\n").unwrap();
+        let dir = tmp.path().join("sessions/ses_account");
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({"session_id":"ses_account","provider_name":"review","model":"gpt-6.1-sol","status":"idle","workspace_path":project,"project_root":project,"launch_dir":project,"message_history":[{"text":"retained"}]});
+        let original = serde_json::to_vec(&record).unwrap();
+        std::fs::write(dir.join("session.json"), &original).unwrap();
+        let state = AppState::new(tmp.path().into(), Default::default())
+            .with_launcher(Some(std::sync::Arc::new(SettingsLauncher)));
+        let edit = rupu_runtime::session_settings::SessionSettings {
+            provider: Some("review".into()),
+            model: Some("gpt-6.1-sol".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let saved = settings_response(&state, "ses_account", None, Some(edit.clone()))
+            .unwrap()
+            .0;
+        assert_eq!(saved["settings"]["provider"], "review");
+        assert_eq!(saved["settings"]["effort"], "high");
+        assert_eq!(std::fs::read(dir.join("session.json")).unwrap(), original);
+        let stored = std::fs::read(dir.join("settings.json")).unwrap();
+        let next = rupu_runtime::session_settings::SessionSettings {
+            revision: 1,
+            ..edit
+        };
+        std::fs::write(&project_config, "invalid=[").unwrap();
+        assert_eq!(
+            settings_response(&state, "ses_account", None, Some(next.clone()))
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), stored);
+        // An invalid explicit account vendor never inherits a provider-looking name.
+        std::fs::write(&project_config, "[providers.review]\nkind='openai-compatible'\ndefault_model='gpt-6.1-sol'\nbase_url='http://localhost'\n").unwrap();
+        assert_eq!(
+            settings_response(&state, "ses_account", None, Some(next.clone()))
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        let mut missing = record.clone();
+        missing.as_object_mut().unwrap().remove("workspace_path");
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&missing).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings_response(&state, "ses_account", None, Some(next))
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), stored);
+    }
+
+    #[test]
+    fn account_effort_configuration_uses_launch_directory_customer_before_project_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global");
+        let project = tmp.path().join("project");
+        let launch = tmp.path().join("launch");
+        for path in [&global, &project, &launch] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let store = rupu_workspace::CustomerStore::new(&global);
+        for (slug, path, kind) in [
+            ("project-owner", &project, "anthropic"),
+            ("launch-owner", &launch, "openai_codex"),
+        ] {
+            store
+                .create(
+                    slug,
+                    &rupu_workspace::NewCustomer {
+                        name: slug.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .assign(slug, rupu_workspace::ProjectRef::Path(path))
+                .unwrap();
+            std::fs::write(
+                store.config_path(slug),
+                format!("[providers.review]\nkind='{kind}'\n"),
+            )
+            .unwrap();
+        }
+        let state = AppState::new(global, Default::default());
+        let config = session_config(&state, Some(&project), Some(&launch), &project).unwrap();
+        assert!(
+            rupu_runtime::session_settings::reasoning_levels_with_config(
+                &config,
+                "review",
+                "gpt-6.1-sol"
+            )
+            .contains(&"high")
+        );
+        std::fs::write(store.config_path("launch-owner"), "invalid=[").unwrap();
+        assert!(
+            session_config(&state, Some(&project), Some(&launch), &project).is_err(),
+            "must not fall back to project/global config"
         );
     }
 }

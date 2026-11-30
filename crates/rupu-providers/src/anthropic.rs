@@ -665,14 +665,17 @@ fn model_has_1m_suffix(model: &str) -> bool {
 /// the major and the next integer run is the minor. A trailing release-date
 /// stamp (`-20250514`) is *not* a minor — any run of 3+ digits is ignored for
 /// the minor, so `claude-opus-4-20250514` reads as `(4, 0)`, not `(4, large)`.
-/// The `[1m]`/`[2m]` context suffix is stripped first. Returns `None` when the
-/// id carries no tier number at all. Keeps `model_supports_*` forward-looking
+/// The `[1m]`/`[2m]` context suffix is stripped first. Returns `None` for
+/// non-Claude IDs or IDs with no tier number. Keeps `model_supports_*` forward-looking
 /// (no per-string hardcoding) and mirrors claude-cli routing on real versions
 /// rather than the per-model capability flags claude-cli reads from its model
 /// catalog.
 fn anthropic_model_version(model: &str) -> Option<(u32, u32)> {
     let lower = crate::model_registry::strip_1m(model).to_ascii_lowercase();
-    let mut runs = lower
+    // Tier numbers only describe Claude IDs. A numeric model from another
+    // vendor (or an opaque alias) is not evidence for Anthropic capabilities.
+    let versioned = lower.strip_prefix("claude-")?;
+    let mut runs = versioned
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty());
     let major: u32 = runs.next()?.parse().ok()?;
@@ -4896,6 +4899,18 @@ mod tests {
                 "{m} should NOT be adaptive"
             );
         }
+    }
+
+    #[test]
+    fn anthropic_capabilities_reject_foreign_and_opaque_numeric_model_ids() {
+        for model in ["gpt-6.1-sol", "o5", "custom-model-5", "unknown-4-8", "5"] {
+            assert_eq!(anthropic_model_version(model), None, "{model}");
+            assert!(!model_supports_adaptive_thinking(model), "{model}");
+            assert!(!model_supports_interleaved_thinking(model), "{model}");
+            assert!(!model_supports_context_management(model), "{model}");
+        }
+        assert_eq!(anthropic_model_version("CLAUDE-OPUS-5-5[1m]"), Some((5, 5)));
+        assert!(model_supports_adaptive_thinking("CLAUDE-OPUS-5-5[1m]"));
     }
 
     /// `thinkingDisplay: omitted` on an adaptive model emits

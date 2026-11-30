@@ -88,6 +88,7 @@ async fn worker_mcp_uses_frozen_grant_permission_and_override_before_dispatch() 
             &global,
             &script,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_mcp_fixture".into(),
                 prompt: "fixture".into(),
@@ -148,6 +149,7 @@ async fn worker_stale_policy_fails_before_provider_or_tool_invocation() {
         &global,
         "INVALID MOCK SCRIPT: provider must not be constructed",
         run_turn(RunTurnArgs {
+            project_notes: None,
             session_id: record.session_id.clone(),
             run_id: "run_mcp_stale".into(),
             prompt: "fixture".into(),

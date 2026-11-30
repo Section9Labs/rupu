@@ -3102,6 +3102,10 @@ impl SshHostConnector {
 
 #[async_trait::async_trait]
 impl HostConnector for SshHostConnector {
+    fn managed_execution_is_external(&self) -> bool {
+        true
+    }
+
     async fn info(&self) -> Result<HostInfo, HostConnectorError> {
         // Reachability: can we execute anything over ssh? (`true` exits 0; ssh
         // itself exits nonzero on a connection failure.)

@@ -441,8 +441,10 @@ async fn scoped_read_default_provenance_is_frozen_and_explicit_choices_never_exp
         Some(rupu_agent::builtin::SESSION_TOOLS_PRESET)
     );
     assert_eq!(default.written_version(), 6);
-    assert_eq!(default.scoped_reads_version, Some(1));
+    assert_eq!(default.scoped_reads_version, Some(2));
     let names = [
+        "project.notes.list",
+        "project.notes.read",
         "session.context",
         "session.workflows",
         "run.inspect",
@@ -471,7 +473,7 @@ async fn scoped_read_default_provenance_is_frozen_and_explicit_choices_never_exp
             .unwrap();
         assert!(custom.builtin_tools_preset.is_none());
         assert_eq!(custom.written_version(), 6);
-        assert_eq!(custom.scoped_reads_version, Some(1));
+        assert_eq!(custom.scoped_reads_version, Some(2));
         let frozen = custom.agent_tools.clone();
         assert_eq!(session_agent_spec(&global, &custom).unwrap().tools, frozen);
         assert_eq!(
@@ -544,6 +546,7 @@ async fn scoped_reader_is_offered_and_called_in_the_actual_worker_only_when_decl
             &global,
             &script,
             run_turn(RunTurnArgs {
+                project_notes: None,
                 session_id: record.session_id.clone(),
                 run_id: "run_scoped_reads".into(),
                 prompt: "observe own context".into(),
@@ -651,7 +654,7 @@ async fn private_approval_handoff_allows_exact_ask_preparation_without_worker() 
     assert!(record.builtin_harness);
     // The verified Ask handoff does not replace scoped-reader provenance or
     // widen an explicit empty tool selection in this combined runtime.
-    assert_eq!(record.scoped_reads_version, Some(1));
+    assert_eq!(record.scoped_reads_version, Some(2));
     assert_eq!(record.written_version(), 6);
     assert_eq!(
         record.builtin_tools_preset.as_deref(),
@@ -665,7 +668,7 @@ async fn private_approval_handoff_allows_exact_ask_preparation_without_worker() 
         &empty_request, global.clone(), project, true,
     ).await.unwrap();
     assert_eq!(empty.agent_tools, Some(Vec::new()));
-    assert_eq!(empty.scoped_reads_version, Some(1));
+    assert_eq!(empty.scoped_reads_version, Some(2));
     assert_eq!(empty.written_version(), 6);
     assert!(empty.builtin_tools_preset.is_none());
     assert_eq!(record.workspace_id, ws.id);
@@ -782,4 +785,192 @@ async fn tool_ceiling_freezes_at_creation_without_starting_provider_or_worker() 
     assert_eq!(record.written_version(), 7);
     assert!(record.worker_pid.is_none() && record.runs.is_empty());
     assert!(!global.join("sessions").join(&record.session_id).exists());
+}
+
+#[tokio::test]
+async fn named_account_effort_idle_creation_uses_project_kind_and_preserves_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global = tmp.path().join("global");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&global).unwrap();
+    fs::create_dir_all(project.join(".rupu")).unwrap();
+    fs::write(
+        global.join("config.toml"),
+        "[providers.review]\nkind = 'anthropic'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join(".rupu/config.toml"),
+        "[providers.review]\nkind = 'openai'\n",
+    )
+    .unwrap();
+    start_in(
+        idle_args(&[
+            "--provider",
+            "review",
+            "--model",
+            "gpt-6.1-sol",
+            "--effort",
+            "low",
+            "--skill-preset",
+            "none",
+            "--mcp-tools",
+            "[]",
+        ])
+        .unwrap(),
+        global.clone(),
+        project,
+    )
+    .await
+    .unwrap();
+    let sessions =
+        rupu_runtime::sessions::load_sessions_in_scope(&global, SessionScope::Active).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let record = sessions[0].record();
+    assert_eq!(record.provider_name, "review");
+    assert_eq!(
+        record.effort,
+        Some(rupu_providers::model_tier::ThinkingLevel::Low)
+    );
+    assert!(record.runs.is_empty());
+    assert!(record.worker_pid.is_none());
+    let saved = rupu_runtime::session_settings::SessionSettings::read(&session_dir(
+        &global,
+        SessionScope::Active,
+        &record.session_id,
+    ))
+    .unwrap();
+    assert_eq!(saved.provider.as_deref(), Some("review"));
+    assert_eq!(saved.effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn named_account_effort_unknown_alias_rejected_before_session_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global = tmp.path().join("global");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&global).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let error = start_in(
+        idle_args(&[
+            "--provider",
+            "openai-unknown",
+            "--model",
+            "gpt-6.1-sol",
+            "--effort",
+            "low",
+        ])
+        .unwrap(),
+        global.clone(),
+        project,
+    )
+    .await
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("reasoning effort is unsupported"));
+    assert!(
+        rupu_runtime::sessions::load_sessions_in_scope(&global, SessionScope::Active)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn project_note_readers_require_current_creation_or_deliberate_exact_selection() {
+    use rupu_runtime::session_settings::SessionSettings;
+    let settings = SessionSettings::default();
+    let inherited = vec!["*".into(), "project.*".into(), "project.notes.*".into()];
+    for version in [None, Some(1), Some(99)] {
+        let selected = selected_session_reads(version, Some(&inherited), &settings);
+        assert!(!selected.iter().any(|name| name.starts_with("project.notes.")));
+    }
+    let selected = selected_session_reads(Some(2), Some(&inherited), &settings);
+    assert!(selected.iter().any(|name| name == "project.notes.list"));
+    assert!(selected.iter().any(|name| name == "project.notes.read"));
+    assert!(selected_session_reads(Some(2), Some(&[]), &settings).is_empty());
+    let reviewed = SessionSettings {
+        revision: 1,
+        tools: Some(vec!["*".into(), "project.notes.list".into()]),
+        ..Default::default()
+    };
+    for version in [None, Some(1)] {
+        let selected = selected_session_reads(version, reviewed.tools.as_deref(), &reviewed);
+        assert!(selected.iter().any(|name| name == "project.notes.list"));
+        assert!(!selected.iter().any(|name| name == "project.notes.read"));
+    }
+    assert!(selected_session_reads(Some(99), reviewed.tools.as_deref(), &reviewed).is_empty());
+}
+
+#[tokio::test]
+async fn initial_notes_freeze_before_session_publication_and_reject_changed_owner_or_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global = tmp.path().join("global");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&global).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        global.join("config.toml"),
+        "default_provider = 'openai'\ndefault_model = 'fixture'\n",
+    )
+    .unwrap();
+    let ws = rupu_workspace::register(
+        &rupu_workspace::WorkspaceStore {
+            root: global.join("workspaces"),
+        },
+        &project,
+    )
+    .unwrap();
+    let store = rupu_project_notes::ProjectNotesStore::new(&global, &ws.id, &project).unwrap();
+    store
+        .create(rupu_project_notes::CreateNote {
+            note_id: "note_first".into(),
+            title: "Scope".into(),
+            content: "Frozen first context".into(),
+        })
+        .unwrap();
+    let refs = json!({"project_id":ws.id,"notes":[{"note_id":"note_first","expected_revision":1}]})
+        .to_string();
+    let selected = args(&[
+        "--workspace-id",
+        &ws.id,
+        "--skill-preset",
+        "none",
+        "--project-notes",
+        &refs,
+    ]);
+    let (session, turn) = prepare_start(&selected, global.clone(), project.clone())
+        .await
+        .unwrap();
+    let frozen = prepare_project_notes(&global, &session, selected.project_notes.as_ref())
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.prompt, "inspect this project");
+    assert_eq!(frozen.notes[0].content, "Frozen first context");
+    assert!(!session_record_path(&global, SessionScope::Active, &session.session_id).exists());
+    assert!(session.runs.is_empty());
+    assert!(session.worker_pid.is_none());
+    store
+        .update(
+            "note_first",
+            rupu_project_notes::UpdateNote {
+                expected_revision: 1,
+                title: "New scope".into(),
+                content: "Later context".into(),
+            },
+        )
+        .unwrap();
+    validate_frozen_project_notes(&global, &session, &frozen).unwrap();
+    // The actual start boundary fails before publishing any session or worker.
+    assert!(start_in(selected, global.clone(), project.clone())
+        .await
+        .is_err());
+    assert!(
+        rupu_runtime::sessions::load_sessions_in_scope(&global, SessionScope::Active)
+            .unwrap()
+            .is_empty()
+    );
+    let mut wrong = session;
+    wrong.workspace_id = "ws_foreign".into();
+    assert!(validate_frozen_project_notes(&global, &wrong, &frozen).is_err());
 }

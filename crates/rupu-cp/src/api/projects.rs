@@ -118,6 +118,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/projects/:ws_id/runs", get(project_runs))
         .route(
+            "/api/projects/:ws_id/session-start-receipts/:creation_id",
+            get(super::project_session_start::creation_receipt),
+        )
+        .route(
             "/api/projects/:ws_id/sessions",
             get(project_sessions).post(super::project_session_start::start),
         )

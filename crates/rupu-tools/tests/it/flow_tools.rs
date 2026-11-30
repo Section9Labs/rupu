@@ -890,3 +890,57 @@ async fn legacy_flow_reads() {
         "go on"
     );
 }
+
+#[tokio::test]
+async fn msg_send_records_verified_reply_reference_in_tool_and_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let enrolled = |address: &str, id: &str| {
+        let bus = Bus::open(dir.path(), address);
+        bus.join(rupu_fleet::Member {
+            run_id: id.into(),
+            agent: address.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        bus_ctx(bus)
+    };
+    let lead = enrolled("lead", "run_a");
+    let peer = enrolled("reviewer", "run_b");
+    let original = json_of(
+        &call(
+            &lead,
+            "msg.send",
+            json!({"to":"reviewer","body":"Review this change."}),
+        )
+        .await,
+    );
+    let anchor = original["id"].as_str().unwrap();
+    let bus = peer.services.message_bus.as_ref().unwrap();
+    bus.mark_seen(&[anchor.into()], "reviewer", 2).unwrap();
+    let reply = call(
+        &peer,
+        "msg.send",
+        json!({"to":"lead","body":"Reviewed.","reply_to":anchor}),
+    )
+    .await;
+    assert_eq!(json_of(&reply)["reply_to"], anchor);
+    assert!(
+        matches!(reply.derived, Some(rupu_tools::DerivedEvent::MessageSent { reply_to: Some(ref id), .. }) if id == anchor)
+    );
+    let lead_bus = lead.services.message_bus.as_ref().unwrap();
+    assert_eq!(
+        lead_bus.mailbox.drain("lead").unwrap()[0]
+            .reply_to
+            .as_deref(),
+        Some(anchor)
+    );
+    for invalid in [json!(null), json!(""), json!(2)] {
+        assert!(try_call(
+            &peer,
+            "msg.send",
+            json!({"to":"lead","body":"No reference","reply_to":invalid})
+        )
+        .await
+        .is_err());
+    }
+}

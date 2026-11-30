@@ -12,6 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
+schemars.workspace = true
 toml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -44,6 +45,7 @@ rupu-transcript = { path = "../rupu-transcript" }
 rupu-scm = { path = "../rupu-scm" }
 rupu-codename = { path = "../rupu-codename" }
 rupu-skills = { workspace = true }
+rupu-project-notes = { path = "../rupu-project-notes" }
 tokio-util.workspace = true
 
 [dev-dependencies]

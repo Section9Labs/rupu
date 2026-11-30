@@ -154,11 +154,14 @@ fn project_response(s: &AppState, id: &str, query: ProjectQuery) -> ApiResult<Pr
         workspace_id: workspace.id,
         preset: skills.preset.clone(),
         skills,
-        declared_tools: rupu_agent::builtin::session_agent().tools,
-        scoped_reads_version: s.session_starter.as_ref().filter(|starter| starter.supports_session_scoped_reads()).map(|_| 1),
+        declared_tools: rupu_agent::builtin::session_agent().tools.map(|tools| tools.into_iter().filter(|name| {
+            !matches!(name.as_str(), "project.notes.list" | "project.notes.read")
+                || s.session_starter.as_ref().is_some_and(|starter| starter.supports_session_project_note_reads())
+        }).collect()),
+        scoped_reads_version: s.session_starter.as_ref().filter(|starter| starter.supports_session_scoped_reads()).map(|starter| if starter.supports_session_project_note_reads() { rupu_agent::builtin::SESSION_READS_VERSION } else { 1 }),
         builtin_tools_preset: s.session_starter.as_ref()
             .filter(|starter| starter.supports_session_scoped_reads())
-            .map(|_| rupu_agent::builtin::SESSION_TOOLS_PRESET.to_owned()),
+            .map(|starter| if starter.supports_session_project_note_reads() { rupu_agent::builtin::SESSION_TOOLS_PRESET } else { "rupu-session-tools-v2" }.to_owned()),
         permission_mode: "readonly",
         applies: "new_session",
         effective: None,
@@ -208,9 +211,20 @@ fn session_response(s: &AppState, id: &str, query: SessionQuery) -> ApiResult<Se
     let (dir, archived, record) = load_session(s, id)?;
     let settings = SessionSettings::read(&dir)
         .map_err(|e| ApiError::conflict(format!("cannot read session settings: {e}")))?;
-    settings
-        .validate()
-        .map_err(|e| ApiError::conflict(format!("invalid session settings: {e}")))?;
+    if settings.effort.is_some() {
+        let config = super::sessions::session_config(
+            s,
+            record.project_root.as_deref(),
+            record.launch_dir.as_deref(),
+            &record.workspace_path,
+        )?;
+        settings.validate_with_config(&config)
+    } else {
+        // Pure capability reads need no provider configuration when no effort
+        // override depends on it. Preserve inspection of broken projects.
+        settings.validate()
+    }
+    .map_err(|e| ApiError::conflict(format!("invalid session settings: {e}")))?;
     let orchestration = SessionOrchestration::read(&dir)
         .map_err(|e| ApiError::conflict(format!("cannot read session orchestration: {e}")))?;
     let mode = rupu_tools::PermissionMode::parse(&record.permission_mode)

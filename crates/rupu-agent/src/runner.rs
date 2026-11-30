@@ -5,6 +5,8 @@
 //! and `rupu-transcript`. The CLI (Plan 2 Phase 3) calls [`run_agent`]
 //! once per `rupu run` invocation.
 
+mod tool_stop;
+
 use crate::outcome::OutcomeClass;
 use crate::recovery::Rung0;
 use crate::tool_registry::ToolRegistry;
@@ -553,6 +555,12 @@ async fn compact_context(
     writer: &mut JsonlWriter,
     last_input_tokens: u32,
 ) -> bool {
+    // A summarizer only produces a proposed replacement. Dropping its
+    // request is safe: history is committed only after a complete response.
+    let cancel = opts.tool_context.services.active_run_cancel.clone();
+    if is_paused(&cancel) {
+        return false;
+    }
     // The same threshold that triggers proactive compaction (headroom rule
     // included); `None` = input limit unknown, so nothing to size against.
     let Some(threshold) = opts.limits.compact_threshold() else {
@@ -583,15 +591,13 @@ async fn compact_context(
         "(no backup path)".to_string()
     };
 
-    match compact_messages(
-        messages,
-        opts.provider.as_mut(),
-        &opts.model,
-        threshold,
-        last_input_tokens,
-    )
-    .await
-    {
+    let proposed = tokio::select! {
+        biased;
+        _ = wait_pause(&cancel) => return false,
+        result = compact_messages(messages, opts.provider.as_mut(), &opts.model,
+            threshold, last_input_tokens) => result,
+    };
+    match proposed {
         Ok(Some(outcome)) => {
             let middle_len = outcome.summarized_messages;
             record_compaction_usage(opts, writer, &outcome.usage);
@@ -907,6 +913,16 @@ pub fn record_unstarted_run(
             writer.write(&Event::UserMessage {
                 content: content.to_string(),
             })?;
+        }
+        if let Some(notes) = &run.prompt.project_notes {
+            notes
+                .validate_for(run.run_id, run.workspace_id)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            writer.write(
+                &notes
+                    .event()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            )?;
         }
         let turn_idx = run.prompt.turn_index_offset;
         writer.write(&Event::TurnStart { turn_idx })?;
@@ -1521,6 +1537,8 @@ pub(crate) fn call_sign_line(codename: &str) -> Option<String> {
 /// What the run is asked: the user turn, and the conversation it continues.
 #[derive(Debug, Clone, Default)]
 pub struct UserTurn {
+    /// Frozen operator-selected project context, separate from the visible prompt.
+    pub project_notes: Option<crate::project_notes::PreparedProjectNotes>,
     /// The user message. EMPTY means "seed-only": `initial_messages` is a
     /// complete, ready-to-send conversation and nothing is appended (unless
     /// `continue_prompt` is set).
@@ -1934,6 +1952,25 @@ async fn wait_pause(pause: &Option<tokio_util::sync::CancellationToken>) {
     }
 }
 
+/// Stop is run-scoped and distinct from workflow pause. Both stop provider
+/// calls; only the exact session Stop token may interrupt opted-in tools.
+async fn wait_stop(
+    pause: &Option<tokio_util::sync::CancellationToken>,
+    cancel: &Option<tokio_util::sync::CancellationToken>,
+) {
+    tokio::select! {
+        _ = wait_pause(pause) => {},
+        _ = wait_pause(cancel) => {},
+    }
+}
+
+fn is_stopping(
+    pause: &Option<tokio_util::sync::CancellationToken>,
+    cancel: &Option<tokio_util::sync::CancellationToken>,
+) -> bool {
+    is_paused(pause) || is_paused(cancel)
+}
+
 /// Whether the pause token is currently set. Used at the after-tool
 /// boundary to decide whether to stop before the next turn.
 fn is_paused(pause: &Option<tokio_util::sync::CancellationToken>) -> bool {
@@ -2028,6 +2065,11 @@ pub async fn run_agent_full(opts: AgentRunOpts) -> RunExit {
     // `abandoned`.
     if let Some(launcher) = opts.tool_context.services.launcher.clone() {
         let how = match &result {
+            // Explicit Stop is terminal for this run's unjoined children. A
+            // later user message must not silently continue interrupted work.
+            _ if is_paused(&opts.tool_context.services.active_run_cancel) => {
+                rupu_tools::ParentEnd::OperatorStopped
+            }
             _ if rupu_providers::credential_writes::stopped_by_signal() => {
                 rupu_tools::ParentEnd::Paused
             }
@@ -2325,6 +2367,17 @@ async fn run_agent_inner(
             content: content.to_string(),
         })?;
     }
+    if let Some(notes) = &opts.prompt.project_notes {
+        notes
+            .validate_for(&opts.id.run_id, &opts.tool_context.workspace.id)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        push_user_turn(messages, &notes.input);
+        writer.write(
+            &notes
+                .event()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        )?;
+    }
     writer.flush()?;
     let mut turn_idx: u32 = opts.prompt.turn_index_offset;
     let initial_turn_idx = turn_idx;
@@ -2339,6 +2392,7 @@ async fn run_agent_inner(
     // arms without borrowing `opts` (which the provider call borrows
     // mutably). Cheap: `CancellationToken` is `Arc`-backed.
     let pause = opts.pause.clone();
+    let active_run_cancel = opts.tool_context.services.active_run_cancel.clone();
 
     // -----------------------------------------------------------------------
     // Inner fallible block.  Every `?` inside here propagates out to
@@ -2383,6 +2437,9 @@ async fn run_agent_inner(
             }
         }
         let loop_outcome = 'turns: loop {
+            if is_stopping(&pause, &active_run_cancel) {
+                break 'turns LoopOutcome::Paused;
+            }
             if turn_idx >= opts.max_turns {
                 break 'turns LoopOutcome::Status(
                     RunStatus::Error,
@@ -2488,6 +2545,9 @@ async fn run_agent_inner(
             let mut fallback_refusal_noted = false;
             let mut http_retries = 0u32;
             let call_outcome: CallOutcome = loop {
+                if is_stopping(&pause, &active_run_cancel) {
+                    break CallOutcome::Paused;
+                }
                 // No new LLM call once SIGTERM has arrived (nor a retry).
                 if rupu_providers::credential_writes::terminating() {
                     return Err(terminated(
@@ -2516,11 +2576,12 @@ async fn run_agent_inner(
                     // effect immediately rather than only after the provider
                     // returns; a dropped partial is never committed.
                     tokio::select! {
+                        biased;
+                        _ = wait_stop(&pause, &active_run_cancel) => CallStep::Paused,
                         r = opts.provider.stream(&req, &mut quiet) => match r {
                             Ok(x) => CallStep::Ok(Box::new(x)),
                             Err(e) => CallStep::Err(e),
                         },
-                        _ = wait_pause(&pause) => CallStep::Paused,
                     }
                 } else {
                     let suppress = opts.stream.suppress_stdout;
@@ -2569,8 +2630,9 @@ async fn run_agent_inner(
                     // message is committed to `messages` only after a *complete*
                     // response (below), so no dangling partial is ever persisted.
                     let streamed = tokio::select! {
+                        biased;
+                        _ = wait_stop(&pause, &active_run_cancel) => None,
                         r = opts.provider.stream(&req, &mut on_event) => Some(r),
-                        _ = wait_pause(&pause) => None,
                     };
                     match streamed {
                         None => CallStep::Paused,
@@ -2782,7 +2844,10 @@ async fn run_agent_inner(
                             tracing::warn!(
                                 "transient provider error, retry {http_retries}/{MAX_HTTP_RETRIES}: {e_str}"
                             );
-                            tokio::time::sleep(backoff).await;
+                            tokio::select! {
+                                _ = wait_stop(&pause, &active_run_cancel) => break CallOutcome::Paused,
+                                _ = tokio::time::sleep(backoff) => {},
+                            }
                             continue;
                         }
                         // A Preflight failure never involved a provider
@@ -3169,7 +3234,7 @@ async fn run_agent_inner(
                             // again: the full output cap, on `messages` as
                             // they now stand.
                             turn_idx += 1;
-                            if is_paused(&pause) {
+                            if is_stopping(&pause, &active_run_cancel) {
                                 break 'turns LoopOutcome::Paused;
                             }
                             continue 'turns;
@@ -3194,7 +3259,7 @@ async fn run_agent_inner(
                     FallBack::Hopped { .. } => {
                         turn_idx += 1;
                         chain_turn = None;
-                        if is_paused(&pause) {
+                        if is_stopping(&pause, &active_run_cancel) {
                             break 'turns LoopOutcome::Paused;
                         }
                         continue 'turns;
@@ -3216,10 +3281,32 @@ async fn run_agent_inner(
             // thinking, text, and tool_use land in the transcript exactly as
             // the model produced them (spec §3 emission-order contract).
             let tool_uses = emit_turn_content(&mut writer, &resp.content)?;
+            // Publish canonical calls before permission or execution can await.
+            // Otherwise small turns remain in the JSONL buffer for the entire
+            // command, leaving reconnecting readers blind to active work. A
+            // write failure still aborts before any tool is dispatched.
+            if !tool_uses.is_empty() {
+                writer.flush()?;
+            }
 
             // Dispatch tool calls in order.
             let mut tool_results: Vec<(String, String, Option<String>)> = Vec::new();
             for (call_sequence, (call_id, tool_name, input)) in tool_uses.into_iter().enumerate() {
+                if is_paused(&active_run_cancel) {
+                    // Every ToolUse already emitted above still gets a paired
+                    // result, even when Stop prevents its invocation entirely.
+                    let out = tool_stop::ToolStop::NotStarted.output();
+                    writer.write(&Event::ToolResult {
+                        call_id: call_id.clone(), output: out.stdout.clone(),
+                        error: out.error.clone(), duration_ms: 0, structured: out.structured,
+                    })?;
+                    let bound = registry.get(&tool_name);
+                    writer.write(&tool_audit(&grant, &tool_name,
+                        bound.as_ref().map(|tool| tool.name()),
+                        "not_dispatched:cancelled".into()))?;
+                    tool_results.push((call_id, out.stdout, out.error));
+                    continue;
+                }
                 // Resolve the name the model used (canonical or a legacy
                 // alias) to the tool and its descriptor. The transcript's
                 // `ToolCall` keeps the name the model actually used.
@@ -3280,9 +3367,24 @@ async fn run_agent_inner(
                         Ok(())
                     };
                     let outcome = tokio::select! {
-                        result = authorizer.authorize(request, &mut observe) => result,
-                        _ = wait_pause(&pause) => Err(rupu_tools::approval::ApprovalError("approval cancelled with run".into())),
-                    }.map_err(|e| RunError::Approval(e.to_string()))?;
+                        biased;
+                        _ = wait_stop(&pause, &active_run_cancel) => None,
+                        result = authorizer.authorize(request, &mut observe) => Some(result),
+                    };
+                    let outcome = match outcome {
+                        Some(result) => result.map_err(|e| RunError::Approval(e.to_string()))?,
+                        None if is_paused(&active_run_cancel) => {
+                            let out = tool_stop::ToolStop::NotStarted.output();
+                            writer.write(&Event::ToolResult { call_id: call_id.clone(),
+                                output: out.stdout.clone(), error: out.error.clone(),
+                                duration_ms: 0, structured: out.structured })?;
+                            writer.write(&tool_audit(&grant, &tool_name,
+                                Some(descriptor.name.as_str()), "not_dispatched:cancelled".into()))?;
+                            tool_results.push((call_id, out.stdout, out.error));
+                            continue;
+                        }
+                        None => return Err(RunError::Approval("approval cancelled with run".into())),
+                    };
                     match outcome {
                         rupu_tools::approval::ApprovalOutcome::Denied { .. } => Decision::Deny { reason: DenyReason::OperatorDenied },
                         rupu_tools::approval::ApprovalOutcome::Permitted(permit) => {
@@ -3364,7 +3466,7 @@ async fn run_agent_inner(
                 // Both select arms may be ready when a permit arrives.
                 // Recheck immediately before dispatch; dropping a reserved
                 // permit closes the channel and preserves unknown evidence.
-                if approval_permit.is_some() && is_paused(&pause) {
+                if approval_permit.is_some() && is_paused(&pause) && !is_paused(&active_run_cancel) {
                     return Err(RunError::Approval("approved call cancelled before dispatch".into()));
                 }
                 // No new tool dispatch once SIGTERM has arrived.
@@ -3389,12 +3491,16 @@ async fn run_agent_inner(
                     spawn_ceiling,
                     called_as: Some(tool_name.clone()),
                 };
-                let invoke_result = tool.invoke(input.clone(), &call_ctx).await;
+                let (invoke_result, interrupted) = tool_stop::invoke(
+                    tool.as_ref(), input.clone(), &call_ctx, &active_run_cancel,
+                ).await;
                 if let Some(permit) = approval_permit.take() {
                     let success = invoke_result.as_ref().is_ok_and(|out| out.error.is_none());
                     let outcome = rupu_tools::approval::ApprovalCompletion {
                         success,
-                        error: (!success).then(|| "tool_returned_error".into()),
+                        error: (!success).then(|| if let Some(stop) = interrupted {
+                            stop.error_code().into()
+                        } else { "tool_returned_error".into() }),
                         result_fingerprint: None,
                     };
                     if permit.complete(outcome).await.is_err() {
@@ -3411,7 +3517,7 @@ async fn run_agent_inner(
                         writer.flush()?;
                         return Err(RunError::Approval("outcome receipt unconfirmed; inspect the run before any new attempt".into()));
                     }
-                    if let Some(record) = &mut approval_record { record.state = "completed".into(); writer.write(&Event::ToolApproval { record: record.clone() })?; }
+                    if let Some(record) = &mut approval_record { record.state = if interrupted.is_some() { "unknown" } else { "completed" }.into(); writer.write(&Event::ToolApproval { record: record.clone() })?; }
                 }
                 let blocked = matches!(invoke_result, Err(rupu_tools::ToolError::PermissionDenied));
                 match invoke_result {
@@ -3459,6 +3565,7 @@ async fn run_agent_inner(
                                     })?;
                                 }
                                 DerivedEvent::MessageSent {
+                                    reply_to,
                                     id,
                                     from,
                                     from_codename,
@@ -3469,6 +3576,7 @@ async fn run_agent_inner(
                                     delivery,
                                 } => {
                                     writer.write(&Event::Message {
+                                        reply_to,
                                         id,
                                         direction: rupu_transcript::MessageDirection::Sent,
                                         from,
@@ -3503,7 +3611,9 @@ async fn run_agent_inner(
                 }
                 // A tool may still refuse inside `invoke` (the MCP adapter's
                 // own gate): that is a denial too.
-                let decision = if blocked {
+                let decision = if let Some(stop) = interrupted {
+                    stop.audit_decision().to_string()
+                } else if blocked {
                     "denied:tool".to_string()
                 } else {
                     DECISION_ALLOWED.to_string()
@@ -3580,6 +3690,13 @@ async fn run_agent_inner(
                 });
             }
 
+            // A session Stop must persist the paired results above, then end
+            // before recovery or compaction can issue another provider request.
+            if is_paused(&active_run_cancel) {
+                turn_idx += 1;
+                break 'turns LoopOutcome::Paused;
+            }
+
             // Rung 0 for a kept turn (spec 2026-10-01 §5.2). A warning outcome
             // (an unrecognized or unreported stop) gets no recovery: the
             // content rule below decides. Every other outcome either
@@ -3636,7 +3753,7 @@ async fn run_agent_inner(
                                 FallBack::Hopped { .. } => {
                                     turn_idx += 1;
                                     chain_turn = None;
-                                    if is_paused(&pause) {
+                                    if is_stopping(&pause, &active_run_cancel) {
                                         break 'turns LoopOutcome::Paused;
                                     }
                                     continue 'turns;
@@ -3754,7 +3871,7 @@ async fn run_agent_inner(
                         writer.write(&Event::UserMessage { content: note })?;
                         writer.flush()?;
                         turn_idx += 1;
-                        if is_paused(&pause) {
+                        if is_stopping(&pause, &active_run_cancel) {
                             break 'turns LoopOutcome::Paused;
                         }
                         continue 'turns;
@@ -3787,14 +3904,16 @@ async fn run_agent_inner(
             // to completion and their results are recorded in both the
             // transcript and `messages` (no dangling tool_call). Stop here,
             // before issuing the next turn's provider request.
-            if is_paused(&pause) {
+            if is_stopping(&pause, &active_run_cancel) {
                 break 'turns LoopOutcome::Paused;
             }
         };
 
         let (result_status, paused, terminal_error, run_outcome) = match loop_outcome {
             LoopOutcome::Status(s, why, outcome) => (s, false, why, outcome),
-            LoopOutcome::Paused => (RunStatus::Aborted, true, Some("paused".into()), None),
+            LoopOutcome::Paused => (RunStatus::Aborted, true, Some(
+                if is_paused(&active_run_cancel) { "cancelled by operator" } else { "paused" }.into()
+            ), None),
         };
 
         writer.write(&Event::RunComplete {
@@ -3920,6 +4039,7 @@ fn record_injection(
             continue;
         }
         writer.write(&Event::Message {
+            reply_to: m.reply_to.clone(),
             id: m.id.clone(),
             direction: rupu_transcript::MessageDirection::Received,
             from: m.from.clone(),
@@ -4274,7 +4394,7 @@ fn tool_audit(
         tool: name.to_string(),
         declared: canonical.is_some_and(|c| grant.declared_by_actions(c)),
         granted: canonical.is_some_and(|c| grant.granted_before_narrowing(c)),
-        blocked: decision != DECISION_ALLOWED,
+        blocked: decision != DECISION_ALLOWED && decision != "interrupted:outcome_unknown",
         restricted,
         reason: canonical
             .and_then(|c| grant.entry(c))
@@ -6706,7 +6826,7 @@ mod pause_tests {
         }
     }
 
-    fn opts_for(
+    pub(super) fn opts_for(
         provider: Box<dyn LlmProvider>,
         pause: Option<CancellationToken>,
         workspace: &std::path::Path,
@@ -6718,6 +6838,7 @@ mod pause_tests {
             AgentRunOpts {
                 system_prompt: "test".into(),
                 prompt: crate::UserTurn {
+                    project_notes: None,
                     message: user_message.into(),
                     initial_messages,
                     seed_source: None,
@@ -7127,6 +7248,65 @@ mod reasoning_tests {
     }
 
     #[tokio::test]
+    async fn active_tool_call_is_readable_before_result_and_stop() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let transcript = tmp.path().join("run.jsonl");
+        let marker = tmp.path().join("started");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let requested = cancel.clone();
+        let observed_transcript = transcript.clone();
+        let observer = tokio::spawn(async move {
+            let started = tokio::time::timeout(Duration::from_secs(5), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            // Read before cancellation, while the real command is held. Always
+            // cancel even if the regression fails, so the fixture cleans up.
+            let recorded = std::fs::read_to_string(observed_transcript);
+            requested.cancel();
+            started.expect("actual command reached its marker");
+            recorded.expect("read active transcript")
+        });
+        let provider = MockProvider::new(vec![
+            ScriptedTurn::AssistantBlocks {
+                content: vec![
+                    ContentBlock::Text { text: "Running the bounded check.".into() },
+                    ContentBlock::ToolUse {
+                        id: "active_command".into(), name: "bash".into(),
+                        input: serde_json::json!({"command":"printf started > started; sleep 20"}),
+                    },
+                ],
+                stop: StopReason::ToolUse,
+            },
+            ScriptedTurn::Panic("must not infer after Stop".into()),
+        ]);
+        let mut opts = opts_for(Box::new(provider), tmp.path(), transcript.clone());
+        opts.tool_context.services.active_run_cancel = Some(cancel);
+        let result = tokio::time::timeout(Duration::from_secs(7), run_agent(opts))
+            .await.expect("bounded Stop").unwrap();
+        let active: Vec<Event> = observer.await.unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert!(active.iter().any(|event| matches!(event,
+            Event::AssistantMessage { content, .. } if content == "Running the bounded check.")));
+        assert!(active.iter().any(|event| matches!(event,
+            Event::ToolCall { call_id, tool, input } if call_id == "active_command"
+                && tool == "bash" && input["command"] == "printf started > started; sleep 20")));
+        assert!(!active.iter().any(|event| matches!(event,
+            Event::ToolResult { .. } | Event::RunComplete { .. })), "no outcome is invented while running");
+        assert_eq!(result.status, RunStatus::Aborted);
+        let terminal: Vec<Event> = std::fs::read_to_string(transcript).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(terminal.iter().filter(|event| matches!(event,
+            Event::ToolCall { call_id, .. } if call_id == "active_command")).count(), 1);
+        assert!(terminal.iter().any(|event| matches!(event,
+            Event::ToolResult { call_id, structured: Some(value), .. }
+                if call_id == "active_command" && value["schema"] == "tool.interruption.v1"
+                && value["state"] == "interrupted")));
+    }
+
+    #[tokio::test]
     async fn thinking_is_a_first_class_event_in_block_order() {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let transcript_path = tmp.path().join("run.jsonl");
@@ -7431,3 +7611,6 @@ mod skill_load_tests {
 #[cfg(test)]
 #[path = "approval_tests.rs"]
 mod approval_tests;
+
+#[cfg(test)]
+mod session_stop_tests;

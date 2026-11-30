@@ -10,6 +10,9 @@ use tower::ServiceExt;
 struct Starter(Mutex<Vec<SessionStartRequest>>);
 #[async_trait::async_trait]
 impl crate::session_starter::SessionStarter for Starter {
+    fn supports_initial_project_notes(&self) -> bool {
+        true
+    }
     fn supports_session_tool_ceiling(&self) -> bool {
         true
     }
@@ -784,4 +787,384 @@ async fn old_adapter_cannot_silently_ignore_ceiling() {
         post(state, &id, "", json!({"prompt":"inspect"})).await.0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn account_effort_project_post_uses_exact_kind_before_starter_admission() {
+    let (tmp, state, id, starter) = setup();
+    std::fs::write(
+        state.global_dir.join("config.toml"),
+        "[providers.review]\nkind='anthropic'\n",
+    )
+    .unwrap();
+    let project_config = tmp.path().join("project/.rupu/config.toml");
+    std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+    std::fs::write(&project_config, "[providers.review]\nkind='openai_codex'\n").unwrap();
+    for idle in [false, true] {
+        let mut body = json!({"provider":"review", "model":"gpt-6.1-sol", "effort":"high", "tools":[], "mcp_tools":[]});
+        if idle {
+            body["idle"] = json!(true);
+        } else {
+            body["prompt"] = json!("Local protocol acceptance");
+        }
+        let (status, response) = post(state.clone(), &id, "?host=local", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["provider"], "review");
+        assert_eq!(response["model"], "gpt-6.1-sol");
+    }
+    {
+        let calls = starter.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            assert_eq!(call.provider.as_deref(), Some("review"));
+            assert_eq!(call.model.as_deref(), Some("gpt-6.1-sol"));
+            assert_eq!(call.effort.as_deref(), Some("high"));
+            assert_eq!(call.tools, Some(vec![]));
+        }
+        assert!(!calls[0].idle && calls[1].idle);
+    }
+    for body in [
+        json!({"idle":true,"provider":"unknown","model":"gpt-6.1-sol","effort":"high"}),
+        json!({"idle":true,"provider":"review","model":"gpt-4.1","effort":"high"}),
+        json!({"idle":true,"effort":"high"}),
+    ] {
+        assert_eq!(
+            post(state.clone(), &id, "", body).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // Current project scope wins over an earlier accepted request and config cache.
+    std::fs::write(&project_config, "[providers.review]\nkind='anthropic'\n").unwrap();
+    assert_eq!(
+        post(
+            state.clone(),
+            &id,
+            "",
+            json!({"idle":true,"provider":"review","model":"gpt-6.1-sol","effort":"high"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    std::fs::write(&project_config, "malformed=[").unwrap();
+    assert_eq!(
+        post(
+            state.clone(),
+            &id,
+            "",
+            json!({"idle":true,"provider":"review","model":"gpt-6.1-sol","effort":"high"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        starter.0.lock().unwrap().len(),
+        2,
+        "refusals must never reach session starter"
+    );
+    assert!(
+        !state.global_dir.join("sessions").exists(),
+        "recording starter never starts inference or writes session records"
+    );
+}
+
+fn note_body(state: &AppState, id: &str, key: &str) -> Value {
+    let workspace = super::super::projects::load_workspace(state, id).unwrap();
+    let store = rupu_project_notes::ProjectNotesStore::new(
+        &state.global_dir,
+        id,
+        std::path::Path::new(&workspace.path),
+    )
+    .unwrap();
+    store
+        .create(rupu_project_notes::CreateNote {
+            note_id: "note_first".into(),
+            title: "Reviewed scope".into(),
+            content: "First-turn source context".into(),
+        })
+        .unwrap();
+    json!({"prompt":"review this project","creation_id":key,"project_notes":{"project_id":id,"notes":[{"note_id":"note_first","expected_revision":1}]}})
+}
+
+#[tokio::test]
+async fn first_turn_notes_have_durable_exact_creation_receipt_and_one_starter_call() {
+    let (_tmp, state, id, starter) = setup();
+    let body = note_body(&state, &id, "create_first");
+    let (status, response) = post(state.clone(), &id, "", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let calls = starter.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].project_notes.as_ref().unwrap().project_id, id);
+    assert_eq!(
+        calls[0].project_notes.as_ref().unwrap().notes[0].expected_revision,
+        1
+    );
+    drop(calls);
+    // Notes changed after acceptance: recovery returns the original receipt,
+    // never resolves the newer content or starts a second first turn.
+    let workspace = super::super::projects::load_workspace(&state, &id).unwrap();
+    let store = rupu_project_notes::ProjectNotesStore::new(
+        &state.global_dir,
+        &id,
+        std::path::Path::new(&workspace.path),
+    )
+    .unwrap();
+    store
+        .update(
+            "note_first",
+            rupu_project_notes::UpdateNote {
+                expected_revision: 1,
+                title: "Edited".into(),
+                content: "Later content".into(),
+            },
+        )
+        .unwrap();
+    let (retry_status, retry) = post(state.clone(), &id, "", body.clone()).await;
+    assert_eq!(retry_status, StatusCode::OK, "{retry}");
+    assert_eq!(retry, response);
+    assert_eq!(starter.0.lock().unwrap().len(), 1);
+    let recovered = receipt::Receipt::lookup(&state.global_dir, &id, "create_first").unwrap();
+    assert_eq!(recovered, json!({"state":"completed","response":response}));
+    let mut changed = body;
+    changed["prompt"] = json!("different instruction");
+    assert_eq!(post(state, &id, "", changed).await.0, StatusCode::CONFLICT);
+    assert_eq!(starter.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_first_turn_notes_never_claim_or_invoke_starter() {
+    let (_tmp, state, id, starter) = setup();
+    let body = note_body(&state, &id, "invalid_first");
+    let mut cases = Vec::new();
+    let mut stale = body.clone();
+    stale["project_notes"]["notes"][0]["expected_revision"] = json!(2);
+    cases.push(stale);
+    let mut owner = body.clone();
+    owner["project_notes"]["project_id"] = json!("ws_foreign");
+    cases.push(owner);
+    let mut idle = body.clone();
+    idle["idle"] = json!(true);
+    idle.as_object_mut().unwrap().remove("prompt");
+    cases.push(idle);
+    let mut key = body.clone();
+    key.as_object_mut().unwrap().remove("creation_id");
+    cases.push(key);
+    for body in cases {
+        let (status, value) = post(state.clone(), &id, "", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    }
+    assert!(starter.0.lock().unwrap().is_empty());
+    assert!(!state.global_dir.join("session-start-receipts").exists());
+}
+
+#[tokio::test]
+async fn receipt_recovery_is_read_only_and_project_bound() {
+    let (_tmp, state, id, starter) = setup();
+    let body = note_body(&state, &id, "recover_first");
+    assert_eq!(post(state.clone(), &id, "", body).await.0, StatusCode::OK);
+    let response = super::super::projects::routes()
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/projects/{id}/session-start-receipts/recover_first?host=local"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(value["state"], "completed");
+    assert_eq!(value["response"]["session_id"], "ses_canonical");
+
+    use rupu_mcp::{CallCx, ToolResult, ToolSource};
+    let projects = super::super::projects::routes().with_state(state.clone());
+    let operator = crate::mcp::operator_source::OperatorSource::new(crate::mcp::guarded(projects));
+    let recovered = operator
+        .call(
+            "projects.session_start_receipt",
+            json!({"ws_id": id, "creation_id": "recover_first", "host": "local"}),
+            &CallCx::default(),
+        )
+        .await;
+    assert!(matches!(recovered, Some(ToolResult::Json(found)) if found == value));
+    assert!(receipt::Receipt::lookup(&state.global_dir, "ws_foreign", "recover_first").is_err());
+    assert_eq!(starter.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn initial_notes_capability_is_distinct_and_failed_start_remains_pending() {
+    struct Adapter {
+        supports: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl crate::session_starter::SessionStarter for Adapter {
+        fn supports_builtin_harness(&self) -> bool {
+            true
+        }
+        fn supports_initial_project_notes(&self) -> bool {
+            self.supports
+        }
+        async fn start(&self, _: SessionStartRequest) -> Result<String, SessionStartError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(SessionStartError::Invalid(
+                "child exited after publishing".into(),
+            ))
+        }
+    }
+    let (_tmp, mut state, id, _) = setup();
+    let body = note_body(&state, &id, "uncertain_create");
+    let unsupported = Arc::new(Adapter {
+        supports: false,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    state.session_starter = Some(unsupported.clone());
+    assert_eq!(
+        post(state.clone(), &id, "", body.clone()).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        unsupported.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let uncertain = Arc::new(Adapter {
+        supports: true,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    state.session_starter = Some(uncertain.clone());
+    assert_eq!(
+        post(state.clone(), &id, "", body.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        receipt::Receipt::lookup(&state.global_dir, &id, "uncertain_create").unwrap(),
+        json!({"state":"pending"})
+    );
+    assert_eq!(post(state, &id, "", body).await.0, StatusCode::CONFLICT);
+    assert_eq!(uncertain.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn initial_notes_enforce_actual_escaped_input_budget_before_starting() {
+    let (_tmp, state, id, starter) = setup();
+    let mut body = note_body(&state, &id, "oversize_create");
+    let workspace = super::super::projects::load_workspace(&state, &id).unwrap();
+    let store = rupu_project_notes::ProjectNotesStore::new(
+        &state.global_dir,
+        &id,
+        std::path::Path::new(&workspace.path),
+    )
+    .unwrap();
+    store
+        .update(
+            "note_first",
+            rupu_project_notes::UpdateNote {
+                expected_revision: 1,
+                title: "Escaped".into(),
+                content: "\u{0001}".repeat(64 * 1024),
+            },
+        )
+        .unwrap();
+    body["project_notes"]["notes"][0]["expected_revision"] = json!(2);
+    let (status, value) = post(state.clone(), &id, "", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(starter.0.lock().unwrap().is_empty());
+    assert!(!state.global_dir.join("session-start-receipts").exists());
+}
+
+#[tokio::test]
+async fn receipt_write_failure_prevents_any_starter_invocation() {
+    let (_tmp, state, id, starter) = setup();
+    let body = note_body(&state, &id, "unrecordable_create");
+    std::fs::write(
+        state.global_dir.join("session-start-receipts"),
+        "blocked directory",
+    )
+    .unwrap();
+    let (status, _) = post(state, &id, "", body).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(starter.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn first_turn_aggregate_notes_limit_prevents_admission() {
+    let (_tmp, state, id, starter) = setup();
+    let workspace = super::super::projects::load_workspace(&state, &id).unwrap();
+    let store = rupu_project_notes::ProjectNotesStore::new(
+        &state.global_dir,
+        &id,
+        std::path::Path::new(&workspace.path),
+    )
+    .unwrap();
+    let mut refs = Vec::new();
+    for (name, size) in [("note_a", 65536), ("note_b", 65536), ("note_c", 1)] {
+        store
+            .create(rupu_project_notes::CreateNote {
+                note_id: name.into(),
+                title: name.into(),
+                content: "x".repeat(size),
+            })
+            .unwrap();
+        refs.push(json!({"note_id":name,"expected_revision":1}));
+    }
+    let (status,value)=post(state.clone(),&id,"",json!({"prompt":"review","creation_id":"aggregate_create","project_notes":{"project_id":id,"notes":refs}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(starter.0.lock().unwrap().is_empty());
+    assert!(!state.global_dir.join("session-start-receipts").exists());
+}
+
+#[tokio::test]
+async fn completed_creation_receipt_cannot_follow_a_rebound_project_id() {
+    let (_tmp, state, id, starter) = setup();
+    let body = note_body(&state, &id, "owner_bound_create");
+    let (status, original) = post(state.clone(), &id, "", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{original}");
+    let old = super::super::projects::load_workspace(&state, &id).unwrap();
+    let mut rebound = old.clone();
+    let new_path = state.global_dir.join("replacement-project");
+    std::fs::create_dir_all(&new_path).unwrap();
+    rebound.path = new_path.to_string_lossy().into_owned();
+    let registry_path = state
+        .global_dir
+        .join("workspaces")
+        .join(format!("{id}.toml"));
+    std::fs::write(&registry_path, toml::to_string(&rebound).unwrap()).unwrap();
+    let (status, response) = post(state.clone(), &id, "", body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(response.get("session_id").is_none());
+    let response = super::super::projects::routes()
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/projects/{id}/session-start-receipts/owner_bound_create?host=local"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(response.get("response").is_none());
+    assert_eq!(starter.0.lock().unwrap().len(), 1);
+    // Restoring the original owner permits recovery without re-reading or
+    // re-freezing any note, and never invokes a second starter.
+    std::fs::write(&registry_path, toml::to_string(&old).unwrap()).unwrap();
+    let (status, response) = post(state.clone(), &id, "", body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response, original);
+    assert_eq!(starter.0.lock().unwrap().len(), 1);
 }

@@ -11,6 +11,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Serialize)]
 struct HostInfoResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_runtime: Option<crate::managed_runtime::ManagedProcessIdentity>,
     version: String,
     capabilities: HostCapabilities,
     /// What this build honours as a host
@@ -60,6 +62,7 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
     permission_modes_vec.sort();
 
     Ok(Json(HostInfoResponse {
+        managed_runtime: s.managed_runtime.clone(),
         session_tool_approvals: {
             #[cfg(unix)]
             {
@@ -94,6 +97,23 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
         // Shared host features apply to both HTTP and the SSH helper.
         features: {
             let mut features = crate::node::protocol::host_features();
+            if s.session_sender
+                .as_ref()
+                .is_some_and(|sender| sender.supports_project_notes())
+            {
+                features.push(rupu_runtime::session_notes::FEATURE.to_owned());
+            }
+            if s.managed_runtime.is_some() {
+                features.push(crate::managed_runtime::FEATURE.to_string());
+            }
+            #[cfg(unix)]
+            if super::managed_drain::enabled(&s) {
+                features.push(super::managed_drain::FEATURE.to_owned());
+            }
+            features.push(super::coverage::observation::FEATURE.to_string());
+            features.push(super::autoflows::SCOPED_FEATURE.into());
+            #[cfg(unix)]
+            features.push(super::agentiflow_defs::PROJECT_CREATE_FEATURE.into());
             features.push(super::workflows::validation_projection::FEATURE.to_string());
             if s.agent_launcher
                 .as_ref()
@@ -139,6 +159,8 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             #[cfg(unix)]
             features.push(super::workflow_observation::LATEST_PAGE_FEATURE.to_string());
             #[cfg(unix)]
+            features.push(super::workflow_observation::LEGACY_TRANSCRIPT_FEATURE.to_string());
+            #[cfg(unix)]
             features.push(super::workflow_observation::DESCENDANT_FEATURE.to_string());
             #[cfg(unix)]
             features.push(super::agents::source::FEATURE.to_string());
@@ -148,7 +170,13 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             features.push(super::agentiflow_defs::VALIDATION_DEFINITION_FEATURE.to_string());
             features.push(super::netflow::LOCAL_RUN_GRAPH_FEATURE.to_string());
             features.push("config.scoped_revision.v1".to_string());
+            features.push(super::scm::rules::FEATURE.to_string());
             features.push("project.scm_context.v1".to_string());
+            features.push(super::project_notes::READ_FEATURE.to_string());
+            features.push(super::project_notes::IMPORT_PREVIEW_FEATURE.to_string());
+            if s.launcher.is_some() {
+                features.push(super::project_notes::WRITE_FEATURE.to_string());
+            }
             if super::transcripts::exact_delete_available(&s) {
                 features.push(super::transcripts::EXACT_DELETE_FEATURE.to_string());
             }
@@ -221,8 +249,22 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             {
                 features.push(rupu_agent::builtin::SESSION_READS_FEATURE.to_string());
             }
+            if super::project_session_start::available(&s)
+                && s.session_starter
+                    .as_ref()
+                    .is_some_and(|starter| starter.supports_session_project_note_reads())
+            {
+                features.push(rupu_agent::builtin::SESSION_NOTE_READS_FEATURE.to_string());
+            }
             if super::session_mcp::available(&s) {
                 features.push(super::session_mcp::FEATURE.to_string());
+            }
+            if super::project_session_start::available(&s)
+                && s.session_starter
+                    .as_ref()
+                    .is_some_and(|starter| starter.supports_initial_project_notes())
+            {
+                features.push(super::project_session_start::CAP_INITIAL_PROJECT_NOTES.to_string());
             }
             if super::project_session_start::tool_selection_available(&s) {
                 features.push(super::project_session_start::CAP_TOOL_SELECTION.to_string());
@@ -261,4 +303,77 @@ async fn get_host_info(State(s): State<AppState>) -> ApiResult<Json<HostInfoResp
             features
         },
     }))
+}
+
+#[cfg(test)]
+mod managed_identity_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    const ID: &str = "352b0b5b-8851-4c1c-9c91-5c347bdc2f18";
+
+    #[tokio::test]
+    async fn ordinary_server_does_not_claim_managed_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(directory.path().into(), Default::default());
+        let Json(info) = get_host_info(State(state)).await.unwrap();
+        let value = serde_json::to_value(info).unwrap();
+        assert!(value.get("managed_runtime").is_none());
+        assert!(!value["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == crate::managed_runtime::FEATURE));
+    }
+
+    #[tokio::test]
+    async fn managed_identity_remains_process_scoped_and_authenticated() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(directory.path().into(), Default::default());
+        state.managed_runtime =
+            Some(crate::managed_runtime::ManagedProcessIdentity::from_launch_id(ID).unwrap());
+        let app = crate::server::router(state, Some("fixture-private-token".into()));
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/host/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unauthenticated.status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        let authenticated = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/host/info")
+                    .header("Authorization", "Bearer fixture-private-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authenticated.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(authenticated.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let identity = &value["managed_runtime"];
+        assert_eq!(identity["launch_id"], ID);
+        assert_eq!(identity["pid"], std::process::id());
+        assert_eq!(identity["scope"], "control_plane_process");
+        assert_eq!(identity["execution_ownership"], "not_recorded");
+        assert_eq!(identity["drain"], "unavailable");
+        assert!(value["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == crate::managed_runtime::FEATURE));
+        assert!(!String::from_utf8_lossy(&bytes).contains("fixture-private-token"));
+    }
 }
