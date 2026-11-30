@@ -123,7 +123,7 @@ steps:
         evidence['checks']['one_completed_command_run'] = True
         evidence['checks']['payload_origin_not_promoted'] = True
         with (root / 'cp.log').open('wb') as log:
-            cp = subprocess.Popen([str(binary), 'cp', 'serve', '--bind', cp_url.removeprefix('http://'), '--no-open', '--no-web', '--no-mcp'], cwd=project, env=env, stdout=log, stderr=log)
+            cp = subprocess.Popen([str(binary), 'cp', 'serve', '--bind', cp_url.removeprefix('http://'), '--no-open', '--no-mcp'], cwd=project, env=env, stdout=log, stderr=log)
             processes.append(cp)
         ready(cp_url, cp)
         scope = urllib.parse.urlencode({'ws_id': run['workspace_id'], 'host': 'local'})
