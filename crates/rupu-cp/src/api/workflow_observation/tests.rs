@@ -614,7 +614,10 @@ fn webhook_origin_optional_failures_preserve_primary_observation() {
             "oversized" => fs::write(&sidecar, vec![b' '; 16 * 1024 + 1]).unwrap(),
             "symlink" => std::os::unix::fs::symlink(path.join("run.json"), &sidecar).unwrap(),
             "fifo" => {
-                rustix::fs::mkfifoat(rustix::fs::CWD, &sidecar, rustix::fs::Mode::RUSR).unwrap()
+                assert!(
+                    crate::api::fs_open::test_support::mkfifo(&sidecar),
+                    "FIFO fixture must be created; coverage is not skipped"
+                )
             }
             "hardlink" => fs::hard_link(path.join("run.json"), &sidecar).unwrap(),
             _ => unreachable!(),
