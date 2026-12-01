@@ -57,6 +57,23 @@ const PREAMBLE: &str = "#set page(paper: \"a4\", margin: (x: 2cm, y: 2cm), numbe
 #show raw.where(block: true): block.with(fill: luma(245), inset: 6pt, radius: 3pt, width: 100%)\n\
 #show heading.where(level: 2): set text(size: 11pt)\n\n";
 
+// A machine ID has no natural word breaks. Measure it inside its cell so
+// short IDs stay intact and wrapped IDs need no extra characters or hyphens.
+const FINDING_ID_CELL: &str = r#"#let finding-id(value) = layout(size => {
+  if measure(value).width <= size.width { return value }
+  let line = ""
+  for cluster in value.clusters() {
+    let next = line + cluster
+    if line != "" and measure(next).width > size.width {
+      line
+      linebreak()
+      line = cluster
+    } else { line = next }
+  }
+  line
+})
+"#;
+
 /// A content block holding `s` as plain text.
 fn content(s: &str) -> String {
     format!("[#{}]", typst_str(s))
@@ -135,6 +152,10 @@ pub fn render_doc(blocks: &[Block]) -> TypstDoc {
                 if cols == 0 {
                     continue;
                 }
+                let finding_id = headers.iter().position(|header| header == "Finding ID");
+                if finding_id.is_some() {
+                    out.push_str(FINDING_ID_CELL);
+                }
                 out.push_str(&format!(
                     "#table(columns: {cols}, stroke: 0.5pt + luma(200), inset: 4pt,\n"
                 ));
@@ -147,7 +168,17 @@ pub fn render_doc(blocks: &[Block]) -> TypstDoc {
                     out.push_str(&format!("  table.header({}),\n", cells.join(", ")));
                 }
                 for r in rows {
-                    let mut cells: Vec<String> = r.iter().map(|c| content(c)).collect();
+                    let mut cells: Vec<String> = r
+                        .iter()
+                        .enumerate()
+                        .map(|(col, value)| {
+                            if Some(col) == finding_id {
+                                format!("[#finding-id({})]", typst_str(value))
+                            } else {
+                                content(value)
+                            }
+                        })
+                        .collect();
                     cells.resize(cols, "[]".to_string());
                     out.push_str(&format!("  {},\n", cells.join(", ")));
                 }

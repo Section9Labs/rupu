@@ -135,3 +135,69 @@ pub fn render_pdf(doc: impl Into<TypstDoc>) -> Result<Vec<u8>, ExportError> {
     let doc: PagedDocument = typst::compile(&world).output.map_err(typst_error)?;
     typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).map_err(typst_error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{blocks::Block, typst_doc};
+    use typst::layout::{Abs, Frame, FrameItem};
+
+    #[test]
+    fn long_finding_id_stays_inside_its_index_column() {
+        fn text_runs(frame: &Frame, offset: Abs, runs: &mut Vec<(String, Abs, Abs)>) {
+            for (position, item) in frame.items() {
+                let x = offset + position.x;
+                match item {
+                    FrameItem::Group(group) => text_runs(&group.frame, x, runs),
+                    FrameItem::Text(text) => {
+                        runs.push((text.text.to_string(), x, x + text.width()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let id = "WXZ".repeat(30);
+        let index = Block::Table {
+            headers: [
+                "Number",
+                "Severity",
+                "Title",
+                "Project",
+                "Finding ID",
+                "Profile",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            rows: vec![vec![
+                "SEC-001".into(),
+                "Info".into(),
+                "Index layout".into(),
+                "example".into(),
+                id.clone(),
+                "summary".into(),
+            ]],
+        };
+        let doc = typst_doc::render_doc(&[index]);
+        let world = ReportWorld {
+            main: Source::detached(doc.markup),
+            files: doc.files,
+        };
+        let document: PagedDocument = typst::compile(&world).output.unwrap();
+        let mut runs = Vec::new();
+        text_runs(&document.pages()[0].frame, Abs::zero(), &mut runs);
+        let profile_x = runs
+            .iter()
+            .find(|(text, _, _)| text == "summary")
+            .unwrap()
+            .1;
+        let mut recovered = String::new();
+        for (text, _, right) in runs {
+            if !text.is_empty() && text.bytes().all(|b| b"WXZ".contains(&b)) {
+                assert!(right < profile_x, "ID extends into the Profile column");
+                recovered.push_str(&text);
+            }
+        }
+        assert_eq!(recovered, id, "the wrapped ID must retain every character");
+    }
+}
