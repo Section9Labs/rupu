@@ -419,6 +419,9 @@ steps:
         let f = factory_with(WF, context(tmp.path()));
         let run = assemble(f.launch_for_step(req).await.unwrap()).await;
         assert_eq!(run.identity().scope_name.as_deref(), Some("w"));
+        // An assembled run holds its run id's execution lease; the next
+        // assembly reuses the id.
+        drop(run);
 
         // An agentiflow-launched workflow unit pools into the agentiflow scope.
         let mut f = factory_with(WF, context(tmp.path()));
@@ -592,6 +595,8 @@ steps:
         let f = factory_with(&with, context(tmp.path()));
         let run = assemble(launch(&f, tmp.path(), "unrestricted", "ag").await).await;
         assert_eq!(include(&run), "stride", "the workflow's concerns win");
+        // Release the run id's execution lease for the next assembly.
+        drop(run);
 
         let f = factory_with(WF, context(tmp.path()));
         let run = assemble(launch(&f, tmp.path(), "unrestricted", "ag").await).await;
