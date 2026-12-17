@@ -1,5 +1,5 @@
 //! `cp serve` adapter for rupu-cp's `SessionMutator` port. Shells
-//! `rupu session archive|restore|delete|stop <id>` using this same binary,
+//! `rupu session archive|restore|delete|stop|hibernate <id>` using this same binary,
 //! and starts `rupu session compact <id>` detached.
 
 use std::path::{Path, PathBuf};
@@ -42,6 +42,7 @@ pub(crate) fn build_argv(id: &str, action: SessionAction) -> Vec<String> {
 ///   [`SessionMutateError::Invalid`]
 /// - `"session stop does not support archived sessions; …"` →
 ///   [`SessionMutateError::Invalid`]
+/// - `"cannot hibernate session {id}: …"` → [`SessionMutateError::Invalid`]
 /// - anything else → [`SessionMutateError::Failed`]
 pub(crate) fn classify_failure(action: SessionAction, stderr: &str) -> SessionMutateError {
     let s = stderr.to_ascii_lowercase();
@@ -53,6 +54,7 @@ pub(crate) fn classify_failure(action: SessionAction, stderr: &str) -> SessionMu
         || s.contains("while the worker is still running")
         || s.contains("does not support archived sessions")
         || s.contains("is being compacted")
+        || s.contains("cannot hibernate")
     {
         SessionMutateError::Invalid(stderr.trim().to_string())
     } else {
@@ -165,6 +167,10 @@ mod tests {
             build_argv("ses_abc", SessionAction::Stop),
             vec!["session", "stop", "ses_abc"]
         );
+        assert_eq!(
+            build_argv("ses_abc", SessionAction::Hibernate),
+            vec!["session", "hibernate", "ses_abc"]
+        );
     }
 
     #[test]
@@ -240,6 +246,14 @@ mod tests {
             classify_failure(
                 SessionAction::Stop,
                 "session stop does not support archived sessions; restore the session first"
+            ),
+            SessionMutateError::Invalid(_)
+        ));
+        // Invalid: a hibernate refusal
+        assert!(matches!(
+            classify_failure(
+                SessionAction::Hibernate,
+                "cannot hibernate session ses_abc: a turn is running"
             ),
             SessionMutateError::Invalid(_)
         ));
