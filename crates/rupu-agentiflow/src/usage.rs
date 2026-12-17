@@ -516,6 +516,8 @@ mod tests {
                 output_per_mtok: 10.0,
                 cached_input_per_mtok: Some(0.5),
                 cache_write_per_mtok: Some(4.0),
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg

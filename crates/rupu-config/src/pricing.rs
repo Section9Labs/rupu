@@ -17,7 +17,11 @@
 //! `Event::RunStart` (`anthropic`, `openai-codex`, `google-gemini-cli`,
 //! `google-antigravity`, `github-copilot`).
 
-use crate::{ModelPricing, PricingConfig};
+use crate::{LongContextTier, ModelPricing, PricingConfig};
+
+/// OpenAI's long-context boundary: a request with more input tokens than
+/// this (cached included) bills whole at the model's long tier.
+pub const OPENAI_LONG_CONTEXT_ABOVE: u64 = 272_000;
 
 /// Built-in USD-per-million-tokens defaults for the major models.
 /// Last reviewed: 2026-09-29, all three sections, against
@@ -52,6 +56,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 20.0,
             cached_input_per_mtok: Some(0.20),
             cache_write_per_mtok: Some(5.0),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -62,6 +68,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 10.0,
             cached_input_per_mtok: Some(0.20),
             cache_write_per_mtok: Some(2.5),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -72,6 +80,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(0.25),
             cache_write_per_mtok: Some(12.5),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -82,6 +92,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(0.25),
             cache_write_per_mtok: Some(12.5),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -92,6 +104,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(1.0),
             cache_write_per_mtok: Some(12.5),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -102,6 +116,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(1.0),
             cache_write_per_mtok: Some(12.5),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -112,6 +128,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 25.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: Some(6.25),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -122,6 +140,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 25.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: Some(6.25),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -132,6 +152,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 25.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: Some(6.25),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -142,6 +164,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 25.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: Some(6.25),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -152,6 +176,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 25.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: Some(6.25),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // Retired on the first-party API; still priced for historical runs.
@@ -163,6 +189,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 75.0,
             cached_input_per_mtok: Some(1.50),
             cache_write_per_mtok: Some(18.75),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -173,6 +201,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 75.0,
             cached_input_per_mtok: Some(1.50),
             cache_write_per_mtok: Some(18.75),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -183,6 +213,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 10.0,
             cached_input_per_mtok: Some(0.20),
             cache_write_per_mtok: Some(2.5),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -193,6 +225,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.30),
             cache_write_per_mtok: Some(3.75),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -203,6 +237,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.30),
             cache_write_per_mtok: Some(3.75),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -213,6 +249,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.30),
             cache_write_per_mtok: Some(3.75),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -223,6 +261,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 5.0,
             cached_input_per_mtok: Some(0.10),
             cache_write_per_mtok: Some(1.25),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // Haiku 3.5 keeps the older `claude-3-5-haiku-<YYYYMMDD>` id shape;
@@ -235,6 +275,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 4.0,
             cached_input_per_mtok: Some(0.08),
             cache_write_per_mtok: Some(1.0),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // Retro-alias: legacy transcripts recorded Anthropic's served-model id
@@ -253,16 +295,22 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 75.0,
             cached_input_per_mtok: Some(1.50),
             cache_write_per_mtok: Some(18.75),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // ── OpenAI ────────────────────────────────────────────────────
-    // Standard-tier, short-context text rates from
-    // https://developers.openai.com/api/docs/pricing. OpenAI doubles
-    // input, cached-input, and output rates once a request crosses into
-    // its long-context tier; transcripts record token counts but not
-    // which tier OpenAI billed, so this table carries the short-context
-    // rate and under-bills long-context requests. Batch and Flex
-    // discounts and the Fast-mode uplift are likewise not modeled.
+    // Standard-tier text rates from
+    // https://developers.openai.com/api/docs/pricing (re-checked
+    // 2026-12-17 for the 5.6 / 6 families). Above 272,000 input tokens
+    // (cached included) the WHOLE request bills at the long-context tier:
+    // 2x input / cached / cache write and 1.5x output on the 5.6+ and 6
+    // families (`long_context` below; usage folds classify each call by
+    // its own input). Cache writes (`input_tokens_details.
+    // cache_write_tokens`) bill at 1.25x input for the 30-minute lifetime
+    // and 2.5x for the 12-hour one (`cache_write_long_per_mtok`). Older
+    // models below carry only their short-context rate. Batch and Flex
+    // discounts and the Fast-mode uplift are not modeled.
     (
         "openai-codex",
         "gpt-6-astra",
@@ -270,18 +318,35 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             input_per_mtok: 10.0,
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(1.0),
-            cache_write_per_mtok: None,
+            cache_write_per_mtok: Some(12.5),
+            cache_write_long_per_mtok: Some(25.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 20.0,
+                output_per_mtok: 75.0,
+                cached_input_per_mtok: Some(2.0),
+                cache_write_per_mtok: Some(25.0),
+                cache_write_long_per_mtok: Some(50.0),
+            }),
         },
     ),
-    // Promotional rate, published as available at least through 2026-11-21.
     (
         "openai-codex",
         "gpt-5.6-sol",
         ModelPricing {
-            input_per_mtok: 4.0,
-            output_per_mtok: 20.0,
-            cached_input_per_mtok: Some(0.40),
-            cache_write_per_mtok: None,
+            input_per_mtok: 5.0,
+            output_per_mtok: 30.0,
+            cached_input_per_mtok: Some(0.5),
+            cache_write_per_mtok: Some(6.25),
+            cache_write_long_per_mtok: Some(12.5),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 10.0,
+                output_per_mtok: 45.0,
+                cached_input_per_mtok: Some(1.0),
+                cache_write_per_mtok: Some(12.5),
+                cache_write_long_per_mtok: Some(25.0),
+            }),
         },
     ),
     (
@@ -290,29 +355,50 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 2.0,
             output_per_mtok: 12.0,
-            cached_input_per_mtok: Some(0.20),
-            cache_write_per_mtok: None,
+            cached_input_per_mtok: Some(0.2),
+            cache_write_per_mtok: Some(2.5),
+            cache_write_long_per_mtok: Some(5.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 4.0,
+                output_per_mtok: 18.0,
+                cached_input_per_mtok: Some(0.4),
+                cache_write_per_mtok: Some(5.0),
+                cache_write_long_per_mtok: Some(10.0),
+            }),
         },
     ),
     (
         "openai-codex",
         "gpt-5.6-luna",
         ModelPricing {
-            input_per_mtok: 0.20,
-            output_per_mtok: 1.20,
+            input_per_mtok: 0.2,
+            output_per_mtok: 1.2,
             cached_input_per_mtok: Some(0.02),
-            cache_write_per_mtok: None,
+            cache_write_per_mtok: Some(0.25),
+            cache_write_long_per_mtok: Some(0.5),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 0.4,
+                output_per_mtok: 1.8,
+                cached_input_per_mtok: Some(0.04),
+                cache_write_per_mtok: Some(0.5),
+                cache_write_long_per_mtok: Some(1.0),
+            }),
         },
     ),
-    // Daybreak cyber model; short-context tier only is published.
+    // Daybreak cyber model: its max input is 272,000 tokens, so its
+    // long-context tier is unreachable and is not modeled.
     (
         "openai-codex",
         "gpt-5.6-cyber",
         ModelPricing {
-            input_per_mtok: 12.50,
+            input_per_mtok: 12.5,
             output_per_mtok: 75.0,
             cached_input_per_mtok: Some(1.25),
-            cache_write_per_mtok: None,
+            cache_write_per_mtok: Some(15.625),
+            cache_write_long_per_mtok: Some(31.25),
+            long_context: None,
         },
     ),
     // Daybreak aliases: `blue` currently points at gpt-5.6-sol and `red` at
@@ -322,20 +408,31 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         "openai-codex",
         "gpt-daybreak-blue-latest",
         ModelPricing {
-            input_per_mtok: 4.0,
-            output_per_mtok: 20.0,
-            cached_input_per_mtok: Some(0.40),
-            cache_write_per_mtok: None,
+            input_per_mtok: 5.0,
+            output_per_mtok: 30.0,
+            cached_input_per_mtok: Some(0.5),
+            cache_write_per_mtok: Some(6.25),
+            cache_write_long_per_mtok: Some(12.5),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 10.0,
+                output_per_mtok: 45.0,
+                cached_input_per_mtok: Some(1.0),
+                cache_write_per_mtok: Some(12.5),
+                cache_write_long_per_mtok: Some(25.0),
+            }),
         },
     ),
     (
         "openai-codex",
         "gpt-daybreak-red-latest",
         ModelPricing {
-            input_per_mtok: 12.50,
+            input_per_mtok: 12.5,
             output_per_mtok: 75.0,
             cached_input_per_mtok: Some(1.25),
-            cache_write_per_mtok: None,
+            cache_write_per_mtok: Some(15.625),
+            cache_write_long_per_mtok: Some(31.25),
+            long_context: None,
         },
     ),
     (
@@ -346,6 +443,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 30.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // Pro-tier models publish no cached-input rate; `None` bills cache hits
@@ -358,6 +457,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 180.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -368,6 +469,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.25),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -378,6 +481,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 4.50,
             cached_input_per_mtok: Some(0.075),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -388,6 +493,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 1.25,
             cached_input_per_mtok: Some(0.02),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -398,6 +505,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 180.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -408,6 +517,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 14.0,
             cached_input_per_mtok: Some(0.175),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -418,6 +529,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 14.0,
             cached_input_per_mtok: Some(0.175),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -428,6 +541,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 168.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -438,6 +553,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 10.0,
             cached_input_per_mtok: Some(0.125),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -448,6 +565,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 10.0,
             cached_input_per_mtok: Some(0.125),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -458,6 +577,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 2.0,
             cached_input_per_mtok: Some(0.025),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -468,6 +589,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 0.40,
             cached_input_per_mtok: Some(0.005),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -478,6 +601,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 120.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // The ChatGPT-tuned alias listed under "Specialized models".
@@ -489,6 +614,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 30.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -499,6 +626,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 8.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -509,6 +638,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 1.60,
             cached_input_per_mtok: Some(0.10),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -519,6 +650,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 0.40,
             cached_input_per_mtok: Some(0.025),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -529,6 +662,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 10.0,
             cached_input_per_mtok: Some(1.25),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // The original gpt-4o snapshot is priced differently from the bare id.
@@ -543,6 +678,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 15.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -553,6 +690,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 0.60,
             cached_input_per_mtok: Some(0.075),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -563,6 +702,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 60.0,
             cached_input_per_mtok: Some(7.50),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -573,6 +714,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 600.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -583,6 +726,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 8.0,
             cached_input_per_mtok: Some(0.50),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -593,6 +738,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 80.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -603,6 +750,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 4.40,
             cached_input_per_mtok: Some(0.55),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -613,6 +762,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 4.40,
             cached_input_per_mtok: Some(0.275),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     // ── Google Gemini ─────────────────────────────────────────────
@@ -636,6 +787,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 3.75,
             cached_input_per_mtok: Some(0.075),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -646,6 +799,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 3.75,
             cached_input_per_mtok: Some(0.075),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -656,6 +811,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 3.75,
             cached_input_per_mtok: Some(0.075),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -666,6 +823,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 9.0,
             cached_input_per_mtok: Some(0.15),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -676,6 +835,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 2.50,
             cached_input_per_mtok: Some(0.03),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -686,6 +847,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 12.0,
             cached_input_per_mtok: Some(0.20),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -696,6 +859,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 12.0,
             cached_input_per_mtok: Some(0.20),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -706,6 +871,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 1.50,
             cached_input_per_mtok: Some(0.025),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -716,6 +883,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 3.0,
             cached_input_per_mtok: Some(0.05),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -726,6 +895,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 10.0,
             cached_input_per_mtok: Some(0.125),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -736,6 +907,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 2.50,
             cached_input_per_mtok: Some(0.03),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
     (
@@ -746,6 +919,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 0.40,
             cached_input_per_mtok: Some(0.01),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         },
     ),
 ];
@@ -797,6 +972,56 @@ fn strip_date_suffix(model: &str) -> &str {
     model
 }
 
+/// The model ids a price lookup tries, most specific first: as written,
+/// with a `[<suffix>]` tag stripped (`claude-sonnet-4-6[1m]`), then with a
+/// date snapshot stripped. Deduped.
+fn model_candidates(model: &str) -> Vec<&str> {
+    let no_tag = strip_model_tag(model);
+    let no_date = strip_date_suffix(no_tag);
+    let mut candidates: Vec<&str> = vec![model];
+    if no_tag != model {
+        candidates.push(no_tag);
+    }
+    if no_date != no_tag && no_date != model {
+        candidates.push(no_date);
+    }
+    candidates
+}
+
+/// The long-context boundary of `(provider, model)` in the BUILT-IN table:
+/// a call with more input tokens than this is priced at the model's long
+/// tier. `None` = the model has no long tier there (or is unknown).
+///
+/// Deliberately config-independent: the usage folds classify every call
+/// with it when they fold, and their result is cached process-wide and
+/// shared by every customer, whose `[pricing]` may differ. A configured
+/// price is held against it at price time
+/// ([`ModelPricing::cost_bucket`]). The model resolves like [`lookup`]'s
+/// built-in rung (alias providers canonicalized, tag and date stripped);
+/// a provider that is no vendor key (a named account such as
+/// `openai-oracle`, whose kind lives in config) falls back to the one
+/// vendor whose table lists the model.
+pub fn long_context_boundary(provider: &str, model: &str) -> Option<u64> {
+    let candidates = model_candidates(model);
+    let vendor = builtin_table_provider(canonicalize_provider(provider));
+    let known_vendor = BUILTIN_PRICES.iter().any(|(p, _, _)| *p == vendor);
+    for cand in &candidates {
+        let hit = if known_vendor {
+            builtin_lookup(vendor, cand)
+        } else {
+            let mut matches = BUILTIN_PRICES.iter().filter(|(_, m, _)| m == cand);
+            match (matches.next(), matches.next()) {
+                (Some((_, _, p)), None) => Some(*p),
+                _ => None,
+            }
+        };
+        if let Some(p) = hit {
+            return p.long_context.map(|l| l.above_input_tokens);
+        }
+    }
+    None
+}
+
 /// Resolve a USD price for one `(provider, model, agent)` triple.
 ///
 /// `provider` is whatever the run recorded: a vendor key (`anthropic`),
@@ -825,20 +1050,9 @@ pub fn lookup(
     model: &str,
     agent: &str,
 ) -> Option<ModelPricing> {
-    let no_tag = strip_model_tag(model);
-    let no_date = strip_date_suffix(no_tag);
-
-    // Build the candidate model strings to try, in priority order.
-    // Most-specific first so an exact configured price always wins
-    // over a date-stripped fallback. Dedup so we don't re-query the
-    // same key when the model has no date or tag suffix.
-    let mut candidates: Vec<&str> = vec![model];
-    if no_tag != model {
-        candidates.push(no_tag);
-    }
-    if no_date != no_tag && no_date != model {
-        candidates.push(no_date);
-    }
+    // Most-specific first so an exact configured price always wins over a
+    // date-stripped fallback.
+    let candidates = model_candidates(model);
 
     // Provider keys to try, most specific first: as recorded, its
     // canonical form, then (for a named account) the account's kind
@@ -934,6 +1148,8 @@ mod tests {
                 output_per_mtok: 99.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg.models.insert("anthropic".into(), anthro);
@@ -961,6 +1177,8 @@ mod tests {
                 output_per_mtok: 25.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         // Provider+model that nobody knows about → should hit agent rung.
@@ -995,6 +1213,8 @@ mod tests {
                 output_per_mtok: 15.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         anthro.insert(
@@ -1004,6 +1224,8 @@ mod tests {
                 output_per_mtok: 22.5,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg.models.insert("anthropic".into(), anthro);
@@ -1064,6 +1286,8 @@ mod tests {
                 output_per_mtok: 99.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg.models.insert("openai".into(), openai_user);
@@ -1166,11 +1390,21 @@ mod tests {
                 seen.insert((*provider, *model)),
                 "duplicate builtin price entry for {provider}/{model}"
             );
+            let long = price.long_context;
             for (label, rate) in [
                 ("input", Some(price.input_per_mtok)),
                 ("output", Some(price.output_per_mtok)),
                 ("cached", price.cached_input_per_mtok),
                 ("cache write", price.cache_write_per_mtok),
+                ("cache write long", price.cache_write_long_per_mtok),
+                ("long input", long.map(|l| l.input_per_mtok)),
+                ("long output", long.map(|l| l.output_per_mtok)),
+                ("long cached", long.and_then(|l| l.cached_input_per_mtok)),
+                ("long cache write", long.and_then(|l| l.cache_write_per_mtok)),
+                (
+                    "long cache write long",
+                    long.and_then(|l| l.cache_write_long_per_mtok),
+                ),
             ] {
                 if let Some(rate) = rate {
                     assert!(
@@ -1262,19 +1496,122 @@ mod tests {
     }
 
     #[test]
-    fn non_anthropic_builtins_carry_no_separate_write_rate() {
-        // OpenAI and Gemini bill no separate cache-write charge, so the
-        // write rate stays unset and writes (which they never report) would
-        // fall back to the input rate.
+    fn openai_write_rates_are_1_25x_and_2_5x_input_and_gemini_has_none() {
+        // OpenAI bills cache writes at 1.25x input (30-minute lifetime) and
+        // 2.5x (12-hour); entries that carry a write rate must carry both.
+        // Gemini reports no writes and carries no write rate.
+        let mut openai_with_writes = 0;
         for (provider, model, price) in BUILTIN_PRICES {
-            if *provider == "anthropic" {
-                continue;
+            match *provider {
+                "anthropic" => continue,
+                "openai-codex" => {
+                    let Some(w) = price.cache_write_per_mtok else {
+                        continue;
+                    };
+                    openai_with_writes += 1;
+                    assert!((w - 1.25 * price.input_per_mtok).abs() < 1e-9, "{model}");
+                    let wl = price
+                        .cache_write_long_per_mtok
+                        .unwrap_or_else(|| panic!("{model}: no 12h write rate"));
+                    assert!((wl - 2.5 * price.input_per_mtok).abs() < 1e-9, "{model}");
+                }
+                _ => assert_eq!(
+                    price.cache_write_per_mtok, None,
+                    "{provider}/{model} should not set a write rate"
+                ),
             }
-            assert_eq!(
-                price.cache_write_per_mtok, None,
-                "{provider}/{model} should not set a write rate"
+        }
+        assert!(openai_with_writes >= 7, "saw {openai_with_writes}");
+    }
+
+    #[test]
+    fn openai_long_context_tiers_double_input_and_1_5x_output() {
+        for model in [
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-6-astra",
+            "gpt-daybreak-blue-latest",
+        ] {
+            let p = builtin_lookup("openai-codex", model).unwrap();
+            let l = p.long_context.unwrap_or_else(|| panic!("{model}: no tier"));
+            assert_eq!(l.above_input_tokens, 272_000, "{model}");
+            assert!((l.input_per_mtok - 2.0 * p.input_per_mtok).abs() < 1e-9);
+            assert!((l.output_per_mtok - 1.5 * p.output_per_mtok).abs() < 1e-9);
+            assert!(
+                (l.cached_input_per_mtok.unwrap() - 2.0 * p.cached_input_per_mtok.unwrap()).abs()
+                    < 1e-9
+            );
+            assert!(
+                (l.cache_write_per_mtok.unwrap() - 2.0 * p.cache_write_per_mtok.unwrap()).abs()
+                    < 1e-9
+            );
+            assert!(
+                (l.cache_write_long_per_mtok.unwrap()
+                    - 2.0 * p.cache_write_long_per_mtok.unwrap())
+                .abs()
+                    < 1e-9
             );
         }
+        // gpt-5.6-cyber's max input is 272,000: its long tier is unreachable.
+        assert_eq!(
+            builtin_lookup("openai-codex", "gpt-5.6-cyber")
+                .unwrap()
+                .long_context,
+            None
+        );
+    }
+
+    #[test]
+    fn sol_is_priced_at_its_list_rate_not_the_expired_promo() {
+        let cfg = empty_cfg();
+        let sol = lookup(&cfg, "openai", "gpt-5.6-sol", "any").unwrap();
+        assert_eq!(sol.input_per_mtok, 5.0);
+        assert_eq!(sol.cached_input_per_mtok, Some(0.5));
+        assert_eq!(sol.output_per_mtok, 30.0);
+    }
+
+    /// The report's acceptance pair: a gpt-5.6-sol call with 100,000 cache
+    /// reads, 100,000 cache writes (50,000 at each lifetime) and 10,000
+    /// output, at 272,000 vs 272,001 total input.
+    #[test]
+    fn sol_long_context_boundary_pair_prices_the_whole_request_at_its_tier() {
+        let sol = lookup(&empty_cfg(), "openai-codex", "gpt-5.6-sol", "any").unwrap();
+        let call = |input| crate::CallTokens {
+            input,
+            output: 10_000,
+            cached: 100_000,
+            cache_write: 100_000,
+            cache_write_long: 50_000,
+        };
+        let at = sol.cost_usd_call(&call(272_000));
+        let above = sol.cost_usd_call(&call(272_001));
+        assert!(!at.partial && !above.partial);
+        assert!((at.usd - 1.64750).abs() < 1e-9, "{}", at.usd);
+        assert!((above.usd - 3.14501).abs() < 1e-9, "{}", above.usd);
+    }
+
+    #[test]
+    fn long_context_boundary_is_builtin_and_config_independent() {
+        assert_eq!(
+            long_context_boundary("openai-codex", "gpt-5.6-sol"),
+            Some(272_000)
+        );
+        assert_eq!(long_context_boundary("openai", "gpt-6-astra"), Some(272_000));
+        // A dated snapshot and a context tag resolve like `lookup`.
+        assert_eq!(
+            long_context_boundary("openai", "gpt-5.6-terra-2026-10-01"),
+            Some(272_000)
+        );
+        // A named account (its kind lives in config) finds the one vendor
+        // whose table lists the model.
+        assert_eq!(
+            long_context_boundary("openai-oracle", "gpt-5.6-luna"),
+            Some(272_000)
+        );
+        assert_eq!(long_context_boundary("openai", "gpt-5.6-cyber"), None);
+        assert_eq!(long_context_boundary("anthropic", "claude-opus-5-5"), None);
+        assert_eq!(long_context_boundary("openai", "no-such-model"), None);
     }
 
     #[test]
@@ -1367,6 +1704,8 @@ mod tests {
                 output_per_mtok: 0.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg.models.insert("google-antigravity".into(), ag);
@@ -1408,6 +1747,8 @@ mod tests {
                 output_per_mtok: 2.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg.models.insert("openai-oracle".into(), acct);
@@ -1430,6 +1771,8 @@ mod tests {
                 output_per_mtok: 8.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg.models.insert("openai".into(), kind);
@@ -1447,6 +1790,8 @@ mod tests {
                 output_per_mtok: 25.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         let p = lookup(&cfg, "some-account", "gpt-5.6-cyber", "reviewer").unwrap();

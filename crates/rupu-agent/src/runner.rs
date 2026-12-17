@@ -5361,6 +5361,8 @@ mod on_tool_call_tests {
                 output_per_mtok: 10.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             };
             // This Gemini fixture reports no cache reads or writes (the
             // scripted `Usage` above zeroes both), so 0 is the real count.

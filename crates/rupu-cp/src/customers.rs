@@ -1317,6 +1317,8 @@ mod tests {
                     output_per_mtok: 2.0,
                     cached_input_per_mtok: None,
                     cache_write_per_mtok: None,
+                    cache_write_long_per_mtok: None,
+                    long_context: None,
                 },
             );
         let pricing = CustomerPricing::new(home.to_path_buf(), startup);
