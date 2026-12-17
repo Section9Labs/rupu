@@ -68,7 +68,7 @@ async fn cp_serve_exits_promptly_when_bind_address_is_taken() {
     .collect();
 
     let started = Instant::now();
-    let exit = tokio::time::timeout(Duration::from_secs(20), rupu_cli::run(args))
+    let exit = tokio::time::timeout(Duration::from_secs(20), crate::rupu(args))
         .await
         .expect("cp serve must not linger after a bind failure");
 

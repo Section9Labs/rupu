@@ -11105,10 +11105,16 @@ mod tests {
                 });
             }
         });
+        // The record, beside the persistence lease's lock file, which stays.
         let dir = session_dir(tmp.path(), SessionScope::Active, "ses_concurrent");
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
         assert_eq!(
-            fs::read_dir(dir).unwrap().count(),
-            1,
+            names,
+            ["record.persist.lock", "session.json"],
             "no temporary files remain"
         );
     }

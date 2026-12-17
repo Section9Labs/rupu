@@ -107,6 +107,10 @@ struct Scan<'a> {
     sidecar_agents: Vec<OwnerStamp>,
 }
 
+/// The whole-instance scan in one pass. Production drains through the
+/// incremental [`Cache`](super::managed_drain_scan::Cache); this one-shot form
+/// is what the tests below pin the scan rules with.
+#[cfg(test)]
 pub(crate) fn observe(global: &Path, snapshot: &Snapshot) -> Observation {
     let mut scan = Scan {
         snapshot,
@@ -204,7 +208,7 @@ impl Scan<'_> {
             .get("managed_ownership_recorded")
             .and_then(Value::as_bool)
             == Some(true)
-            && record.get("managed_owner").map_or(true, Value::is_null)
+            && record.get("managed_owner").is_none_or(Value::is_null)
         {
             if !self
                 .out
@@ -261,7 +265,7 @@ impl Scan<'_> {
         true
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     fn global(&mut self, root: &File) {
         for directory in ["sessions", "sessions-archive"] {
             if let Some(dir) = self.optional_dir(root, directory, "sessions") {
@@ -335,7 +339,7 @@ impl Scan<'_> {
         self.workspaces(root);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     fn durable_roots(&mut self) {
         if self.snapshot.storage_roots.len() > MAX_ENTRIES
             || self.snapshot.storage_roots.len() != self.snapshot.total_storage_roots
@@ -675,7 +679,7 @@ impl Scan<'_> {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     fn session(&mut self, dir: &File, session_id: &str) {
         let Some(value) = self.json(dir, "session.json", "sessions") else {
             return;
@@ -762,7 +766,7 @@ impl Scan<'_> {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     fn transcripts(&mut self, dir: &File) {
         if !self.visit_root(dir, "transcripts") {
             return;
@@ -793,7 +797,7 @@ impl Scan<'_> {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     fn workspaces(&mut self, root: &File) {
         let Some(registry) = self.optional_dir(root, "workspaces", "workspaces") else {
             return;

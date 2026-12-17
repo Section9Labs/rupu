@@ -1374,13 +1374,41 @@ pub async fn run_workflow(
         opts.run_id_override = Some(id.clone());
     }
     #[cfg(unix)]
-    let _unowned_lease = if context.is_none() {
-        opts.run_store
-            .as_ref()
-            .map(|store| rupu_runtime::managed_execution::ExecutionLease::claim(&store.root, &id))
-            .transpose()?
-    } else {
-        None
+    let _unowned_lease = match (&opts.run_store, context.is_none()) {
+        (Some(store), true) => {
+            match rupu_runtime::managed_execution::ExecutionLease::claim(&store.root, &id) {
+                Ok(lease) => Some(lease),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Another runner holds the run's execution lease. A resume
+                    // that finds it executing the run (a gate decided while
+                    // another gate's path runs) leaves the recorded decisions
+                    // to that runner — as `claim_runner` would, had the lease
+                    // not been taken first (spec §7).
+                    if let Some(resume) = &opts.resume_from {
+                        let live = {
+                            let id = id.clone();
+                            store
+                                .blocking(move |s| -> Result<_, crate::runs::RunStoreError> {
+                                    Ok(s.live_runner(&s.load(&id)?))
+                                })
+                                .await
+                        };
+                        if let Ok(Some(pid)) = live {
+                            info!(run_id = %id, pid, "a runner is already executing this run; it applies the recorded gate decisions");
+                            return Ok(OrchestratorRunResult {
+                                step_results: resume.prior_step_results.clone(),
+                                run_id: id,
+                                awaiting: None,
+                                handed_off_to: Some(pid),
+                            });
+                        }
+                    }
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        _ => None,
     };
     let entry = match &opts.run_store {
         Some(store) => rupu_runtime::managed_execution::Entry::begin(

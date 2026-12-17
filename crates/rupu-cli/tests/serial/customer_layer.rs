@@ -66,7 +66,7 @@ async fn run_writer(home: &std::path::Path, cwd: &std::path::Path) -> std::proce
     std::env::set_var("RUPU_HOME", home);
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", WRITE_SCRIPT);
     std::env::set_current_dir(cwd).unwrap();
-    Box::pin(rupu_cli::run(vec![
+    Box::pin(crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "writer".into(),
@@ -231,7 +231,7 @@ async fn run_hello_wf(home: &std::path::Path, cwd: &std::path::Path) -> std::pro
     std::env::set_var("RUPU_HOME", home);
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", ECHO_SCRIPT);
     std::env::set_current_dir(cwd).unwrap();
-    Box::pin(rupu_cli::run(vec![
+    Box::pin(crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -275,7 +275,7 @@ async fn rupu_run_over_an_existing_stub_records_the_customer() {
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", WRITE_SCRIPT);
     std::env::set_current_dir(&project).unwrap();
-    let code = Box::pin(rupu_cli::run(vec![
+    let code = Box::pin(crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "writer".into(),
@@ -410,7 +410,7 @@ async fn approve_after_moving_workspace(keep_sidecar: bool) -> String {
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", ECHO_SCRIPT);
     std::env::set_current_dir(&project).unwrap();
-    Box::pin(rupu_cli::run(vec![
+    Box::pin(crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -442,7 +442,7 @@ async fn approve_after_moving_workspace(keep_sidecar: bool) -> String {
     store.update(&record).unwrap();
 
     std::env::set_current_dir(elsewhere.path()).unwrap();
-    let code = Box::pin(rupu_cli::run(vec![
+    let code = Box::pin(crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "approve".into(),
@@ -511,7 +511,7 @@ async fn resume_uses_the_recorded_customer_after_a_reassignment() {
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", ECHO_SCRIPT);
     std::env::set_current_dir(&project).unwrap();
-    Box::pin(rupu_cli::run(vec![
+    Box::pin(crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -535,7 +535,7 @@ async fn resume_uses_the_recorded_customer_after_a_reassignment() {
         .assign("globex", ProjectRef::Path(&project))
         .unwrap();
 
-    let code = Box::pin(rupu_cli::run(vec![
+    let code = Box::pin(crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "approve".into(),
@@ -578,7 +578,7 @@ async fn resume_keeps_a_recorded_none_after_the_project_is_assigned() {
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", ECHO_SCRIPT);
     std::env::set_current_dir(&project).unwrap();
-    Box::pin(rupu_cli::run(vec![
+    Box::pin(crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -603,7 +603,7 @@ async fn resume_keeps_a_recorded_none_after_the_project_is_assigned() {
         .assign("acme", ProjectRef::Path(&project))
         .unwrap();
 
-    let code = Box::pin(rupu_cli::run(vec![
+    let code = Box::pin(crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "approve".into(),

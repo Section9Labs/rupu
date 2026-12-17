@@ -168,7 +168,7 @@ async fn rupu_run_through_a_real_http_client_populates_the_project_rooted_ledger
     // to discover a ULID `run_inner` minted internally.
     let run_id = "run-netflow-fixed-id";
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "echo".into(),
@@ -304,7 +304,7 @@ async fn two_sequential_rupu_run_invocations_in_one_process_get_separate_ledgers
     std::env::set_current_dir(project.path()).unwrap();
 
     for run_id in ["run-first", "run-second"] {
-        let exit = rupu_cli::run(vec![
+        let exit = crate::rupu(vec![
             "rupu".into(),
             "run".into(),
             "echo".into(),
@@ -713,7 +713,7 @@ async fn rupu_run_with_a_run_id_begins_and_tees_its_netflow_stream() {
     std::env::set_current_dir(pwd.path()).unwrap();
 
     let run_id = "run_T1";
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "echo".into(),
@@ -788,7 +788,7 @@ async fn rupu_run_without_a_run_id_leaves_no_netflow_stream() {
     std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
     std::env::set_current_dir(pwd.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "echo".into(),

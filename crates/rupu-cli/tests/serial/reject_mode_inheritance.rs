@@ -96,7 +96,7 @@ async fn reject_cleanup_inherits_a_readonly_run_mode() {
     //    gate, so this call parks immediately (AwaitingApproval) without
     //    ever making a provider call.
     let run_id = "run_i24_reject_mode_test".to_string();
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -113,7 +113,7 @@ async fn reject_cleanup_inherits_a_readonly_run_mode() {
     //    flag (there is no explicit per-command override to fall back
     //    from), so this exercises the record.permission_mode fallback
     //    directly.
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "reject".into(),

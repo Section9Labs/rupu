@@ -21,7 +21,7 @@ async fn agent_list_finds_repo_local_samples() {
     std::env::set_current_dir(&repo_root).unwrap();
     let tmp = assert_fs::TempDir::new().unwrap();
     std::env::set_var("RUPU_HOME", tmp.path());
-    let exit = rupu_cli::run(vec!["rupu".into(), "agent".into(), "list".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "agent".into(), "list".into()]).await;
     std::env::remove_var("RUPU_HOME");
     assert_eq!(format!("{exit:?}"), ok_str());
 }
@@ -34,7 +34,7 @@ async fn workflow_list_finds_repo_local_sample() {
     std::env::set_current_dir(&repo_root).unwrap();
     let tmp = assert_fs::TempDir::new().unwrap();
     std::env::set_var("RUPU_HOME", tmp.path());
-    let exit = rupu_cli::run(vec!["rupu".into(), "workflow".into(), "list".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "workflow".into(), "list".into()]).await;
     std::env::remove_var("RUPU_HOME");
     assert_eq!(format!("{exit:?}"), ok_str());
 }

@@ -34,7 +34,7 @@ async fn repos_attach_and_forget_round_trip() {
     init_git_checkout(&repo, "git@github.com:Section9Labs/rupu.git");
     std::env::set_var("RUPU_HOME", &home);
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "repos".into(),
         "attach".into(),
@@ -51,7 +51,7 @@ async fn repos_attach_and_forget_round_trip() {
     assert_eq!(tracked.repo_ref, "github:Section9Labs/rupu");
     assert_eq!(tracked.known_paths.len(), 1);
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "repos".into(),
         "forget".into(),
@@ -76,7 +76,7 @@ async fn repos_prefer_switches_preferred_path() {
     std::env::set_var("RUPU_HOME", &home);
 
     for path in [&repo_a, &repo_b] {
-        let exit = rupu_cli::run(vec![
+        let exit = crate::rupu(vec![
             "rupu".into(),
             "repos".into(),
             "attach".into(),
@@ -87,7 +87,7 @@ async fn repos_prefer_switches_preferred_path() {
         assert_eq!(exit, std::process::ExitCode::from(0));
     }
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "repos".into(),
         "prefer".into(),
@@ -119,7 +119,7 @@ async fn repos_tracked_supports_global_json_and_csv_output() {
     init_git_checkout(&repo, "git@github.com:Section9Labs/rupu.git");
     std::env::set_var("RUPU_HOME", &home);
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "repos".into(),
         "attach".into(),

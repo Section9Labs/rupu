@@ -13,7 +13,7 @@ async fn config_set_then_get_round_trip() {
     let tmp = assert_fs::TempDir::new().unwrap();
     std::env::set_var("RUPU_HOME", tmp.path());
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "set".into(),
@@ -28,7 +28,7 @@ async fn config_set_then_get_round_trip() {
     );
 
     // Read it back via the CLI
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "get".into(),
@@ -64,7 +64,7 @@ async fn config_get_missing_key_exits_nonzero() {
     std::env::set_var("RUPU_HOME", tmp.path());
 
     // Set one key first so the file exists
-    rupu_cli::run(vec![
+    crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "set".into(),
@@ -73,7 +73,7 @@ async fn config_get_missing_key_exits_nonzero() {
     ])
     .await;
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "get".into(),
@@ -97,7 +97,7 @@ async fn config_get_no_file_exits_nonzero() {
     let tmp = assert_fs::TempDir::new().unwrap();
     std::env::set_var("RUPU_HOME", tmp.path());
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "get".into(),
@@ -123,7 +123,7 @@ async fn config_set_creates_file_if_missing() {
     let rupu_home = tmp.path().join("new_rupu_home");
     std::env::set_var("RUPU_HOME", &rupu_home);
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "set".into(),
@@ -163,7 +163,7 @@ async fn config_set_on_a_malformed_file_fails_and_leaves_the_file_untouched() {
     );
     std::fs::write(&config_path, malformed).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "set".into(),
@@ -201,7 +201,7 @@ async fn config_set_on_a_valid_file_adds_a_key_without_disturbing_existing_ones(
     let existing = "log_level = \"warn\"\n\n[ui]\ntheme = \"dracula\"\n";
     std::fs::write(&config_path, existing).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "config".into(),
         "set".into(),

@@ -200,7 +200,7 @@ async fn list_shows_recent_transcripts() {
     std::env::set_var("RUPU_HOME", global.path());
     std::env::set_current_dir(tmp.path()).unwrap();
 
-    let exit = rupu_cli::run(vec!["rupu".into(), "transcript".into(), "list".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "transcript".into(), "list".into()]).await;
 
     std::env::remove_var("RUPU_HOME");
 
@@ -225,7 +225,7 @@ async fn show_prints_run_events() {
     std::env::set_var("RUPU_HOME", global.path());
     std::env::set_current_dir(tmp.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "transcript".into(),
         "show".into(),
@@ -250,7 +250,7 @@ async fn show_missing_run_id_exits_nonzero() {
     std::env::set_var("RUPU_HOME", tmp.path());
     std::env::set_current_dir(tmp.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "transcript".into(),
         "show".into(),

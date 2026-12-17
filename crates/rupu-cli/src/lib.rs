@@ -53,6 +53,34 @@ pub(crate) mod test_support {
 
     pub static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
+    /// The stack the real `rupu` binary drives the CLI on: `main`'s 8 MiB, where
+    /// a test thread gets 2 MiB. A debug build's poll frames along a workflow
+    /// run (`run_workflow` → `run_node`, each tens of KiB) outgrow a test
+    /// thread's stack on the run / resume paths, so a test that drives one in
+    /// process runs its whole body here, on a fresh multi-thread runtime as
+    /// `#[tokio::main]` gives the binary. A panic in `body` fails the calling test.
+    pub fn on_main_sized_stack<F, Fut>(body: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()>,
+    {
+        const MAIN_THREAD_STACK: usize = 8 * 1024 * 1024;
+        let thread = std::thread::Builder::new()
+            .name(std::thread::current().name().unwrap_or("test").to_string())
+            .stack_size(MAIN_THREAD_STACK)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(body())
+            })
+            .expect("spawn the test body's thread");
+        if let Err(panic) = thread.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// Installs the process-level rustls `CryptoProvider` once per test
     /// binary. `main.rs` does this at real-binary startup (the dep tree
     /// enables both the `aws-lc-rs` and `ring` rustls providers, so rustls

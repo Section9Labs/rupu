@@ -8,7 +8,7 @@ async fn rupu(args: &[&str]) -> std::process::ExitCode {
     argv.extend(args.iter().map(|s| s.to_string()));
     // Boxed: `run`'s future is large in a debug build, and a test that awaits
     // it nine times would otherwise hold nine of them in its own frame.
-    Box::pin(rupu_cli::run(argv)).await
+    Box::pin(crate::rupu(argv)).await
 }
 
 /// `ExitCode` has no `PartialEq`; compare the way the other serial tests do.

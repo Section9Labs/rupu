@@ -4896,95 +4896,97 @@ mod tests {
     /// rejected decision. Pre-fix, the marker file never appears no matter
     /// how many sweep ticks run, because `reject_gate` recorded no marker
     /// for the sweep to find.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn web_reject_leaves_marker_sweep_runs_cleanup_and_records_gate_decision() {
-        let _guard = crate::test_support::ENV_LOCK.lock().await;
-        crate::test_support::ensure_crypto_provider();
+    #[test]
+    fn web_reject_leaves_marker_sweep_runs_cleanup_and_records_gate_decision() {
+        crate::test_support::on_main_sized_stack(|| async {
+            let _guard = crate::test_support::ENV_LOCK.lock().await;
+            crate::test_support::ensure_crypto_provider();
 
-        let (_tmp, home, workspace) = i35_fixture();
-        let rec = i35_awaiting_record("run_i35_web_reject", &workspace);
+            let (_tmp, home, workspace) = i35_fixture();
+            let rec = i35_awaiting_record("run_i35_web_reject", &workspace);
 
-        let app_state =
-            rupu_cp::state::AppState::new(home.clone(), rupu_config::PricingConfig::default());
-        app_state
-            .run_store
-            .create(rec.clone(), I35_WORKFLOW_NONEMPTY_CHAIN)
-            .unwrap();
+            let app_state =
+                rupu_cp::state::AppState::new(home.clone(), rupu_config::PricingConfig::default());
+            app_state
+                .run_store
+                .create(rec.clone(), I35_WORKFLOW_NONEMPTY_CHAIN)
+                .unwrap();
 
-        let app = rupu_cp::server::router(app_state.clone(), None);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            let app = rupu_cp::server::router(app_state.clone(), None);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let client = rupu_netflow::http::client_with(
+                rupu_netflow::FlowCtx::system(rupu_netflow::Origin::Cp),
+                reqwest::Client::builder(),
+                Arc::new(rupu_netflow::NullSink),
+            )
+            .expect("test client build");
+            let resp = client
+                .post(format!("http://{addr}/api/runs/{}/reject", rec.id))
+                .json(&serde_json::json!({ "reason": "not today" }))
+                .send()
+                .await
+                .expect("reject request should succeed");
+            assert!(
+                resp.status().is_success(),
+                "POST /api/runs/:id/reject returned {}",
+                resp.status()
+            );
+
+            // Immediately after the web reject: the run is terminally
+            // Rejected, the cleanup-pending marker IS set, but the chain has
+            // NOT run yet (no marker file, no gate StepResult) — the web
+            // handler itself must not run a workflow runtime.
+            let after_reject = app_state.run_store.load(&rec.id).unwrap();
+            assert_eq!(after_reject.status, RunStatus::Rejected);
+            assert!(
+                after_reject.reject_cleanup_pending.is_some(),
+                "web reject must leave the on_reject cleanup-pending marker for the sweep"
+            );
+            assert!(
+                !workspace.join("reject_cleanup_marker.txt").exists(),
+                "the web reject handler itself must not run the on_reject chain synchronously"
+            );
+
+            // Run the deferred worker for the marker above.
+            let hosts = rupu_workspace::HostStore {
+                root: home.join("hosts"),
+            };
+            let exe = std::env::current_exe().unwrap();
+            std::env::set_var("RUPU_HOME", &home);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", I35_WRITE_SCRIPT);
+            run_gate_sweep(
+                Arc::clone(&app_state.run_store),
+                hosts,
+                exe,
+                "test-worker".into(),
+                home.clone(),
+            )
+            .await;
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            assert!(
+                workspace.join("reject_cleanup_marker.txt").exists(),
+                "the sweep must have run the on_reject chain for real"
+            );
+            let after_sweep = app_state.run_store.load(&rec.id).unwrap();
+            assert!(
+                after_sweep.reject_cleanup_pending.is_none(),
+                "the sweep must clear the marker once cleanup succeeds"
+            );
+            let step_results = app_state.run_store.read_step_results(&rec.id).unwrap();
+            let gate_record = step_results
+                .iter()
+                .find(|r| r.step_id == "gate")
+                .expect("the gate's rejected decision must be recorded");
+            let gate_output: serde_json::Value = serde_json::from_str(&gate_record.output).unwrap();
+            assert_eq!(gate_output["decision"], "rejected");
         });
-
-        let client = rupu_netflow::http::client_with(
-            rupu_netflow::FlowCtx::system(rupu_netflow::Origin::Cp),
-            reqwest::Client::builder(),
-            Arc::new(rupu_netflow::NullSink),
-        )
-        .expect("test client build");
-        let resp = client
-            .post(format!("http://{addr}/api/runs/{}/reject", rec.id))
-            .json(&serde_json::json!({ "reason": "not today" }))
-            .send()
-            .await
-            .expect("reject request should succeed");
-        assert!(
-            resp.status().is_success(),
-            "POST /api/runs/:id/reject returned {}",
-            resp.status()
-        );
-
-        // Immediately after the web reject: the run is terminally
-        // Rejected, the cleanup-pending marker IS set, but the chain has
-        // NOT run yet (no marker file, no gate StepResult) — the web
-        // handler itself must not run a workflow runtime.
-        let after_reject = app_state.run_store.load(&rec.id).unwrap();
-        assert_eq!(after_reject.status, RunStatus::Rejected);
-        assert!(
-            after_reject.reject_cleanup_pending.is_some(),
-            "web reject must leave the on_reject cleanup-pending marker for the sweep"
-        );
-        assert!(
-            !workspace.join("reject_cleanup_marker.txt").exists(),
-            "the web reject handler itself must not run the on_reject chain synchronously"
-        );
-
-        // Run the deferred worker for the marker above.
-        let hosts = rupu_workspace::HostStore {
-            root: home.join("hosts"),
-        };
-        let exe = std::env::current_exe().unwrap();
-        std::env::set_var("RUPU_HOME", &home);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", I35_WRITE_SCRIPT);
-        run_gate_sweep(
-            Arc::clone(&app_state.run_store),
-            hosts,
-            exe,
-            "test-worker".into(),
-            home.clone(),
-        )
-        .await;
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        assert!(
-            workspace.join("reject_cleanup_marker.txt").exists(),
-            "the sweep must have run the on_reject chain for real"
-        );
-        let after_sweep = app_state.run_store.load(&rec.id).unwrap();
-        assert!(
-            after_sweep.reject_cleanup_pending.is_none(),
-            "the sweep must clear the marker once cleanup succeeds"
-        );
-        let step_results = app_state.run_store.read_step_results(&rec.id).unwrap();
-        let gate_record = step_results
-            .iter()
-            .find(|r| r.step_id == "gate")
-            .expect("the gate's rejected decision must be recorded");
-        let gate_output: serde_json::Value = serde_json::from_str(&gate_record.output).unwrap();
-        assert_eq!(gate_output["decision"], "rejected");
     }
 
     /// Test 2: `RunStore::cancel` on an `AwaitingApproval` run — the path
@@ -4993,67 +4995,69 @@ mod tests {
     /// `cancel` rejects internally (`RunStore::reject`), which is the same
     /// `reject_gate` explicit-reject branch the web reject handler above
     /// goes through, so the marker + sweep mechanism covers it "for free".
-    #[tokio::test(flavor = "multi_thread")]
-    async fn cancel_on_awaiting_approval_run_leaves_marker_sweep_runs_cleanup() {
-        let _guard = crate::test_support::ENV_LOCK.lock().await;
-        crate::test_support::ensure_crypto_provider();
+    #[test]
+    fn cancel_on_awaiting_approval_run_leaves_marker_sweep_runs_cleanup() {
+        crate::test_support::on_main_sized_stack(|| async {
+            let _guard = crate::test_support::ENV_LOCK.lock().await;
+            crate::test_support::ensure_crypto_provider();
 
-        let (_tmp, home, workspace) = i35_fixture();
-        let store = Arc::new(rupu_orchestrator::RunStore::new(home.join("runs")));
-        let rec = i35_awaiting_record("run_i35_cancel", &workspace);
-        store
-            .create(rec.clone(), I35_WORKFLOW_NONEMPTY_CHAIN)
-            .unwrap();
+            let (_tmp, home, workspace) = i35_fixture();
+            let store = Arc::new(rupu_orchestrator::RunStore::new(home.join("runs")));
+            let rec = i35_awaiting_record("run_i35_cancel", &workspace);
+            store
+                .create(rec.clone(), I35_WORKFLOW_NONEMPTY_CHAIN)
+                .unwrap();
 
-        let outcome = store
-            .cancel(
-                &rec.id,
-                "operator",
-                "cancelled by operator",
-                chrono::Utc::now(),
-            )
-            .expect("cancel of an AwaitingApproval run should succeed");
-        assert!(matches!(
-            outcome,
-            rupu_orchestrator::runs::CancelOutcome::RejectedAwaitingApproval
-        ));
+            let outcome = store
+                .cancel(
+                    &rec.id,
+                    "operator",
+                    "cancelled by operator",
+                    chrono::Utc::now(),
+                )
+                .expect("cancel of an AwaitingApproval run should succeed");
+            assert!(matches!(
+                outcome,
+                rupu_orchestrator::runs::CancelOutcome::RejectedAwaitingApproval
+            ));
 
-        let after_cancel = store.load(&rec.id).unwrap();
-        assert_eq!(after_cancel.status, RunStatus::Rejected);
-        assert!(
+            let after_cancel = store.load(&rec.id).unwrap();
+            assert_eq!(after_cancel.status, RunStatus::Rejected);
+            assert!(
             after_cancel.reject_cleanup_pending.is_some(),
             "cancelling a paused run must leave the on_reject cleanup-pending marker for the sweep"
         );
-        assert!(!workspace.join("reject_cleanup_marker.txt").exists());
+            assert!(!workspace.join("reject_cleanup_marker.txt").exists());
 
-        let hosts = rupu_workspace::HostStore {
-            root: home.join("hosts"),
-        };
-        let exe = std::env::current_exe().unwrap();
-        std::env::set_var("RUPU_HOME", &home);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", I35_WRITE_SCRIPT);
-        run_gate_sweep(
-            Arc::clone(&store),
-            hosts,
-            exe,
-            "test-worker".into(),
-            home.clone(),
-        )
-        .await;
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            let hosts = rupu_workspace::HostStore {
+                root: home.join("hosts"),
+            };
+            let exe = std::env::current_exe().unwrap();
+            std::env::set_var("RUPU_HOME", &home);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", I35_WRITE_SCRIPT);
+            run_gate_sweep(
+                Arc::clone(&store),
+                hosts,
+                exe,
+                "test-worker".into(),
+                home.clone(),
+            )
+            .await;
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        assert!(
-            workspace.join("reject_cleanup_marker.txt").exists(),
-            "the sweep must have run the cancelled run's on_reject chain for real"
-        );
-        assert!(store
-            .load(&rec.id)
-            .unwrap()
-            .reject_cleanup_pending
-            .is_none());
-        let step_results = store.read_step_results(&rec.id).unwrap();
-        assert!(step_results.iter().any(|r| r.step_id == "gate"));
+            assert!(
+                workspace.join("reject_cleanup_marker.txt").exists(),
+                "the sweep must have run the cancelled run's on_reject chain for real"
+            );
+            assert!(store
+                .load(&rec.id)
+                .unwrap()
+                .reject_cleanup_pending
+                .is_none());
+            let step_results = store.read_step_results(&rec.id).unwrap();
+            assert!(step_results.iter().any(|r| r.step_id == "gate"));
+        });
     }
 
     /// Test 3: a rejected run with an EMPTY `on_reject` chain must not
@@ -5062,80 +5066,82 @@ mod tests {
     /// on its very first tick. A second tick must be a silent no-op: no
     /// error, and — the concrete, checkable proof nothing re-ran — the
     /// gate's `StepResult` is not duplicated in `step_results.jsonl`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn empty_on_reject_chain_clears_marker_and_does_not_reprocess_on_next_tick() {
-        let _guard = crate::test_support::ENV_LOCK.lock().await;
-        crate::test_support::ensure_crypto_provider();
+    #[test]
+    fn empty_on_reject_chain_clears_marker_and_does_not_reprocess_on_next_tick() {
+        crate::test_support::on_main_sized_stack(|| async {
+            let _guard = crate::test_support::ENV_LOCK.lock().await;
+            crate::test_support::ensure_crypto_provider();
 
-        let (_tmp, home, workspace) = i35_fixture();
-        let store = Arc::new(rupu_orchestrator::RunStore::new(home.join("runs")));
-        let rec = i35_awaiting_record("run_i35_empty_chain", &workspace);
-        store.create(rec.clone(), I35_WORKFLOW_EMPTY_CHAIN).unwrap();
+            let (_tmp, home, workspace) = i35_fixture();
+            let store = Arc::new(rupu_orchestrator::RunStore::new(home.join("runs")));
+            let rec = i35_awaiting_record("run_i35_empty_chain", &workspace);
+            store.create(rec.clone(), I35_WORKFLOW_EMPTY_CHAIN).unwrap();
 
-        store
-            .reject_gate(&rec.id, "web", "not needed", chrono::Utc::now(), None)
-            .expect("reject should succeed");
-        assert!(store
-            .load(&rec.id)
-            .unwrap()
-            .reject_cleanup_pending
-            .is_some());
+            store
+                .reject_gate(&rec.id, "web", "not needed", chrono::Utc::now(), None)
+                .expect("reject should succeed");
+            assert!(store
+                .load(&rec.id)
+                .unwrap()
+                .reject_cleanup_pending
+                .is_some());
 
-        let hosts = rupu_workspace::HostStore {
-            root: home.join("hosts"),
-        };
-        let exe = std::env::current_exe().unwrap();
-        std::env::set_var("RUPU_HOME", &home);
+            let hosts = rupu_workspace::HostStore {
+                root: home.join("hosts"),
+            };
+            let exe = std::env::current_exe().unwrap();
+            std::env::set_var("RUPU_HOME", &home);
 
-        // Tick 1: clears the marker and records the gate's decision even
-        // though the chain has zero steps.
-        run_gate_sweep(
-            Arc::clone(&store),
-            hosts.clone(),
-            exe.clone(),
-            "test-worker".into(),
-            home.clone(),
-        )
-        .await;
-        let after_first = store.load(&rec.id).unwrap();
-        assert!(
-            after_first.reject_cleanup_pending.is_none(),
-            "an empty on_reject chain must still clear the marker on the first tick"
-        );
-        let after_first_results = store.read_step_results(&rec.id).unwrap();
-        let gate_rows = after_first_results
-            .iter()
-            .filter(|r| r.step_id == "gate")
-            .count();
-        assert_eq!(
-            gate_rows, 1,
-            "the gate's decision must be recorded exactly once"
-        );
+            // Tick 1: clears the marker and records the gate's decision even
+            // though the chain has zero steps.
+            run_gate_sweep(
+                Arc::clone(&store),
+                hosts.clone(),
+                exe.clone(),
+                "test-worker".into(),
+                home.clone(),
+            )
+            .await;
+            let after_first = store.load(&rec.id).unwrap();
+            assert!(
+                after_first.reject_cleanup_pending.is_none(),
+                "an empty on_reject chain must still clear the marker on the first tick"
+            );
+            let after_first_results = store.read_step_results(&rec.id).unwrap();
+            let gate_rows = after_first_results
+                .iter()
+                .filter(|r| r.step_id == "gate")
+                .count();
+            assert_eq!(
+                gate_rows, 1,
+                "the gate's decision must be recorded exactly once"
+            );
 
-        // Tick 2: the marker is gone, so this must be a silent no-op — no
-        // second "gate" row appended (the pre-fix-shaped failure mode this
-        // guards against: a marker that keeps matching and re-running the
-        // chain every tick because the sweep matched on `status ==
-        // Rejected` instead of the marker).
-        run_gate_sweep(
-            Arc::clone(&store),
-            hosts,
-            exe,
-            "test-worker".into(),
-            home.clone(),
-        )
-        .await;
-        std::env::remove_var("RUPU_HOME");
+            // Tick 2: the marker is gone, so this must be a silent no-op — no
+            // second "gate" row appended (the pre-fix-shaped failure mode this
+            // guards against: a marker that keeps matching and re-running the
+            // chain every tick because the sweep matched on `status ==
+            // Rejected` instead of the marker).
+            run_gate_sweep(
+                Arc::clone(&store),
+                hosts,
+                exe,
+                "test-worker".into(),
+                home.clone(),
+            )
+            .await;
+            std::env::remove_var("RUPU_HOME");
 
-        let after_second_results = store.read_step_results(&rec.id).unwrap();
-        let gate_rows_after_second = after_second_results
-            .iter()
-            .filter(|r| r.step_id == "gate")
-            .count();
-        assert_eq!(
-            gate_rows_after_second, 1,
-            "a second sweep tick must not reprocess an already-cleared marker"
-        );
+            let after_second_results = store.read_step_results(&rec.id).unwrap();
+            let gate_rows_after_second = after_second_results
+                .iter()
+                .filter(|r| r.step_id == "gate")
+                .count();
+            assert_eq!(
+                gate_rows_after_second, 1,
+                "a second sweep tick must not reprocess an already-cleared marker"
+            );
+        });
     }
 
     /// A sole gate whose `on_timeout: reject` chain runs the `writer` agent
@@ -5169,94 +5175,96 @@ mod tests {
     /// `rejected` row, the marker cleared — and the tick after that runs
     /// nothing. Before, nothing re-detected the gate: the chain was lost
     /// for good, with only a warn line to show for it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_timed_out_reject_whose_chain_could_not_be_built_runs_it_once_the_config_parses() {
-        let _guard = crate::test_support::ENV_LOCK.lock().await;
-        crate::test_support::ensure_crypto_provider();
+    #[test]
+    fn a_timed_out_reject_whose_chain_could_not_be_built_runs_it_once_the_config_parses() {
+        crate::test_support::on_main_sized_stack(|| async {
+            let _guard = crate::test_support::ENV_LOCK.lock().await;
+            crate::test_support::ensure_crypto_provider();
 
-        let (_tmp, home, workspace) = i35_fixture();
-        let store = Arc::new(rupu_orchestrator::RunStore::new(home.join("runs")));
-        let now = chrono::Utc::now();
-        let mut rec = i35_awaiting_record("run_i35_timeout_retry", &workspace);
-        rec.awaiting[0].since = now - chrono::Duration::seconds(120);
-        rec.awaiting[0].expires_at = Some(now - chrono::Duration::seconds(30));
-        rec.sync_awaiting_compat();
-        store
-            .create(rec.clone(), I35_WORKFLOW_TIMEOUT_REJECT_CHAIN)
-            .unwrap();
-        std::fs::write(home.join("config.toml"), "this = is not [toml\n").unwrap();
-        let hosts = rupu_workspace::HostStore {
-            root: home.join("hosts"),
-        };
-        let exe = std::env::current_exe().unwrap();
-        std::env::set_var("RUPU_HOME", &home);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", I35_WRITE_SCRIPT);
-
-        // Tick 1: the config does not parse, so the chain cannot be set up.
-        run_gate_sweep(
-            Arc::clone(&store),
-            hosts.clone(),
-            exe.clone(),
-            "test-worker".into(),
-            home.clone(),
-        )
-        .await;
-        let after_first = store.load(&rec.id).unwrap();
-        assert_eq!(after_first.status, RunStatus::Rejected);
-        assert_eq!(
-            rejected_and_cleanup_rows(&store, &rec.id),
-            (1, 0),
-            "the gate's rejected row is recorded; its chain is not run"
-        );
-        let marker = after_first
-            .reject_cleanup_pending
-            .clone()
-            .expect("the chain is left to a later tick");
-        assert_eq!(marker.step_id, "gate");
-        assert_eq!(marker.via, "timeout");
-        assert_eq!(marker.approver, None);
-        assert!(!workspace.join("reject_cleanup_marker.txt").exists());
-
-        // The config is fixed: tick 2 runs the chain, once.
-        std::fs::remove_file(home.join("config.toml")).unwrap();
-        run_gate_sweep(
-            Arc::clone(&store),
-            hosts.clone(),
-            exe.clone(),
-            "test-worker".into(),
-            home.clone(),
-        )
-        .await;
-        assert!(
-            workspace.join("reject_cleanup_marker.txt").exists(),
-            "the chain ran for real once the config parsed"
-        );
-        assert_eq!(
-            rejected_and_cleanup_rows(&store, &rec.id),
-            (1, 1),
-            "the chain ran once, and the rejected row was not written a second time"
-        );
-        assert!(
+            let (_tmp, home, workspace) = i35_fixture();
+            let store = Arc::new(rupu_orchestrator::RunStore::new(home.join("runs")));
+            let now = chrono::Utc::now();
+            let mut rec = i35_awaiting_record("run_i35_timeout_retry", &workspace);
+            rec.awaiting[0].since = now - chrono::Duration::seconds(120);
+            rec.awaiting[0].expires_at = Some(now - chrono::Duration::seconds(30));
+            rec.sync_awaiting_compat();
             store
-                .load(&rec.id)
-                .unwrap()
-                .reject_cleanup_pending
-                .is_none(),
-            "the marker is consumed by the retry"
-        );
+                .create(rec.clone(), I35_WORKFLOW_TIMEOUT_REJECT_CHAIN)
+                .unwrap();
+            std::fs::write(home.join("config.toml"), "this = is not [toml\n").unwrap();
+            let hosts = rupu_workspace::HostStore {
+                root: home.join("hosts"),
+            };
+            let exe = std::env::current_exe().unwrap();
+            std::env::set_var("RUPU_HOME", &home);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", I35_WRITE_SCRIPT);
 
-        // Tick 3: nothing is left to retry.
-        run_gate_sweep(
-            Arc::clone(&store),
-            hosts,
-            exe,
-            "test-worker".into(),
-            home.clone(),
-        )
-        .await;
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-        assert_eq!(rejected_and_cleanup_rows(&store, &rec.id), (1, 1));
+            // Tick 1: the config does not parse, so the chain cannot be set up.
+            run_gate_sweep(
+                Arc::clone(&store),
+                hosts.clone(),
+                exe.clone(),
+                "test-worker".into(),
+                home.clone(),
+            )
+            .await;
+            let after_first = store.load(&rec.id).unwrap();
+            assert_eq!(after_first.status, RunStatus::Rejected);
+            assert_eq!(
+                rejected_and_cleanup_rows(&store, &rec.id),
+                (1, 0),
+                "the gate's rejected row is recorded; its chain is not run"
+            );
+            let marker = after_first
+                .reject_cleanup_pending
+                .clone()
+                .expect("the chain is left to a later tick");
+            assert_eq!(marker.step_id, "gate");
+            assert_eq!(marker.via, "timeout");
+            assert_eq!(marker.approver, None);
+            assert!(!workspace.join("reject_cleanup_marker.txt").exists());
+
+            // The config is fixed: tick 2 runs the chain, once.
+            std::fs::remove_file(home.join("config.toml")).unwrap();
+            run_gate_sweep(
+                Arc::clone(&store),
+                hosts.clone(),
+                exe.clone(),
+                "test-worker".into(),
+                home.clone(),
+            )
+            .await;
+            assert!(
+                workspace.join("reject_cleanup_marker.txt").exists(),
+                "the chain ran for real once the config parsed"
+            );
+            assert_eq!(
+                rejected_and_cleanup_rows(&store, &rec.id),
+                (1, 1),
+                "the chain ran once, and the rejected row was not written a second time"
+            );
+            assert!(
+                store
+                    .load(&rec.id)
+                    .unwrap()
+                    .reject_cleanup_pending
+                    .is_none(),
+                "the marker is consumed by the retry"
+            );
+
+            // Tick 3: nothing is left to retry.
+            run_gate_sweep(
+                Arc::clone(&store),
+                hosts,
+                exe,
+                "test-worker".into(),
+                home.clone(),
+            )
+            .await;
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+            assert_eq!(rejected_and_cleanup_rows(&store, &rec.id), (1, 1));
+        });
     }
 
     // ── Task 9: automatic ASN table refresh on the sweep tick ──

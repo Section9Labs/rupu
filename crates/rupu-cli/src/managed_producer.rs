@@ -35,6 +35,10 @@ impl AdmittedProducer {
     /// A bounded provider operation can be dropped at an await boundary. This
     /// is deliberately separate from producer loops whose work has detached
     /// descendants: cancellation never fabricates those descendants' endings.
+    /// (Production bounded work goes through
+    /// `rupu_runtime::managed_operation::run_bounded`; the tests below keep
+    /// this producer-level contract pinned.)
+    #[cfg(test)]
     pub(crate) fn run_cancellable<T>(
         self,
         work: impl Future<Output = anyhow::Result<T>>,
@@ -108,14 +112,6 @@ pub(crate) fn run<'a, T: 'a>(
 ) -> impl Future<Output = anyhow::Result<T>> + 'a {
     let work = Box::pin(work);
     async move { AdmittedProducer::begin(kind)?.run(work).await }
-}
-
-pub(crate) fn run_cancellable<'a, T: 'a>(
-    kind: &'a str,
-    work: impl Future<Output = anyhow::Result<T>> + 'a,
-) -> impl Future<Output = anyhow::Result<T>> + 'a {
-    let work = Box::pin(work);
-    async move { AdmittedProducer::begin(kind)?.run_cancellable(work).await }
 }
 
 #[cfg(all(test, unix))]

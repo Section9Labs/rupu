@@ -133,7 +133,7 @@ async fn workflow_list_shows_global_and_project() {
     std::env::set_var("RUPU_HOME", global.path());
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec!["rupu".into(), "workflow".into(), "list".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "workflow".into(), "list".into()]).await;
 
     // Reset cwd to a stable path before the project tempdir is dropped.
     std::env::set_current_dir(tmp.path()).unwrap();
@@ -161,7 +161,7 @@ async fn workflow_show_prints_yaml_body() {
     std::env::set_var("RUPU_HOME", global.path());
     std::env::set_current_dir(tmp.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "show".into(),
@@ -270,7 +270,7 @@ async fn workflow_show_missing_exits_nonzero() {
     std::env::set_var("RUPU_HOME", tmp.path());
     std::env::set_current_dir(tmp.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "show".into(),
@@ -341,7 +341,7 @@ async fn workflow_run_reports_a_cancel_that_lands_while_the_run_finishes() {
         }
     });
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -395,7 +395,7 @@ async fn workflow_run_executes_one_step_via_mock() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -510,7 +510,7 @@ async fn run_scoped_workflow(
         .map(|s| s.to_string())
         .collect();
     argv.extend(extra.iter().map(|s| s.to_string()));
-    let exit = rupu_cli::run(argv).await;
+    let exit = crate::rupu(argv).await;
 
     std::env::set_current_dir(tmp.path()).unwrap();
     std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
@@ -724,7 +724,7 @@ async fn workflow_show_run_supports_pretty_and_json_output() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -804,7 +804,7 @@ async fn workflow_show_run_full_renders_fanout_timeline() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -874,7 +874,7 @@ async fn workflow_run_auto_tracks_current_checkout() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -957,7 +957,7 @@ async fn workflow_run_names_dispatched_sub_agent_from_the_run_namer() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", DISPATCH_WORKFLOW_MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),

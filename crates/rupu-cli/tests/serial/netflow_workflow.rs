@@ -91,7 +91,7 @@ async fn a_workflow_agent_step_records_flows_to_its_own_ledger() {
 
     let run_id = "run-netflow-workflow-fixed-id";
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),

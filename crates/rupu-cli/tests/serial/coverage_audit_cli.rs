@@ -74,7 +74,7 @@ async fn coverage_audit_cli_runs_on_populated_target() {
     // workspace discovery resolves `.rupu/coverage/tgt/`.
     let prev = std::env::current_dir().unwrap();
     std::env::set_current_dir(tmp.path()).unwrap();
-    let code = rupu_cli::run(vec![
+    let code = crate::rupu(vec![
         "rupu".into(),
         "coverage".into(),
         "audit".into(),

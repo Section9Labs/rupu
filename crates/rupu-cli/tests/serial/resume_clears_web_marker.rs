@@ -94,7 +94,7 @@ fn lines(path: &std::path::Path) -> usize {
 async fn rupu(args: &[&str]) {
     let mut argv = vec!["rupu".to_string()];
     argv.extend(args.iter().map(|a| a.to_string()));
-    let _exit = rupu_cli::run(argv).await;
+    let _exit = crate::rupu(argv).await;
 }
 
 /// The web's `POST /api/runs/:id/resume` on the paused run (the CP calls

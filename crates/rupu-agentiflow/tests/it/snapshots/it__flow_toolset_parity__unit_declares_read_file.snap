@@ -66,6 +66,9 @@ expression: "unit_toolset(\"tools: [read_file]\\n\").await"
     properties:
       body:
         type: string
+      reply_to:
+        description: Optional Message ID on an incoming direct message. Respond only to its original sender.
+        type: string
       to:
         description: "Recipient: a participant, role:<agent>, step:<id>, parent, lead, operator or broadcast"
         type: string

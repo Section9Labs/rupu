@@ -351,6 +351,10 @@ fn audit_bounds_duplicated_path_bytes_before_joining() {
 }
 
 #[tokio::test]
+// `setup`'s guard serializes this test with the module's other tests for its
+// whole body, awaits included; each `#[tokio::test]` has its own
+// current-thread runtime, so nothing else in it can wait on the lock.
+#[allow(clippy::await_holding_lock)]
 async fn observation_route_requires_local_registered_owner_and_valid_bounds() {
     use tower::ServiceExt as _;
     let (_dir, owner, _guard) = setup(3);

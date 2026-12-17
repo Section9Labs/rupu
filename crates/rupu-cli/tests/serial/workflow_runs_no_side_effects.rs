@@ -124,7 +124,7 @@ async fn park_and_force_overdue(
     let restore_cwd = std::env::current_dir().unwrap();
     std::env::set_current_dir(project).unwrap();
 
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),

@@ -170,6 +170,7 @@ impl Cache {
 
     /// This validates the cache binding, not producer coverage or arbitrary
     /// filesystem writers. The caller must hold its fenced admission guard.
+    #[cfg(test)]
     pub(crate) fn receipt_is_current(
         &self,
         context: &Context,
@@ -641,10 +642,7 @@ impl Scan {
             match context.snapshot(1) {
                 Ok(current)
                     if Key::new(context, &current, self.key.invalidation) == self.key
-                        && current.total_unresolved == 0 =>
-                {
-                    ()
-                }
+                        && current.total_unresolved == 0 => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                 _ => self.invalidate(),
             }
