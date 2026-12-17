@@ -1200,7 +1200,7 @@ impl RunAssembler {
                     .await
                 }
             };
-        let recovery = recovery_opts(
+        let mut recovery = recovery_opts(
             &cfg.recovery,
             agent.fallbacks.as_deref(),
             self.ctx.resolver.clone(),
@@ -1214,6 +1214,13 @@ impl RunAssembler {
                 origin_provider: provider_name.clone(),
             },
         );
+        // `[compaction]` bounds the run's summariser requests. The model's
+        // long-context price boundary, when the price table knows one, is
+        // `price_tier_boundary`; none is known here.
+        recovery.compaction = rupu_agent::CompactionCaps {
+            summary_input_max_tokens: cfg.compaction.summary_input_cap(),
+            price_tier_boundary: None,
+        };
 
         // Who launched this run: an in-process parent, or one across a
         // process boundary (`--launch-*`, D18).

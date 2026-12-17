@@ -57,11 +57,11 @@ pub use operator_skills::operator_turn;
 pub use permission::{resolve_mode, PermissionPrompt};
 pub use recovery::{Hop, HopBuilder, RecoveryOpts};
 pub use runner::{
-    compact_messages, record_unstarted_run, run_agent, run_agent_full, run_agent_with_limits,
-    AgentPins, AgentRunOpts, CompactionError, CompactionOutcome, Hooks, LoadedSkill, MockProvider,
-    OnStreamEventCallback, OnToolCallCallback, OnUsageCallback, OperatorLoad, RunConcerns,
-    RunError, RunExit, RunResult, ScriptedTurn, StreamOpts, UnstartedRun, UsageKind, UsageTurn,
-    UserTurn,
+    compact_messages, compact_messages_tracked, record_unstarted_run, run_agent, run_agent_full,
+    run_agent_with_limits, AgentPins, AgentRunOpts, CompactionBudget, CompactionCaps,
+    CompactionError, CompactionOutcome, Hooks, LoadedSkill, MockProvider, OnStreamEventCallback,
+    OnToolCallCallback, OnUsageCallback, OperatorLoad, RunConcerns, RunError, RunExit, RunResult,
+    ScriptedTurn, StreamOpts, UnstartedRun, UsageKind, UsageTurn, UserTurn,
 };
 pub use rupu_providers::types::StopReason;
 pub use skills_reattach::{reattach_block, Reattach, Reattached};

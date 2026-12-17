@@ -63,8 +63,11 @@ fn load_turn(id: &str, name: &str) -> ScriptedTurn {
     }
 }
 
-/// A `read_file` turn billed at `input` tokens: over 500 it triggers a
-/// compaction (the fixture's threshold).
+/// A `read_file` turn billed at `input` tokens: over 4,000 (the fixture's
+/// threshold) it triggers a compaction right after it answers, before its
+/// own call lands. The two messages compaction keeps verbatim are then the
+/// turn before it, so the tests put a read of the note there: kept whole,
+/// it leaves one summariser request room under the threshold.
 fn read_turn(id: &str, input: u32) -> ScriptedTurn {
     ScriptedTurn::AssistantBlocksWithUsage {
         content: vec![ContentBlock::ToolUse {
@@ -102,15 +105,22 @@ fn dense(role: Role, label: &str) -> Message {
     }
 }
 
-/// A run over `skills` in `ws` whose compaction threshold is 500 tokens of a
-/// 1,000-token input limit, so the re-attach cap is 1,000 characters.
+/// A run over `skills` in `ws` whose compaction threshold is 4,000 tokens of
+/// an 8,000-token input limit, so the re-attach cap is 8,000 characters. Its
+/// `read_file` reads a 4,000-character note, so the two messages compaction
+/// keeps verbatim are a real share of the history and one summariser
+/// request fits under the threshold.
 fn opts(
     provider: MockProvider,
     ws: &Path,
     transcript: PathBuf,
     skills: Arc<rupu_skills::ResolvedSkills>,
 ) -> AgentRunOpts {
-    std::fs::write(ws.join("notes.txt"), "invented notes\n").unwrap();
+    std::fs::write(
+        ws.join("notes.txt"),
+        format!("invented notes {}\n", "n".repeat(4_000)),
+    )
+    .unwrap();
     let mut tc = ToolContext::in_workspace(ws);
     tc.identity = Arc::new(rupu_tools::RunIdentity {
         agent: "reader".into(),
@@ -133,7 +143,7 @@ fn opts(
             system_prompt: "You read notes.".into(),
             prompt,
             provider: Box::new(provider),
-            limits: ModelLimits::unknown().with_input(1000).with_percent(50),
+            limits: ModelLimits::unknown().with_input(8_000).with_percent(50),
             recovery: Default::default(),
             permission: rupu_tools::PermissionPolicy::bypass(),
             grant: Default::default(),
@@ -216,10 +226,11 @@ async fn a_loaded_skill_survives_two_compactions_once() {
     let transcript = ws.path().join("run.jsonl");
     let provider = MockProvider::new(vec![
         load_turn("c1", "pdf"),
-        read_turn("c2", 900),
+        read_turn("c2", 10),
+        read_turn("c3", 4_200),
         summary_turn(),
-        read_turn("c3", 10),
-        read_turn("c4", 900),
+        read_turn("c4", 10),
+        read_turn("c5", 4_200),
         summary_turn(),
         done_turn(),
     ]);
@@ -269,7 +280,8 @@ async fn reattach_reads_the_current_version_and_lists_a_missing_skill() {
     let provider = MockProvider::new(vec![
         load_turn("c1", "pdf"),
         load_turn("c2", "gone"),
-        read_turn("c3", 900),
+        read_turn("c3", 10),
+        read_turn("c4", 4_200),
         summary_turn(),
         done_turn(),
     ]);
@@ -277,7 +289,7 @@ async fn reattach_reads_the_current_version_and_lists_a_missing_skill() {
     // The turn that triggers the compaction reports its usage first: edit
     // one skill and delete the other between their loads and the re-attach.
     o.hooks.on_usage = Some(Arc::new(move |u: &rupu_agent::UsageTurn| {
-        if u.input_tokens == 900 {
+        if u.input_tokens == 4_200 {
             std::fs::write(
                 pdf.join("SKILL.md"),
                 "---\nname: pdf\ndescription: d.\n---\nNEW STEPS\n",
@@ -321,13 +333,13 @@ async fn reattach_reads_the_current_version_and_lists_a_missing_skill() {
 async fn the_cap_omits_older_skills() {
     let global = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
-    install(global.path(), "older", &"A".repeat(700));
-    install(global.path(), "newer", &"B".repeat(700));
+    install(global.path(), "older", &"A".repeat(5_000));
+    install(global.path(), "newer", &"B".repeat(5_000));
     let transcript = ws.path().join("run.jsonl");
     let provider = MockProvider::new(vec![
         load_turn("c1", "older"),
         load_turn("c2", "newer"),
-        read_turn("c3", 900),
+        read_turn("c3", 4_200),
         summary_turn(),
         done_turn(),
     ]);
@@ -342,8 +354,8 @@ async fn the_cap_omits_older_skills() {
     let evs = events(&transcript);
     let firsts = compacted_first_messages(&evs);
     assert_eq!(firsts.len(), 1, "{:?}", timeline(&evs));
-    assert!(firsts[0].contains(&"B".repeat(700)), "{}", firsts[0]);
-    assert!(!firsts[0].contains(&"A".repeat(700)), "{}", firsts[0]);
+    assert!(firsts[0].contains(&"B".repeat(5_000)), "{}", firsts[0]);
+    assert!(!firsts[0].contains(&"A".repeat(5_000)), "{}", firsts[0]);
     assert!(
         firsts[0].contains(
             "\nNot re-attached for space (reload with `skills.load` when you need them): older\n"
@@ -420,7 +432,12 @@ async fn a_continued_run_keeps_and_reattaches_its_predecessors_skills() {
     );
 
     let second = ws.path().join("second.jsonl");
-    let provider = MockProvider::new(vec![read_turn("c2", 900), summary_turn(), done_turn()]);
+    let provider = MockProvider::new(vec![
+        read_turn("c2", 10),
+        read_turn("c3", 4_200),
+        summary_turn(),
+        done_turn(),
+    ]);
     let mut o = opts(
         provider,
         ws.path(),
@@ -519,7 +536,7 @@ async fn an_operator_load_is_recorded_and_reattached() {
     let (skills, missing) = rupu_skills::run::resolve_frozen(&catalog(global.path()), &[frozen]);
     assert!(missing.is_empty());
     let transcript = ws.path().join("run.jsonl");
-    let provider = MockProvider::new(vec![read_turn("c1", 900), summary_turn(), done_turn()]);
+    let provider = MockProvider::new(vec![read_turn("c1", 4_200), summary_turn(), done_turn()]);
     let mut o = opts(provider, ws.path(), transcript.clone(), Arc::new(skills));
     let load = operator_load(&pdf);
     o.prompt.operator_loads = vec![load.clone()];
@@ -564,7 +581,7 @@ async fn an_operator_load_replaces_a_carried_entry_of_the_same_name() {
     let ws = tempfile::tempdir().unwrap();
     let pdf = install(global.path(), "pdf", "PDF STEPS");
     let transcript = ws.path().join("run.jsonl");
-    let provider = MockProvider::new(vec![read_turn("c1", 900), summary_turn(), done_turn()]);
+    let provider = MockProvider::new(vec![read_turn("c1", 4_200), summary_turn(), done_turn()]);
     let mut o = opts(
         provider,
         ws.path(),
@@ -853,7 +870,7 @@ async fn a_carried_set_naming_a_skill_twice_seeds_it_once() {
     let ws = tempfile::tempdir().unwrap();
     install(global.path(), "pdf", "PDF STEPS");
     let transcript = ws.path().join("run.jsonl");
-    let provider = MockProvider::new(vec![read_turn("c1", 900), summary_turn(), done_turn()]);
+    let provider = MockProvider::new(vec![read_turn("c1", 4_200), summary_turn(), done_turn()]);
     let mut o = opts(
         provider,
         ws.path(),

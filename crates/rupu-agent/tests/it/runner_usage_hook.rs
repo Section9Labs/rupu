@@ -200,10 +200,10 @@ async fn compaction_call_emits_usage_with_purpose_and_hook_kind() {
     std::fs::write(&target, "invented file contents").unwrap();
     let transcript = tmp.path().join("run.jsonl");
 
-    // Script order: turn 1 (input 900 > the 500-token compaction threshold),
+    // Script order: turn 1 (input 2,100 > the 2,000-token compaction threshold),
     // then the compaction summariser's own `send`, then turn 2.
     let provider = MockProvider::new(vec![
-        read_file_turn(&target, usage(900, 10, 0)),
+        read_file_turn(&target, usage(2_100, 10, 0)),
         final_text_turn_summary(usage(111, 22, 3)),
         final_text_turn(usage(60, 6, 0)),
     ]);
@@ -218,7 +218,7 @@ async fn compaction_call_emits_usage_with_purpose_and_hook_kind() {
         dense_msg(Role::User, "user 0"),
         dense_msg(Role::Assistant, "assistant 1"),
     ];
-    opts.limits = ModelLimits::unknown().with_input(1000).with_percent(50);
+    opts.limits = ModelLimits::unknown().with_input(4_000).with_percent(50);
     opts.hooks.on_usage = Some(Arc::new(move |u: &UsageTurn| {
         seen2.lock().unwrap().push(u.clone());
     }));
@@ -244,14 +244,14 @@ async fn compaction_call_emits_usage_with_purpose_and_hook_kind() {
     assert_eq!(
         transcript_usages(&transcript),
         vec![
-            (900, 10, 0, None),
+            (2_100, 10, 0, None),
             (111, 22, 3, Some("compaction".to_string())),
             (60, 6, 0, None),
         ]
     );
 
     // Compaction tokens do NOT leak into the turn-scoped run totals.
-    assert_eq!(rr.total_tokens_in, 960);
+    assert_eq!(rr.total_tokens_in, 2_160);
     assert_eq!(rr.total_tokens_out, 16);
     assert_eq!(rr.total_tokens_cached, 0);
 }
@@ -290,10 +290,10 @@ async fn cache_write_tokens_reach_the_hook_and_transcript_for_turns_and_compacti
         cache_write_tokens: write,
         ..usage(input, 5, 0)
     };
-    // Turn 1 (900 > the 500-token threshold), the compaction summariser's
+    // Turn 1 (2,100 > the 2,000-token threshold), the compaction summariser's
     // call, then turn 2 — each writing a different number of cache tokens.
     let provider = MockProvider::new(vec![
-        read_file_turn(&target, with_write(900, 30)),
+        read_file_turn(&target, with_write(2_100, 30)),
         final_text_turn_summary(with_write(111, 11)),
         final_text_turn(with_write(60, 0)),
     ]);
@@ -307,7 +307,7 @@ async fn cache_write_tokens_reach_the_hook_and_transcript_for_turns_and_compacti
         dense_msg(Role::User, "user 0"),
         dense_msg(Role::Assistant, "assistant 1"),
     ];
-    opts.limits = ModelLimits::unknown().with_input(1000).with_percent(50);
+    opts.limits = ModelLimits::unknown().with_input(4_000).with_percent(50);
     opts.hooks.on_usage = Some(Arc::new(move |u: &UsageTurn| {
         seen2.lock().unwrap().push(u.clone());
     }));
