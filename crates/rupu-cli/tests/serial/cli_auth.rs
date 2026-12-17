@@ -30,7 +30,7 @@ async fn auth_status_works_with_empty_backend() {
     force_json_backend(&tmp);
     std::env::set_var("RUPU_HOME", tmp.path());
 
-    let exit = rupu_cli::run(vec!["rupu".into(), "auth".into(), "status".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "auth".into(), "status".into()]).await;
     std::env::remove_var("RUPU_HOME");
 
     assert_eq!(
@@ -49,7 +49,7 @@ async fn login_then_status_shows_configured() {
     std::env::set_var("RUPU_HOME", tmp.path());
 
     // login with --key flag
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "login".into(),
@@ -66,7 +66,7 @@ async fn login_then_status_shows_configured() {
     );
 
     // status should still exit 0 (credential is now present)
-    let exit = rupu_cli::run(vec!["rupu".into(), "auth".into(), "status".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "auth".into(), "status".into()]).await;
     assert_eq!(
         format!("{exit:?}"),
         format!("{:?}", std::process::ExitCode::from(0)),
@@ -74,7 +74,7 @@ async fn login_then_status_shows_configured() {
     );
 
     // confirm the credential is retrievable via a logout (which calls forget)
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "logout".into(),
@@ -100,7 +100,7 @@ async fn login_then_logout_round_trip() {
     std::env::set_var("RUPU_HOME", tmp.path());
 
     // First login
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "login".into(),
@@ -117,7 +117,7 @@ async fn login_then_logout_round_trip() {
     );
 
     // Logout
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "logout".into(),
@@ -132,7 +132,7 @@ async fn login_then_logout_round_trip() {
     );
 
     // Login again
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "login".into(),
@@ -249,7 +249,7 @@ async fn login_with_provider_github_succeeds() {
     force_json_backend(&tmp);
     std::env::set_var("RUPU_HOME", tmp.path());
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "login".into(),
@@ -294,7 +294,7 @@ async fn logout_all_clears_a_named_account() {
     force_json_backend(&tmp);
     std::env::set_var("RUPU_HOME", tmp.path());
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "login".into(),
@@ -317,7 +317,7 @@ async fn logout_all_clears_a_named_account() {
         "precondition: expected anthropic-work/api-key present, got: {before}"
     );
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "auth".into(),
         "logout".into(),

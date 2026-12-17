@@ -70,6 +70,40 @@ impl Drop for ProcessStateGuard<'_> {
     }
 }
 
+/// `rupu_cli::run(args)` as the real binary runs it: on a thread with
+/// `main`'s 8 MiB stack and its own multi-thread runtime, the
+/// `#[tokio::main]` the binary gives it. A test thread has 2 MiB, and in a
+/// debug build the CLI's poll frames alone outgrow that (`rupu_cli::run`'s
+/// is ~700 KiB, `cmd::workflow::handle`'s ~600 KiB, and a workflow run adds
+/// `run_workflow` → `run_node` on top), so calling it straight from a test
+/// overflows the stack. Every test here drives the CLI through this. A panic
+/// in the CLI fails the calling test.
+pub async fn rupu(args: Vec<String>) -> std::process::ExitCode {
+    const MAIN_THREAD_STACK: usize = 8 * 1024 * 1024;
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("rupu-cli".into())
+        .stack_size(MAIN_THREAD_STACK)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("the CLI's runtime");
+            let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(rupu_cli::run(args))
+            }));
+            let _ = done.send(exit);
+        })
+        .expect("spawn the CLI's thread");
+    match outcome
+        .await
+        .expect("the CLI's thread ended without a result")
+    {
+        Ok(exit) => exit,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 mod accounts_sso_e2e;
 mod agentiflow_budget;
 mod agentiflow_operate;

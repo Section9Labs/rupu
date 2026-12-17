@@ -5594,6 +5594,7 @@ fn summary_enabled(attach_ui: bool, has_shared_printer: bool) -> bool {
     attach_ui && !has_shared_printer
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_workflow_invocation(
     name: &str,
     workflow: Workflow,

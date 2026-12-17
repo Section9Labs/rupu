@@ -87,16 +87,21 @@ async fn env_allowlist_filters_inherited_env() {
     assert!(!out.stdout.contains("should-not-leak"));
 }
 
-/// The marker naming the launched child a process belongs to reaches every
-/// command a run's `bash` starts, whatever the allowlist: the sweep finds a
-/// crashed child's leftover tool processes by it.
+/// The marker naming the run a process belongs to reaches every command a
+/// run's `bash` starts, whatever the allowlist: the sweep finds a crashed
+/// child's leftover tool processes by it. It is the run's own identity, never
+/// a value inherited from the process environment — a long-lived worker's
+/// would name an earlier run — even when the allowlist names it.
 #[tokio::test]
 async fn the_run_marker_reaches_every_command() {
-    std::env::set_var(rupu_tools::RUN_ID_ENV, "run_marked");
+    std::env::set_var(rupu_tools::RUN_ID_ENV, "run_stale");
+    let mut ctx = ctx_with_timeout(10);
+    ctx.identity_mut().run_id = "run_marked".into();
+    ctx.workspace.bash.env_allowlist = vec![rupu_tools::RUN_ID_ENV.into()];
     let out = BashTool
         .invoke(
             json!({ "command": format!("echo marker=${}", rupu_tools::RUN_ID_ENV) }),
-            &ctx_with_timeout(10),
+            &ctx,
         )
         .await
         .unwrap();

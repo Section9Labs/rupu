@@ -63,6 +63,12 @@ impl Fx {
             dispatchable_agents: None,
             concerns: None,
             limits: rupu_providers::model_limits::ModelLimits::unknown(),
+            // This fixture's own `RUPU_HOME`: the agent runs' ids ("t",
+            // "each0", …) repeat across tests, and the process-wide scratch
+            // home would have concurrent tests claim the same run identity.
+            assembler: Some(rupu_orchestrator::testing::assembler_at(
+                &self.tmp.path().join("home"),
+            )),
             ..Default::default()
         }
         .launch(rupu_orchestrator::StepRequest {

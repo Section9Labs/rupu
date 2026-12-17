@@ -55,7 +55,7 @@ async fn watch_replay_accepts_view_and_renders_output() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),

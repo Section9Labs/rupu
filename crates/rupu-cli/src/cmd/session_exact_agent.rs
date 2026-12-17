@@ -161,7 +161,8 @@ mod tests {
         assert!(legacy.exact_global_agent.is_none());
         assert!(legacy.written_version() < 7);
         let mut encoded = serde_json::to_value(legacy).unwrap();
-        encoded["version"] = serde_json::json!(9);
+        // A record from a newer rupu than this one is refused.
+        encoded["version"] = serde_json::json!(rupu_runtime::sessions::SessionRecord::VERSION + 1);
         assert!(rupu_runtime::sessions::parse_session_record(
             &serde_json::to_vec(&encoded).unwrap()
         )

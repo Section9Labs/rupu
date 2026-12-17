@@ -62,7 +62,7 @@ async fn run_file_loads_workflow_outside_catalog() {
 
     std::env::set_var("RUPU_HOME", &global);
     std::env::set_current_dir(&project).unwrap();
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),

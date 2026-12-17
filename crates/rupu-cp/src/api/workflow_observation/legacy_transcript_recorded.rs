@@ -89,7 +89,7 @@ async fn exact_recorded_legacy_unit_opens_through_public_window() {
         .push(Arc::new(captured));
     let verified = member::initial(&state, &run, &workspace, &selector).unwrap();
     assert_eq!(verified.authority.child_run_id, child);
-    let transcript_before = fingerprint(&[verified.path.clone()]);
+    let transcript_before = fingerprint(std::slice::from_ref(&verified.path));
     let url = format!("/api/runs/{run}/observation/transcript?ws_id={workspace}&action=latest&snapshot={}&section=events&position={position}&record_id={}&expected_child_run_id={child}&limit=100", selector.snapshot, selector.record_id);
     let (status, reply) = request(&state, &url).await;
     assert_eq!(

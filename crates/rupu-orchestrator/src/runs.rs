@@ -1963,8 +1963,17 @@ impl RunStore {
     /// Safety-critical cancellation and resume must never continue unlocked.
     /// Uses the same inode/flock as legacy writers, with no-follow checks and
     /// the same bounded wait. A missing or replaced lock is a refusal.
+    /// A run that doesn't exist is [`RunStoreError::NotFound`], as `load`
+    /// reports it: the lock is taken before the record is read.
+    fn require_run_json_lock(&self, run_id: &str) -> Result<File, RunStoreError> {
+        self.open_run_json_lock(run_id).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => RunStoreError::NotFound(run_id.to_string()),
+            _ => RunStoreError::Io(e),
+        })
+    }
+
     #[cfg(unix)]
-    fn require_run_json_lock(&self, run_id: &str) -> std::io::Result<File> {
+    fn open_run_json_lock(&self, run_id: &str) -> std::io::Result<File> {
         use rustix::fs::{open, openat, statat, AtFlags, Mode, OFlags};
         use std::os::unix::fs::MetadataExt;
         if run_id.is_empty()
@@ -1976,8 +1985,7 @@ impl RunStore {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid run identity",
-            )
-            .into());
+            ));
         }
         let directory = self.root.canonicalize()?.join(run_id);
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -1992,8 +2000,7 @@ impl RunStore {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "invalid run directory",
-                    )
-                    .into())
+                    ))
                 }
             }
         }
@@ -2005,9 +2012,10 @@ impl RunStore {
         )?);
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.len() != 0 {
-            return Err(
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid run lock").into(),
-            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid run lock",
+            ));
         }
         let deadline = std::time::Instant::now() + RUN_JSON_LOCK_WAIT;
         loop {
@@ -2021,12 +2029,11 @@ impl RunStore {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
                             "run mutation is busy; reload before retrying",
-                        )
-                        .into());
+                        ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Err(error) => return Err(std::io::Error::from(error).into()),
+                Err(error) => return Err(std::io::Error::from(error)),
             }
         }
         let named = statat(&root, "run.json.lock", AtFlags::SYMLINK_NOFOLLOW)?;
@@ -2034,20 +2041,18 @@ impl RunStore {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "run lock changed during acquisition",
-            )
-            .into());
+            ));
         }
         Ok(file)
     }
 
     #[cfg(not(unix))]
-    fn require_run_json_lock(&self, run_id: &str) -> std::io::Result<File> {
+    fn open_run_json_lock(&self, run_id: &str) -> std::io::Result<File> {
         self.lock_run_json(run_id).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "run mutation lock unavailable",
             )
-            .into()
         })
     }
 
@@ -3324,9 +3329,10 @@ impl RunStore {
     ) -> Result<ApprovalDecision, ApprovalError> {
         // Under the run lock across load → decide → write: a cancel (reject),
         // approve or resume landing meanwhile is seen, never overwritten.
-        let _lock = self
-            .require_run_json_lock(run_id)
-            .map_err(RunStoreError::from)?;
+        let _lock = self.require_run_json_lock(run_id).map_err(|e| match e {
+            RunStoreError::NotFound(s) => ApprovalError::NotFound(s),
+            other => ApprovalError::Store(other),
+        })?;
         self.approve_gate_locked(run_id, approver, now, gate_id)
     }
 
@@ -3718,9 +3724,10 @@ impl RunStore {
     ) -> Result<ApprovalDecision, ApprovalError> {
         // Under the run lock across load → decide → write: a cancel (reject),
         // approve or resume landing meanwhile is seen, never overwritten.
-        let _lock = self
-            .require_run_json_lock(run_id)
-            .map_err(RunStoreError::from)?;
+        let _lock = self.require_run_json_lock(run_id).map_err(|e| match e {
+            RunStoreError::NotFound(s) => ApprovalError::NotFound(s),
+            other => ApprovalError::Store(other),
+        })?;
         let record = self.load(run_id).map_err(|e| match e {
             RunStoreError::NotFound(s) => ApprovalError::NotFound(s),
             other => ApprovalError::Store(other),

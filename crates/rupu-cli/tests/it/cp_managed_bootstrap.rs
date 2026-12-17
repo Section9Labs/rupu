@@ -131,7 +131,29 @@ fn get(endpoint: &str, path: &str, token: Option<&str>) -> std::io::Result<(u16,
     socket.read_to_string(&mut response)?;
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    Ok((status, head.to_lowercase(), body.to_string()))
+    let head = head.to_lowercase();
+    let body = if head.contains("transfer-encoding: chunked") {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    Ok((status, head, body))
+}
+
+/// The payload of a `Transfer-Encoding: chunked` body (a server may frame
+/// any response that way; this client speaks HTTP/1.1).
+fn dechunk(mut body: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let (size, rest) = body.split_once("\r\n").expect("chunk size line");
+        let size = usize::from_str_radix(size.split(';').next().unwrap().trim(), 16)
+            .expect("hex chunk size");
+        if size == 0 {
+            return out;
+        }
+        out.push_str(&rest[..size]);
+        body = rest[size..].strip_prefix("\r\n").expect("chunk terminator");
+    }
 }
 
 fn json_body(body: &str) -> Value {

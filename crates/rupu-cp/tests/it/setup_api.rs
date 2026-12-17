@@ -174,12 +174,16 @@ async fn a_live_compaction_refuses_every_session_write_and_shows_in_the_detail()
 #[tokio::test]
 async fn a_stale_compaction_marker_refuses_nothing() {
     let s = spawn_setup(true, true).await;
-    // pid 0 is never a live process: the marker is stale and cleared.
-    compacting(&s, 0, None);
+    // A well-formed marker whose process is gone: no process has pid
+    // u32::MAX, and the start stamp doesn't match one anyway. (pid 0 is not
+    // a stale marker but a malformed one, reported `unavailable`.)
+    compacting(&s, u32::MAX, Some(1));
     let (_, v) = http_get(s.addr, &format!("/api/sessions/{LIVE}")).await;
     assert_eq!(v["compacting"], false, "{v}");
     assert_eq!(v["compaction"], Value::Null, "{v}");
-    assert!(!s
+    assert_eq!(v["compaction_observation"]["status"], "stale", "{v}");
+    // A GET only observes: the stale marker is left for a writer to clear.
+    assert!(s
         .global
         .join("sessions")
         .join(LIVE)

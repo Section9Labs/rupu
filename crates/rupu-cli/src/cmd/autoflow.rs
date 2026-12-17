@@ -10985,34 +10985,35 @@ base_url = "{base_url}"
         assert_eq!(matches[1].record.name, "team-b");
     }
 
-    #[tokio::test]
-    async fn tick_discovers_and_executes_tracker_native_jira_source() {
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_discovers_and_executes_tracker_native_jira_source() {
+        crate::test_support::on_main_sized_stack(|| async {
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        let server = MockServer::start_async().await;
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            let server = MockServer::start_async().await;
+            init_git_repo(&project);
 
-        server.mock(|when, then| {
-            when.method(POST)
+            server.mock(|when, then| {
+                when.method(POST)
                 .path("/rest/api/3/search/jql")
                 .header_exists("authorization")
                 .body_contains(
                     "\"project = \\\"ENG\\\" AND statusCategory != Done ORDER BY updated DESC\"",
                 );
-            then.status(200).json_body(serde_json::json!({
-                "issues": [jira_issue_response("ENG-42", "indeterminate", &["bug"])],
-                "nextPageToken": null
-            }));
-        });
+                then.status(200).json_body(serde_json::json!({
+                    "issues": [jira_issue_response("ENG-42", "indeterminate", &["bug"])],
+                    "nextPageToken": null
+                }));
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   source: jira:ENG
@@ -11039,11 +11040,11 @@ steps:
     actions: []
     prompt: "issue={{ issue.ref }} tracker={{ issue.tracker }} state={{ issue.state_name }}"
 "#,
-        );
-        std::fs::write(
-            project.join(".rupu/config.toml"),
-            format!(
-                r#"[autoflow]
+            );
+            std::fs::write(
+                project.join(".rupu/config.toml"),
+                format!(
+                    r#"[autoflow]
 enabled = true
 permission_mode = "bypass"
 strict_templates = true
@@ -11051,74 +11052,75 @@ strict_templates = true
 [scm.jira]
 base_url = "{}"
 "#,
-                server.base_url()
-            ),
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
+                    server.base_url()
+                ),
             )
             .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Jira,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("matt@example.com:api-token"),
-            )
-            .await;
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Jira,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("matt@example.com:api-token"),
+                )
+                .await;
 
-        tick_with_resolver(resolver).await.unwrap();
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
 
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            tick_with_resolver(resolver).await.unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let claim = claim_store
-            .load("jira:127.0.0.1/ENG/issues/42")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.repo_ref, "github:Section9Labs/rupu");
-        assert_eq!(claim.source_ref.as_deref(), Some("jira:ENG"));
-        assert_eq!(claim.issue_display_ref.as_deref(), Some("ENG-42"));
-        assert_eq!(
-            claim.issue_url.as_deref(),
-            Some(format!("{}/browse/ENG-42", server.base_url()).as_str())
-        );
-        assert_eq!(claim.issue_tracker.as_deref(), Some("jira"));
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        assert!(claim.last_run_id.is_some());
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        let history_store = AutoflowHistoryStore::new(paths::autoflow_history_dir(&global));
-        let recent = history_store.list_recent(5).unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].mode, AutoflowCycleMode::Tick);
-        assert_eq!(recent[0].ran_cycles, 1);
-        assert!(recent[0]
-            .events
-            .iter()
-            .any(|event| event.kind == AutoflowCycleEventKind::ClaimAcquired
-                && event.issue_ref.as_deref() == Some("jira:127.0.0.1/ENG/issues/42")));
-        assert!(recent[0]
-            .events
-            .iter()
-            .any(|event| event.kind == AutoflowCycleEventKind::RunLaunched
-                && event.issue_ref.as_deref() == Some("jira:127.0.0.1/ENG/issues/42")));
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let claim = claim_store
+                .load("jira:127.0.0.1/ENG/issues/42")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.repo_ref, "github:Section9Labs/rupu");
+            assert_eq!(claim.source_ref.as_deref(), Some("jira:ENG"));
+            assert_eq!(claim.issue_display_ref.as_deref(), Some("ENG-42"));
+            assert_eq!(
+                claim.issue_url.as_deref(),
+                Some(format!("{}/browse/ENG-42", server.base_url()).as_str())
+            );
+            assert_eq!(claim.issue_tracker.as_deref(), Some("jira"));
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            assert!(claim.last_run_id.is_some());
+
+            let history_store = AutoflowHistoryStore::new(paths::autoflow_history_dir(&global));
+            let recent = history_store.list_recent(5).unwrap();
+            assert_eq!(recent.len(), 1);
+            assert_eq!(recent[0].mode, AutoflowCycleMode::Tick);
+            assert_eq!(recent[0].ran_cycles, 1);
+            assert!(recent[0]
+                .events
+                .iter()
+                .any(|event| event.kind == AutoflowCycleEventKind::ClaimAcquired
+                    && event.issue_ref.as_deref() == Some("jira:127.0.0.1/ENG/issues/42")));
+            assert!(recent[0]
+                .events
+                .iter()
+                .any(|event| event.kind == AutoflowCycleEventKind::RunLaunched
+                    && event.issue_ref.as_deref() == Some("jira:127.0.0.1/ENG/issues/42")));
+        });
     }
 
     #[tokio::test]
@@ -12718,35 +12720,36 @@ steps:
         assert_eq!(claim.last_error.as_deref(), Some("rejected: needs changes"));
     }
 
-    #[tokio::test]
-    async fn tick_preserves_await_human_claims_while_run_is_awaiting_approval() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_preserves_await_human_claims_while_run_is_awaiting_approval() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let issues_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_body);
-        });
+            let server = MockServer::start();
+            let issues_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_body);
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -12773,162 +12776,164 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let run_store = RunStore::new(global.join("runs"));
-        run_store
-            .create(
-                RunRecord {
-                    customer: None,
-                    id: "run_waiting".into(),
-                    workflow_name: "issue-supervisor-dispatch".into(),
-                    status: RunStatus::AwaitingApproval,
-                    inputs: BTreeMap::new(),
-                    event: None,
-                    workspace_id: "ws_1".into(),
-                    workspace_path: project.clone(),
-                    transcript_dir: global.join("transcripts"),
-                    started_at: chrono::Utc::now(),
-                    finished_at: None,
-                    error_message: None,
-                    awaiting: Vec::new(),
-                    awaiting_step_id: Some("approve".into()),
-                    approval_prompt: Some("approve?".into()),
-                    awaiting_since: Some(chrono::Utc::now()),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-                    issue_ref: Some("github:Section9Labs/rupu/issues/123".into()),
-                    issue: None,
-                    parent_run_id: None,
-                    backend_id: None,
-                    worker_id: None,
+            let run_store = RunStore::new(global.join("runs"));
+            run_store
+                .create(
+                    RunRecord {
+                        customer: None,
+                        id: "run_waiting".into(),
+                        workflow_name: "issue-supervisor-dispatch".into(),
+                        status: RunStatus::AwaitingApproval,
+                        inputs: BTreeMap::new(),
+                        event: None,
+                        workspace_id: "ws_1".into(),
+                        workspace_path: project.clone(),
+                        transcript_dir: global.join("transcripts"),
+                        started_at: chrono::Utc::now(),
+                        finished_at: None,
+                        error_message: None,
+                        awaiting: Vec::new(),
+                        awaiting_step_id: Some("approve".into()),
+                        approval_prompt: Some("approve?".into()),
+                        awaiting_since: Some(chrono::Utc::now()),
+                        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                        issue_ref: Some("github:Section9Labs/rupu/issues/123".into()),
+                        issue: None,
+                        parent_run_id: None,
+                        backend_id: None,
+                        worker_id: None,
+                        artifact_manifest_path: None,
+                        runner_pid: None,
+                        source_wake_id: None,
+                        active_step_id: None,
+                        active_step_kind: None,
+                        active_step_agent: None,
+                        resume_requested_at: None,
+                        resume_claimed_at: None,
+                        resume_claimed_by: None,
+                        resume_mode: None,
+                        resume_gate_id: None,
+                        resume_approver: None,
+                        resume_rerequested_at: None,
+                        reject_cleanup_pending: None,
+                        engagement_profiles: Vec::new(),
+                        permission_mode: None,
+                        active_step_transcript_path: None,
+                        final_output: None,
+                        loop_progress: Default::default(),
+                        gate_decisions: Vec::new(),
+                        system_prompt_suffix: None,
+                        codename: None,
+                        cause: None,
+                    },
+                    "name: issue-supervisor-dispatch\nsteps: []\n",
+                )
+                .unwrap();
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: "github:Section9Labs/rupu/issues/123".into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::AwaitHuman,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: Some("run_waiting".into()),
+                    last_error: None,
+                    last_summary: None,
+                    pr_url: None,
+                    artifacts: None,
                     artifact_manifest_path: None,
-                    runner_pid: None,
-                    source_wake_id: None,
-                    active_step_id: None,
-                    active_step_kind: None,
-                    active_step_agent: None,
-                    resume_requested_at: None,
-                    resume_claimed_at: None,
-                    resume_claimed_by: None,
-                    resume_mode: None,
-                    resume_gate_id: None,
-                    resume_approver: None,
-                    resume_rerequested_at: None,
-                    reject_cleanup_pending: None,
-                    engagement_profiles: Vec::new(),
-                    permission_mode: None,
-                    active_step_transcript_path: None,
-                    final_output: None,
-                    loop_progress: Default::default(),
-                    gate_decisions: Vec::new(),
-                    system_prompt_suffix: None,
-                    codename: None,
-                    cause: None,
-                },
-                "name: issue-supervisor-dispatch\nsteps: []\n",
-            )
-            .unwrap();
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: "github:Section9Labs/rupu/issues/123".into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::AwaitHuman,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: Some("run_waiting".into()),
-                last_error: None,
-                last_summary: None,
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
-                ),
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            })
-            .unwrap();
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            std::env::set_var("RUPU_HOME", &global);
+            tick_with_resolver(resolver).await.unwrap();
+            std::env::remove_var("RUPU_HOME");
 
-        std::env::set_var("RUPU_HOME", &global);
-        tick_with_resolver(resolver).await.unwrap();
-        std::env::remove_var("RUPU_HOME");
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::AwaitHuman);
+            assert_eq!(claim.last_run_id.as_deref(), Some("run_waiting"));
 
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.status, ClaimStatus::AwaitHuman);
-        assert_eq!(claim.last_run_id.as_deref(), Some("run_waiting"));
-
-        let run = run_store.load("run_waiting").unwrap();
-        assert_eq!(run.status, RunStatus::AwaitingApproval);
+            let run = run_store.load("run_waiting").unwrap();
+            assert_eq!(run.status, RunStatus::AwaitingApproval);
+        });
     }
 
-    #[tokio::test]
-    async fn tick_reconciles_await_human_claim_once_run_completes() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_reconciles_await_human_claim_once_run_completes() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let issues_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_body);
-        });
+            let server = MockServer::start();
+            let issues_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_body);
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -12955,199 +12960,201 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let run_store = RunStore::new(global.join("runs"));
-        run_store
-            .create(
-                RunRecord {
-                    customer: None,
-                    id: "run_done".into(),
-                    workflow_name: "issue-supervisor-dispatch".into(),
-                    status: RunStatus::Completed,
-                    inputs: BTreeMap::new(),
-                    event: None,
-                    workspace_id: "ws_1".into(),
-                    workspace_path: project.clone(),
-                    transcript_dir: global.join("transcripts"),
-                    started_at: chrono::Utc::now(),
-                    finished_at: Some(chrono::Utc::now()),
-                    error_message: None,
-                    awaiting: Vec::new(),
-                    awaiting_step_id: None,
-                    approval_prompt: None,
-                    awaiting_since: None,
-                    expires_at: None,
-                    issue_ref: Some("github:Section9Labs/rupu/issues/123".into()),
-                    issue: None,
-                    parent_run_id: None,
-                    backend_id: None,
-                    worker_id: None,
+            let run_store = RunStore::new(global.join("runs"));
+            run_store
+                .create(
+                    RunRecord {
+                        customer: None,
+                        id: "run_done".into(),
+                        workflow_name: "issue-supervisor-dispatch".into(),
+                        status: RunStatus::Completed,
+                        inputs: BTreeMap::new(),
+                        event: None,
+                        workspace_id: "ws_1".into(),
+                        workspace_path: project.clone(),
+                        transcript_dir: global.join("transcripts"),
+                        started_at: chrono::Utc::now(),
+                        finished_at: Some(chrono::Utc::now()),
+                        error_message: None,
+                        awaiting: Vec::new(),
+                        awaiting_step_id: None,
+                        approval_prompt: None,
+                        awaiting_since: None,
+                        expires_at: None,
+                        issue_ref: Some("github:Section9Labs/rupu/issues/123".into()),
+                        issue: None,
+                        parent_run_id: None,
+                        backend_id: None,
+                        worker_id: None,
+                        artifact_manifest_path: None,
+                        runner_pid: None,
+                        source_wake_id: None,
+                        active_step_id: None,
+                        active_step_kind: None,
+                        active_step_agent: None,
+                        resume_requested_at: None,
+                        resume_claimed_at: None,
+                        resume_claimed_by: None,
+                        resume_mode: None,
+                        resume_gate_id: None,
+                        resume_approver: None,
+                        resume_rerequested_at: None,
+                        reject_cleanup_pending: None,
+                        engagement_profiles: Vec::new(),
+                        permission_mode: None,
+                        active_step_transcript_path: None,
+                        final_output: None,
+                        loop_progress: Default::default(),
+                        gate_decisions: Vec::new(),
+                        system_prompt_suffix: None,
+                        codename: None,
+                        cause: None,
+                    },
+                    "name: issue-supervisor-dispatch\nsteps: []\n",
+                )
+                .unwrap();
+            run_store
+                .append_step_result(
+                    "run_done",
+                    &StepResultRecord {
+                        run_outcome: None,
+                        step_id: "decide".into(),
+                        run_id: "step_1".into(),
+                        transcript_path: global.join("transcripts/step.jsonl"),
+                        output: r#"{"status":"complete","summary":"approved and done"}"#.into(),
+                        success: true,
+                        skipped: false,
+                        rendered_prompt: "hi".into(),
+                        kind: StepKind::Linear,
+                        items: vec![],
+                        findings: vec![],
+                        iterations: 0,
+                        resolved: true,
+                        finished_at: chrono::Utc::now(),
+                        loop_iteration: None,
+                        host: None,
+                        codename: None,
+                        cause: None,
+                        error: None,
+                        started_at: None,
+                    },
+                )
+                .unwrap();
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: "github:Section9Labs/rupu/issues/123".into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::AwaitHuman,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: Some("run_done".into()),
+                    last_error: None,
+                    last_summary: None,
+                    pr_url: None,
+                    artifacts: None,
                     artifact_manifest_path: None,
-                    runner_pid: None,
-                    source_wake_id: None,
-                    active_step_id: None,
-                    active_step_kind: None,
-                    active_step_agent: None,
-                    resume_requested_at: None,
-                    resume_claimed_at: None,
-                    resume_claimed_by: None,
-                    resume_mode: None,
-                    resume_gate_id: None,
-                    resume_approver: None,
-                    resume_rerequested_at: None,
-                    reject_cleanup_pending: None,
-                    engagement_profiles: Vec::new(),
-                    permission_mode: None,
-                    active_step_transcript_path: None,
-                    final_output: None,
-                    loop_progress: Default::default(),
-                    gate_decisions: Vec::new(),
-                    system_prompt_suffix: None,
-                    codename: None,
-                    cause: None,
-                },
-                "name: issue-supervisor-dispatch\nsteps: []\n",
-            )
-            .unwrap();
-        run_store
-            .append_step_result(
-                "run_done",
-                &StepResultRecord {
-                    run_outcome: None,
-                    step_id: "decide".into(),
-                    run_id: "step_1".into(),
-                    transcript_path: global.join("transcripts/step.jsonl"),
-                    output: r#"{"status":"complete","summary":"approved and done"}"#.into(),
-                    success: true,
-                    skipped: false,
-                    rendered_prompt: "hi".into(),
-                    kind: StepKind::Linear,
-                    items: vec![],
-                    findings: vec![],
-                    iterations: 0,
-                    resolved: true,
-                    finished_at: chrono::Utc::now(),
-                    loop_iteration: None,
-                    host: None,
-                    codename: None,
-                    cause: None,
-                    error: None,
-                    started_at: None,
-                },
-            )
-            .unwrap();
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: "github:Section9Labs/rupu/issues/123".into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::AwaitHuman,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: Some("run_done".into()),
-                last_error: None,
-                last_summary: None,
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
-                ),
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            })
-            .unwrap();
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            std::env::set_var("RUPU_HOME", &global);
+            tick_with_resolver(resolver).await.unwrap();
+            std::env::remove_var("RUPU_HOME");
 
-        std::env::set_var("RUPU_HOME", &global);
-        tick_with_resolver(resolver).await.unwrap();
-        std::env::remove_var("RUPU_HOME");
-
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        assert_eq!(claim.last_summary.as_deref(), Some("approved and done"));
-        assert_eq!(claim.last_run_id.as_deref(), Some("run_done"));
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            assert_eq!(claim.last_summary.as_deref(), Some("approved and done"));
+            assert_eq!(claim.last_run_id.as_deref(), Some("run_done"));
+        });
     }
 
-    #[tokio::test]
-    async fn tick_executes_pending_dispatch_on_next_pass() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_executes_pending_dispatch_on_next_pass() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let issues_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_body.clone());
-        });
-        let issue_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issue_body.clone());
-        });
+            let server = MockServer::start();
+            let issues_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_body.clone());
+            });
+            let issue_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issue_body.clone());
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -13174,10 +13181,10 @@ steps:
     actions: []
     prompt: "controller {{ issue.number }}"
 "#,
-        );
-        std::fs::write(
-            project.join(".rupu/workflows/phase-delivery-cycle.yaml"),
-            r#"name: phase-delivery-cycle
+            );
+            std::fs::write(
+                project.join(".rupu/workflows/phase-delivery-cycle.yaml"),
+                r#"name: phase-delivery-cycle
 autoflow:
   enabled: true
   priority: 50
@@ -13204,132 +13211,135 @@ steps:
     actions: []
     prompt: "phase={{ inputs.phase }} issue={{ issue.number }}"
 "#,
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
             )
             .unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let issue_ref = "github:Section9Labs/rupu/issues/123";
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: issue_ref.into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::Claimed,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: Some("run_controller".into()),
-                last_error: None,
-                last_summary: Some("phase 1 is ready".into()),
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
-                ),
-                pending_dispatch: Some(PendingDispatch {
-                    workflow: "phase-delivery-cycle".into(),
-                    target: issue_ref.into(),
-                    inputs: BTreeMap::from([("phase".into(), "phase-1".into())]),
-                }),
-                contenders: vec![],
-                updated_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
-            })
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let issue_ref = "github:Section9Labs/rupu/issues/123";
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: issue_ref.into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::Claimed,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: Some("run_controller".into()),
+                    last_error: None,
+                    last_summary: Some("phase 1 is ready".into()),
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: Some(PendingDispatch {
+                        workflow: "phase-delivery-cycle".into(),
+                        target: issue_ref.into(),
+                        inputs: BTreeMap::from([("phase".into(), "phase-1".into())]),
+                    }),
+                    contenders: vec![],
+                    updated_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                })
+                .unwrap();
 
-        std::env::set_var("RUPU_HOME", &global);
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        tick_with_resolver(resolver.clone()).await.unwrap();
+            std::env::set_var("RUPU_HOME", &global);
 
-        let skipped_claim = claim_store.load(issue_ref).unwrap().unwrap();
-        assert_eq!(skipped_claim.status, ClaimStatus::Claimed);
-        assert!(skipped_claim.pending_dispatch.is_some());
-        assert_eq!(skipped_claim.last_run_id.as_deref(), Some("run_controller"));
+            tick_with_resolver(resolver.clone()).await.unwrap();
 
-        let runs_dir = global.join("runs");
-        assert!(!runs_dir.exists() || std::fs::read_dir(&runs_dir).unwrap().next().is_none());
+            let skipped_claim = claim_store.load(issue_ref).unwrap().unwrap();
+            assert_eq!(skipped_claim.status, ClaimStatus::Claimed);
+            assert!(skipped_claim.pending_dispatch.is_some());
+            assert_eq!(skipped_claim.last_run_id.as_deref(), Some("run_controller"));
 
-        let mut runnable_claim = skipped_claim;
-        runnable_claim.updated_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        claim_store.save(&runnable_claim).unwrap();
+            let runs_dir = global.join("runs");
+            assert!(!runs_dir.exists() || std::fs::read_dir(&runs_dir).unwrap().next().is_none());
 
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-        tick_with_resolver(resolver).await.unwrap();
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            let mut runnable_claim = skipped_claim;
+            runnable_claim.updated_at =
+                (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+            claim_store.save(&runnable_claim).unwrap();
 
-        let final_claim = claim_store.load(issue_ref).unwrap().unwrap();
-        assert_eq!(final_claim.status, ClaimStatus::Complete);
-        assert!(final_claim.pending_dispatch.is_none());
-        assert_eq!(final_claim.last_summary.as_deref(), Some("done"));
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            tick_with_resolver(resolver).await.unwrap();
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        let run_id = final_claim.last_run_id.as_deref().expect("last run id");
-        let run_store = RunStore::new(global.join("runs"));
-        let run = run_store.load(run_id).unwrap();
-        assert_eq!(run.workflow_name, "phase-delivery-cycle");
-        assert_eq!(run.inputs.get("phase").map(String::as_str), Some("phase-1"));
+            let final_claim = claim_store.load(issue_ref).unwrap().unwrap();
+            assert_eq!(final_claim.status, ClaimStatus::Complete);
+            assert!(final_claim.pending_dispatch.is_none());
+            assert_eq!(final_claim.last_summary.as_deref(), Some("done"));
+
+            let run_id = final_claim.last_run_id.as_deref().expect("last run id");
+            let run_store = RunStore::new(global.join("runs"));
+            let run = run_store.load(run_id).unwrap();
+            assert_eq!(run.workflow_name, "phase-delivery-cycle");
+            assert_eq!(run.inputs.get("phase").map(String::as_str), Some("phase-1"));
+        });
     }
 
-    #[tokio::test]
-    async fn tick_executes_pending_dispatch_to_non_autoflow_workflow() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_executes_pending_dispatch_to_non_autoflow_workflow() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let issue_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issue_body.clone());
-        });
+            let server = MockServer::start();
+            let issue_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issue_body.clone());
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -13356,93 +13366,94 @@ steps:
     actions: []
     prompt: "controller {{ issue.number }}"
 "#,
-        );
-        std::fs::write(
-            project.join(".rupu/workflows/issue-to-spec-and-plan.yaml"),
-            r#"name: issue-to-spec-and-plan
+            );
+            std::fs::write(
+                project.join(".rupu/workflows/issue-to-spec-and-plan.yaml"),
+                r#"name: issue-to-spec-and-plan
 steps:
   - id: understand
     agent: echo
     actions: []
     prompt: "spec-plan {{ issue.number }}"
 "#,
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
             )
             .unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let issue_ref = "github:Section9Labs/rupu/issues/123";
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: issue_ref.into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::Claimed,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: Some("run_controller".into()),
-                last_error: None,
-                last_summary: Some("Need the spec and plan first.".into()),
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
-                ),
-                pending_dispatch: Some(PendingDispatch {
-                    workflow: "issue-to-spec-and-plan".into(),
-                    target: issue_ref.into(),
-                    inputs: BTreeMap::new(),
-                }),
-                contenders: vec![],
-                updated_at: (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
-            })
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let issue_ref = "github:Section9Labs/rupu/issues/123";
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: issue_ref.into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::Claimed,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: Some("run_controller".into()),
+                    last_error: None,
+                    last_summary: Some("Need the spec and plan first.".into()),
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: Some(PendingDispatch {
+                        workflow: "issue-to-spec-and-plan".into(),
+                        target: issue_ref.into(),
+                        inputs: BTreeMap::new(),
+                    }),
+                    contenders: vec![],
+                    updated_at: (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+                })
+                .unwrap();
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-        tick_with_resolver(resolver).await.unwrap();
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        let final_claim = claim_store.load(issue_ref).unwrap().unwrap();
-        assert_eq!(final_claim.status, ClaimStatus::Claimed);
-        assert!(final_claim.pending_dispatch.is_none());
-        let run_id = final_claim.last_run_id.as_deref().expect("last run id");
-        let run_store = RunStore::new(global.join("runs"));
-        let run = run_store.load(run_id).unwrap();
-        assert_eq!(run.workflow_name, "issue-to-spec-and-plan");
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            tick_with_resolver(resolver).await.unwrap();
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            let final_claim = claim_store.load(issue_ref).unwrap().unwrap();
+            assert_eq!(final_claim.status, ClaimStatus::Claimed);
+            assert!(final_claim.pending_dispatch.is_none());
+            let run_id = final_claim.last_run_id.as_deref().expect("last run id");
+            let run_store = RunStore::new(global.join("runs"));
+            let run = run_store.load(run_id).unwrap();
+            assert_eq!(run.workflow_name, "issue-to-spec-and-plan");
+        });
     }
 
     const MINIMAL_AUTOFLOW_YAML: &str = r#"name: watcher
@@ -13575,38 +13586,39 @@ steps:
         assert_eq!(skips[0].repo_ref, "github:acme/bad");
     }
 
-    #[tokio::test]
-    async fn tick_discovers_tracked_repo_and_runs_autoflow_cycle() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_discovers_tracked_repo_and_runs_autoflow_cycle() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        // Resolve the fixture relative to this crate. This was an absolute
-        // path into one developer's machine — and into a worktree that no
-        // longer exists — so the test only passed where that directory
-        // happened to be present. The first Linux CI run caught it.
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../rupu-scm/tests/fixtures/github/issues_list_happy.json");
-        let body = std::fs::read_to_string(&fixture)
-            .unwrap_or_else(|e| panic!("read fixture {}: {e}", fixture.display()))
-            .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(body);
-        });
+            let server = MockServer::start();
+            // Resolve the fixture relative to this crate. This was an absolute
+            // path into one developer's machine — and into a worktree that no
+            // longer exists — so the test only passed where that directory
+            // happened to be present. The first Linux CI run caught it.
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../rupu-scm/tests/fixtures/github/issues_list_happy.json");
+            let body = std::fs::read_to_string(&fixture)
+                .unwrap_or_else(|e| panic!("read fixture {}: {e}", fixture.display()))
+                .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -13633,52 +13645,53 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
 
-        tick_with_resolver(resolver).await.unwrap();
+            tick_with_resolver(resolver).await.unwrap();
 
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        assert!(claim.last_run_id.is_some());
-        assert!(claim
-            .worktree_path
-            .as_deref()
-            .unwrap()
-            .contains("issue-123"));
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            assert!(claim.last_run_id.is_some());
+            assert!(claim
+                .worktree_path
+                .as_deref()
+                .unwrap()
+                .contains("issue-123"));
+        });
     }
 
     /// The `$HOME` situation through a real tick: the repo has no `.rupu/`
@@ -13689,37 +13702,38 @@ steps:
     /// `default_provider` — observed in the step transcript's `RunStart`,
     /// the account the run actually used — because the cycle looks the
     /// customer up from the repo's checkout, not the worktree.
-    #[tokio::test]
-    async fn tick_cycle_for_an_assigned_repo_without_rupu_dir_uses_its_customer() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_cycle_for_an_assigned_repo_without_rupu_dir_uses_its_customer() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join(".rupu");
-        let repo = tmp.path().join("repo");
-        init_git_repo(&repo);
-        assert!(!repo.join(".rupu").exists());
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join(".rupu");
+            let repo = tmp.path().join("repo");
+            init_git_repo(&repo);
+            assert!(!repo.join(".rupu").exists());
 
-        let server = MockServer::start();
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../rupu-scm/tests/fixtures/github/issues_list_happy.json");
-        let body = std::fs::read_to_string(&fixture)
-            .unwrap_or_else(|e| panic!("read fixture {}: {e}", fixture.display()))
-            .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(body);
-        });
+            let server = MockServer::start();
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../rupu-scm/tests/fixtures/github/issues_list_happy.json");
+            let body = std::fs::read_to_string(&fixture)
+                .unwrap_or_else(|e| panic!("read fixture {}: {e}", fixture.display()))
+                .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            });
 
-        // `<tmp>/.rupu` is both the global dir and (through
-        // `project_root_for`) the repo's "project" dir.
-        write_autoflow_project(
-            tmp.path(),
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            // `<tmp>/.rupu` is both the global dir and (through
+            // `project_root_for`) the repo's "project" dir.
+            write_autoflow_project(
+                tmp.path(),
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -13746,94 +13760,95 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
-        // An agent that names no provider takes `default_provider`.
-        std::fs::write(
-            global.join("agents/echo.md"),
-            "---\nname: echo\nmodel: claude-sonnet-4-6\n---\nyou echo.\n",
-        )
-        .unwrap();
-        let global_cfg = std::fs::read_to_string(global.join("config.toml")).unwrap();
-        std::fs::write(
-            global.join("config.toml"),
-            format!("default_provider = \"anthropic\"\n{global_cfg}"),
-        )
-        .unwrap();
-
-        let customers = rupu_workspace::CustomerStore::new(&global);
-        customers
-            .create(
-                "acme",
-                &rupu_workspace::NewCustomer {
-                    name: "Acme".into(),
-                    ..Default::default()
-                },
+            );
+            // An agent that names no provider takes `default_provider`.
+            std::fs::write(
+                global.join("agents/echo.md"),
+                "---\nname: echo\nmodel: claude-sonnet-4-6\n---\nyou echo.\n",
             )
             .unwrap();
-        std::fs::write(
+            let global_cfg = std::fs::read_to_string(global.join("config.toml")).unwrap();
+            std::fs::write(
+                global.join("config.toml"),
+                format!("default_provider = \"anthropic\"\n{global_cfg}"),
+            )
+            .unwrap();
+
+            let customers = rupu_workspace::CustomerStore::new(&global);
+            customers
+                .create(
+                    "acme",
+                    &rupu_workspace::NewCustomer {
+                        name: "Acme".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            std::fs::write(
             customers.config_path("acme"),
             "default_provider = \"anthropic-acme\"\n[providers.anthropic-acme]\nkind = \"anthropic\"\n",
         )
         .unwrap();
-        customers
-            .assign("acme", rupu_workspace::ProjectRef::Path(&repo))
+            customers
+                .assign("acme", rupu_workspace::ProjectRef::Path(&repo))
+                .unwrap();
+
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &repo,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
+
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            let tick = tick_with_resolver(resolver).await;
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+            tick.unwrap();
+
+            let claim = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            }
+            .load("github:Section9Labs/rupu/issues/123")
+            .unwrap()
             .unwrap();
-
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &repo,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
-
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
-
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-        let tick = tick_with_resolver(resolver).await;
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-        tick.unwrap();
-
-        let claim = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        }
-        .load("github:Section9Labs/rupu/issues/123")
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            claim.status,
-            ClaimStatus::Complete,
-            "{:?}",
-            claim.last_error
-        );
-        let worktree = claim.worktree_path.clone().unwrap();
-        assert!(
-            Path::new(&worktree).starts_with(&global),
-            "the cycle should run in an issue worktree under RUPU_HOME: {worktree}"
-        );
-        let run_id = claim.last_run_id.clone().unwrap();
-        let steps = rupu_orchestrator::RunStore::new(global.join("runs"))
-            .read_step_results(&run_id)
-            .unwrap();
-        let transcript = std::fs::read_to_string(&steps[0].transcript_path).unwrap();
-        let run_start = transcript.lines().next().unwrap();
-        assert!(
-            run_start.contains("\"provider\":\"anthropic-acme\""),
-            "the cycle should run on the customer's account: {run_start}"
-        );
+            assert_eq!(
+                claim.status,
+                ClaimStatus::Complete,
+                "{:?}",
+                claim.last_error
+            );
+            let worktree = claim.worktree_path.clone().unwrap();
+            assert!(
+                Path::new(&worktree).starts_with(&global),
+                "the cycle should run in an issue worktree under RUPU_HOME: {worktree}"
+            );
+            let run_id = claim.last_run_id.clone().unwrap();
+            let steps = rupu_orchestrator::RunStore::new(global.join("runs"))
+                .read_step_results(&run_id)
+                .unwrap();
+            let transcript = std::fs::read_to_string(&steps[0].transcript_path).unwrap();
+            let run_start = transcript.lines().next().unwrap();
+            assert!(
+                run_start.contains("\"provider\":\"anthropic-acme\""),
+                "the cycle should run on the customer's account: {run_start}"
+            );
+        });
     }
 
     /// The PR analogue of `tick_discovers_tracked_repo_and_runs_autoflow_cycle`
@@ -13850,37 +13865,38 @@ steps:
     /// display ref, never the issue's templated `workspace.branch`), and the
     /// rendered step prompt actually saw the `event.pull_request` payload —
     /// i.e. the PR genuinely traversed the shared engine end-to-end.
-    #[tokio::test]
-    async fn tick_discovers_pr_autoflow_and_dispatches_through_shared_engine() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_discovers_pr_autoflow_and_dispatches_through_shared_engine() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/pulls");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(github_fixture("prs_list_happy.json"));
-        });
-        server.mock(|when, then| {
-            when.method(GET)
-                .path("/repos/Section9Labs/rupu/pulls/42")
-                .header("accept", "application/vnd.github.v3.diff");
-            then.status(200)
-                .header("content-type", "text/plain")
-                .body(github_fixture("pr_diff_happy.patch"));
-        });
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/pulls");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(github_fixture("prs_list_happy.json"));
+            });
+            server.mock(|when, then| {
+                when.method(GET)
+                    .path("/repos/Section9Labs/rupu/pulls/42")
+                    .header("accept", "application/vnd.github.v3.diff");
+                then.status(200)
+                    .header("content-type", "text/plain")
+                    .body(github_fixture("pr_diff_happy.patch"));
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "pr-code-review",
-            r#"name: pr-code-review
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "pr-code-review",
+                r#"name: pr-code-review
 autoflow:
   enabled: true
   entity: pull_request
@@ -13904,99 +13920,102 @@ steps:
     actions: []
     prompt: "pr={{ event.pull_request.number }} sha={{ event.pull_request.head_sha }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
 
-        tick_with_resolver(resolver).await.unwrap();
+            tick_with_resolver(resolver).await.unwrap();
 
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        // `prs_list_happy.json`'s PR #42 is open, head sha `deadbeef` — this
-        // is the exact `pr_claim_ref` the shared reconcile loop must have
-        // claimed under for the PR (not issue) arm to have run at all.
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let claim = claim_store
-            .load("pr:github:Section9Labs/rupu#42@deadbeef")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        let run_id = claim.last_run_id.clone().expect("run dispatched");
+            // `prs_list_happy.json`'s PR #42 is open, head sha `deadbeef` — this
+            // is the exact `pr_claim_ref` the shared reconcile loop must have
+            // claimed under for the PR (not issue) arm to have run at all.
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let claim = claim_store
+                .load("pr:github:Section9Labs/rupu#42@deadbeef")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            let run_id = claim.last_run_id.clone().expect("run dispatched");
 
-        // PR-specific dispatch metadata (`build_dispatch_context`'s PR arm):
-        // the worktree branch is PR-number/head-sha derived, never the
-        // issue-only `workspace.branch` Jinja template, and the display ref
-        // is `owner/repo#number` rather than an issue number.
-        assert_eq!(claim.branch.as_deref(), Some("rupu/pr-42-deadbeef"));
-        assert_eq!(
-            claim.issue_display_ref.as_deref(),
-            Some("Section9Labs/rupu#42")
-        );
+            // PR-specific dispatch metadata (`build_dispatch_context`'s PR arm):
+            // the worktree branch is PR-number/head-sha derived, never the
+            // issue-only `workspace.branch` Jinja template, and the display ref
+            // is `owner/repo#number` rather than an issue number.
+            assert_eq!(claim.branch.as_deref(), Some("rupu/pr-42-deadbeef"));
+            assert_eq!(
+                claim.issue_display_ref.as_deref(),
+                Some("Section9Labs/rupu#42")
+            );
 
-        // The dispatched run's rendered prompt saw the real `event.pull_request`
-        // payload `collect_pr_matches` fetched (number + head sha) — proof
-        // the run itself was reached via the PR path, not merely that a claim
-        // record was written.
-        let run_store = RunStore::new(global.join("runs"));
-        let rows = run_store.read_step_results(&run_id).unwrap();
-        assert!(
-            rows.iter().any(|row| row.rendered_prompt.contains("pr=42")
-                && row.rendered_prompt.contains("sha=deadbeef")),
-            "expected a step result whose rendered prompt saw the PR event payload, got {:?}",
-            rows.iter().map(|r| &r.rendered_prompt).collect::<Vec<_>>()
-        );
+            // The dispatched run's rendered prompt saw the real `event.pull_request`
+            // payload `collect_pr_matches` fetched (number + head sha) — proof
+            // the run itself was reached via the PR path, not merely that a claim
+            // record was written.
+            let run_store = RunStore::new(global.join("runs"));
+            let rows = run_store.read_step_results(&run_id).unwrap();
+            assert!(
+                rows.iter().any(|row| row.rendered_prompt.contains("pr=42")
+                    && row.rendered_prompt.contains("sha=deadbeef")),
+                "expected a step result whose rendered prompt saw the PR event payload, got {:?}",
+                rows.iter().map(|r| &r.rendered_prompt).collect::<Vec<_>>()
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn serve_runs_one_cycle_persists_worker_and_releases_lock() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn serve_runs_one_cycle_persists_worker_and_releases_lock() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let body = github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(body);
-        });
+            let server = MockServer::start();
+            let body =
+                github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -14023,161 +14042,164 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
+
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+
+            let report = crate::cmd::autoflow_runtime::serve_with_resolver(
+                resolver.clone(),
+                crate::cmd::autoflow_runtime::ServeOptions {
+                    repo_filter: Some("github:Section9Labs/rupu".into()),
+                    worker_name: Some("team-mini-01".into()),
+                    idle_sleep: std::time::Duration::from_millis(1),
+                    max_cycles: Some(1),
+                    shared_printer: None,
+                    attach_workflow_ui: true,
+                },
             )
+            .await
             .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            assert_eq!(report.cycles, 1);
+            assert_eq!(report.total.ran_cycles, 1);
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::Complete);
+
+            let worker_ctx = crate::cmd::workflow::default_execution_worker_context(
+                rupu_workspace::WorkerKind::AutoflowServe,
+                Some("team-mini-01"),
+            );
+            let lock_path = paths::autoflow_workers_dir(&global)
+                .join(format!("{}.serve.lock", worker_ctx.worker_id));
+            assert!(!lock_path.exists(), "serve lock should be removed on exit");
+
+            let worker_store = rupu_workspace::WorkerStore {
+                root: paths::autoflow_workers_dir(&global),
+            };
+            let worker = worker_store
+                .load(&worker_ctx.worker_id)
+                .unwrap()
+                .expect("serve worker record should persist");
+            assert_eq!(worker.kind, rupu_workspace::WorkerKind::AutoflowServe);
+            assert_eq!(worker.name, "team-mini-01");
+            assert!(worker
+                .capabilities
+                .backends
+                .iter()
+                .any(|value| value == "local_worktree"));
+            assert!(worker
+                .capabilities
+                .permission_modes
+                .iter()
+                .any(|value| value == "bypass"));
+            assert!(worker
+                .capabilities
+                .permission_modes
+                .iter()
+                .any(|value| value == "readonly"));
+
+            let history_store = AutoflowHistoryStore::new(paths::autoflow_history_dir(&global));
+            let recent = history_store.list_recent(5).unwrap();
+            assert_eq!(recent.len(), 1);
+            assert_eq!(recent[0].mode, AutoflowCycleMode::Serve);
+            assert_eq!(
+                recent[0].worker_id.as_deref(),
+                Some(worker_ctx.worker_id.as_str())
+            );
+            assert_eq!(recent[0].worker_name.as_deref(), Some("team-mini-01"));
+            assert_eq!(
+                recent[0].repo_filter.as_deref(),
+                Some("github:Section9Labs/rupu")
+            );
+            assert!(recent[0]
+                .events
+                .iter()
+                .any(|event| event.kind == AutoflowCycleEventKind::RunLaunched
+                    && event.issue_ref.as_deref() == Some("github:Section9Labs/rupu/issues/123")));
+
+            std::env::set_var("RUPU_HOME", &global);
+            let restart = crate::cmd::autoflow_runtime::serve_with_resolver(
+                resolver,
+                crate::cmd::autoflow_runtime::ServeOptions {
+                    repo_filter: Some("github:Section9Labs/rupu".into()),
+                    worker_name: Some("team-mini-01".into()),
+                    idle_sleep: std::time::Duration::from_millis(1),
+                    max_cycles: Some(1),
+                    shared_printer: None,
+                    attach_workflow_ui: true,
+                },
             )
-            .await;
-
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-
-        let report = crate::cmd::autoflow_runtime::serve_with_resolver(
-            resolver.clone(),
-            crate::cmd::autoflow_runtime::ServeOptions {
-                repo_filter: Some("github:Section9Labs/rupu".into()),
-                worker_name: Some("team-mini-01".into()),
-                idle_sleep: std::time::Duration::from_millis(1),
-                max_cycles: Some(1),
-                shared_printer: None,
-                attach_workflow_ui: true,
-            },
-        )
-        .await
-        .unwrap();
-
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        assert_eq!(report.cycles, 1);
-        assert_eq!(report.total.ran_cycles, 1);
-
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
+            .await
             .unwrap();
-        assert_eq!(claim.status, ClaimStatus::Complete);
+            std::env::remove_var("RUPU_HOME");
 
-        let worker_ctx = crate::cmd::workflow::default_execution_worker_context(
-            rupu_workspace::WorkerKind::AutoflowServe,
-            Some("team-mini-01"),
-        );
-        let lock_path = paths::autoflow_workers_dir(&global)
-            .join(format!("{}.serve.lock", worker_ctx.worker_id));
-        assert!(!lock_path.exists(), "serve lock should be removed on exit");
-
-        let worker_store = rupu_workspace::WorkerStore {
-            root: paths::autoflow_workers_dir(&global),
-        };
-        let worker = worker_store
-            .load(&worker_ctx.worker_id)
-            .unwrap()
-            .expect("serve worker record should persist");
-        assert_eq!(worker.kind, rupu_workspace::WorkerKind::AutoflowServe);
-        assert_eq!(worker.name, "team-mini-01");
-        assert!(worker
-            .capabilities
-            .backends
-            .iter()
-            .any(|value| value == "local_worktree"));
-        assert!(worker
-            .capabilities
-            .permission_modes
-            .iter()
-            .any(|value| value == "bypass"));
-        assert!(worker
-            .capabilities
-            .permission_modes
-            .iter()
-            .any(|value| value == "readonly"));
-
-        let history_store = AutoflowHistoryStore::new(paths::autoflow_history_dir(&global));
-        let recent = history_store.list_recent(5).unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].mode, AutoflowCycleMode::Serve);
-        assert_eq!(
-            recent[0].worker_id.as_deref(),
-            Some(worker_ctx.worker_id.as_str())
-        );
-        assert_eq!(recent[0].worker_name.as_deref(), Some("team-mini-01"));
-        assert_eq!(
-            recent[0].repo_filter.as_deref(),
-            Some("github:Section9Labs/rupu")
-        );
-        assert!(recent[0]
-            .events
-            .iter()
-            .any(|event| event.kind == AutoflowCycleEventKind::RunLaunched
-                && event.issue_ref.as_deref() == Some("github:Section9Labs/rupu/issues/123")));
-
-        std::env::set_var("RUPU_HOME", &global);
-        let restart = crate::cmd::autoflow_runtime::serve_with_resolver(
-            resolver,
-            crate::cmd::autoflow_runtime::ServeOptions {
-                repo_filter: Some("github:Section9Labs/rupu".into()),
-                worker_name: Some("team-mini-01".into()),
-                idle_sleep: std::time::Duration::from_millis(1),
-                max_cycles: Some(1),
-                shared_printer: None,
-                attach_workflow_ui: true,
-            },
-        )
-        .await
-        .unwrap();
-        std::env::remove_var("RUPU_HOME");
-
-        assert_eq!(restart.cycles, 1);
-        assert!(
-            !lock_path.exists(),
-            "serve lock should stay released after restart"
-        );
+            assert_eq!(restart.cycles, 1);
+            assert!(
+                !lock_path.exists(),
+                "serve lock should stay released after restart"
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn serve_hook_receives_per_cycle_reports() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn serve_hook_receives_per_cycle_reports() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let body = github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(body);
-        });
+            let server = MockServer::start();
+            let body =
+                github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -14204,97 +14226,99 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
+
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_capture = Arc::clone(&seen);
+            let report = crate::cmd::autoflow_runtime::serve_with_resolver_and_hook(
+                resolver,
+                crate::cmd::autoflow_runtime::ServeOptions {
+                    repo_filter: Some("github:Section9Labs/rupu".into()),
+                    worker_name: Some("team-mini-01".into()),
+                    idle_sleep: std::time::Duration::from_millis(1),
+                    max_cycles: Some(1),
+                    shared_printer: None,
+                    attach_workflow_ui: true,
+                },
+                move |report, tick, _cycle| {
+                    let seen_capture = Arc::clone(&seen_capture);
+                    seen_capture.lock().unwrap().push((
+                        report.cycles,
+                        tick.ran_cycles,
+                        tick.failed_cycles,
+                    ));
+                    Ok(())
+                },
             )
+            .await
             .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen_capture = Arc::clone(&seen);
-        let report = crate::cmd::autoflow_runtime::serve_with_resolver_and_hook(
-            resolver,
-            crate::cmd::autoflow_runtime::ServeOptions {
-                repo_filter: Some("github:Section9Labs/rupu".into()),
-                worker_name: Some("team-mini-01".into()),
-                idle_sleep: std::time::Duration::from_millis(1),
-                max_cycles: Some(1),
-                shared_printer: None,
-                attach_workflow_ui: true,
-            },
-            move |report, tick, _cycle| {
-                let seen_capture = Arc::clone(&seen_capture);
-                seen_capture.lock().unwrap().push((
-                    report.cycles,
-                    tick.ran_cycles,
-                    tick.failed_cycles,
-                ));
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        assert_eq!(report.cycles, 1);
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.as_slice(), &[(1, 1, 0)]);
+            assert_eq!(report.cycles, 1);
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.as_slice(), &[(1, 1, 0)]);
+        });
     }
 
-    #[tokio::test]
-    async fn serve_respects_repo_filter() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn serve_respects_repo_filter() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project_a = tmp.path().join("repo-a");
-        let project_b = tmp.path().join("repo-b");
-        init_git_repo(&project_a);
-        init_git_repo(&project_b);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project_a = tmp.path().join("repo-a");
+            let project_b = tmp.path().join("repo-b");
+            init_git_repo(&project_a);
+            init_git_repo(&project_b);
 
-        let server = MockServer::start();
-        let issues_rupu =
-            github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
-        let issues_other = issues_rupu.replace("rupu", "other-repo");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_rupu);
-        });
-        server.mock(|when, then| {
-            when.method(GET)
-                .path("/repos/Section9Labs/other-repo/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_other);
-        });
+            let server = MockServer::start();
+            let issues_rupu =
+                github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
+            let issues_other = issues_rupu.replace("rupu", "other-repo");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_rupu);
+            });
+            server.mock(|when, then| {
+                when.method(GET)
+                    .path("/repos/Section9Labs/other-repo/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_other);
+            });
 
-        let workflow_yaml = r#"name: issue-supervisor-dispatch
+            let workflow_yaml = r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -14321,109 +14345,112 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#;
-        write_autoflow_project(
-            &project_a,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            workflow_yaml,
-        );
-        write_autoflow_project(
-            &project_b,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            workflow_yaml,
-        );
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
+            write_autoflow_project(
                 &project_a,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
-        repo_store
-            .upsert(
-                "github:Section9Labs/other-repo",
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                workflow_yaml,
+            );
+            write_autoflow_project(
                 &project_b,
-                Some("https://github.com/Section9Labs/other-repo.git"),
-                Some("HEAD"),
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                workflow_yaml,
+            );
+
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project_a,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+            repo_store
+                .upsert(
+                    "github:Section9Labs/other-repo",
+                    &project_b,
+                    Some("https://github.com/Section9Labs/other-repo.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
+
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+
+            let report = crate::cmd::autoflow_runtime::serve_with_resolver(
+                resolver,
+                crate::cmd::autoflow_runtime::ServeOptions {
+                    repo_filter: Some("github:Section9Labs/rupu".into()),
+                    worker_name: Some("repo-filter".into()),
+                    idle_sleep: std::time::Duration::from_millis(1),
+                    max_cycles: Some(1),
+                    shared_printer: None,
+                    attach_workflow_ui: true,
+                },
             )
+            .await
             .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            assert_eq!(report.cycles, 1);
+            assert_eq!(report.total.ran_cycles, 1);
 
-        let report = crate::cmd::autoflow_runtime::serve_with_resolver(
-            resolver,
-            crate::cmd::autoflow_runtime::ServeOptions {
-                repo_filter: Some("github:Section9Labs/rupu".into()),
-                worker_name: Some("repo-filter".into()),
-                idle_sleep: std::time::Duration::from_millis(1),
-                max_cycles: Some(1),
-                shared_printer: None,
-                attach_workflow_ui: true,
-            },
-        )
-        .await
-        .unwrap();
-
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        assert_eq!(report.cycles, 1);
-        assert_eq!(report.total.ran_cycles, 1);
-
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        assert!(claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .is_some());
-        assert!(claim_store
-            .load("github:Section9Labs/other-repo/issues/123")
-            .unwrap()
-            .is_none());
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            assert!(claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .is_some());
+            assert!(claim_store
+                .load("github:Section9Labs/other-repo/issues/123")
+                .unwrap()
+                .is_none());
+        });
     }
 
-    #[tokio::test]
-    async fn serve_enqueues_follow_up_dispatch_wake() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn serve_enqueues_follow_up_dispatch_wake() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let body = github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(body);
-        });
+            let server = MockServer::start();
+            let body =
+                github_fixture("issues_list_happy.json").replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -14450,34 +14477,34 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var(
-            "RUPU_MOCK_PROVIDER_SCRIPT",
-            r#"
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var(
+                "RUPU_MOCK_PROVIDER_SCRIPT",
+                r#"
 [
   {
     "AssistantText": {
@@ -14487,100 +14514,102 @@ steps:
   }
 ]
 "#,
-        );
+            );
 
-        let report = crate::cmd::autoflow_runtime::serve_with_resolver(
-            resolver,
-            crate::cmd::autoflow_runtime::ServeOptions {
-                repo_filter: Some("github:Section9Labs/rupu".into()),
-                worker_name: Some("dispatcher".into()),
-                idle_sleep: std::time::Duration::from_millis(1),
-                max_cycles: Some(1),
-                shared_printer: None,
-                attach_workflow_ui: true,
-            },
-        )
-        .await
-        .unwrap();
-
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        assert_eq!(report.cycles, 1);
-        assert_eq!(report.total.ran_cycles, 1);
-
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
+            let report = crate::cmd::autoflow_runtime::serve_with_resolver(
+                resolver,
+                crate::cmd::autoflow_runtime::ServeOptions {
+                    repo_filter: Some("github:Section9Labs/rupu".into()),
+                    worker_name: Some("dispatcher".into()),
+                    idle_sleep: std::time::Duration::from_millis(1),
+                    max_cycles: Some(1),
+                    shared_printer: None,
+                    attach_workflow_ui: true,
+                },
+            )
+            .await
             .unwrap();
-        assert_eq!(claim.status, ClaimStatus::Claimed);
-        assert_eq!(claim.last_summary.as_deref(), Some("phase queued"));
-        let dispatch = claim
-            .pending_dispatch
-            .expect("pending dispatch should persist");
-        assert_eq!(dispatch.workflow, "phase-delivery-cycle");
-        assert_eq!(
-            dispatch.inputs.get("phase").map(String::as_str),
-            Some("phase-1")
-        );
 
-        let wake_store = WakeStore::new(paths::autoflow_wakes_dir(&global));
-        let due = wake_store.list_due(chrono::Utc::now()).unwrap();
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].source, rupu_runtime::WakeSource::AutoflowDispatch);
-        assert_eq!(due[0].repo_ref, "github:Section9Labs/rupu");
-        assert_eq!(due[0].entity.kind, WakeEntityKind::Issue);
-        assert_eq!(
-            due[0].entity.ref_text,
-            "github:Section9Labs/rupu/issues/123"
-        );
-        assert_eq!(due[0].event.id, "autoflow.dispatch.pending");
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            assert_eq!(report.cycles, 1);
+            assert_eq!(report.total.ran_cycles, 1);
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::Claimed);
+            assert_eq!(claim.last_summary.as_deref(), Some("phase queued"));
+            let dispatch = claim
+                .pending_dispatch
+                .expect("pending dispatch should persist");
+            assert_eq!(dispatch.workflow, "phase-delivery-cycle");
+            assert_eq!(
+                dispatch.inputs.get("phase").map(String::as_str),
+                Some("phase-1")
+            );
+
+            let wake_store = WakeStore::new(paths::autoflow_wakes_dir(&global));
+            let due = wake_store.list_due(chrono::Utc::now()).unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].source, rupu_runtime::WakeSource::AutoflowDispatch);
+            assert_eq!(due[0].repo_ref, "github:Section9Labs/rupu");
+            assert_eq!(due[0].entity.kind, WakeEntityKind::Issue);
+            assert_eq!(
+                due[0].entity.ref_text,
+                "github:Section9Labs/rupu/issues/123"
+            );
+            assert_eq!(due[0].event.id, "autoflow.dispatch.pending");
+        });
     }
 
-    #[tokio::test]
-    async fn tick_releases_idle_claim_for_higher_priority_winner() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_releases_idle_claim_for_higher_priority_winner() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let issues_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_body.clone());
-        });
-        let issue_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issue_body.clone());
-        });
+            let server = MockServer::start();
+            let issues_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_body.clone());
+            });
+            let issue_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issue_body.clone());
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 50
@@ -14607,10 +14636,10 @@ steps:
     actions: []
     prompt: "controller {{ issue.number }}"
 "#,
-        );
-        std::fs::write(
-            project.join(".rupu/workflows/phase-delivery-cycle.yaml"),
-            r#"name: phase-delivery-cycle
+            );
+            std::fs::write(
+                project.join(".rupu/workflows/phase-delivery-cycle.yaml"),
+                r#"name: phase-delivery-cycle
 autoflow:
   enabled: true
   priority: 200
@@ -14637,154 +14666,156 @@ steps:
     actions: []
     prompt: "phase owner {{ issue.number }}"
 "#,
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
             )
             .unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: "github:Section9Labs/rupu/issues/123".into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::AwaitExternal,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: Some("run_controller".into()),
-                last_error: None,
-                last_summary: Some("waiting for external change".into()),
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
-                ),
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            })
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: "github:Section9Labs/rupu/issues/123".into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::AwaitExternal,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: Some("run_controller".into()),
+                    last_error: None,
+                    last_summary: Some("waiting for external change".into()),
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .unwrap();
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        tick_with_resolver(resolver).await.unwrap();
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
 
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            tick_with_resolver(resolver).await.unwrap();
 
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.workflow, "phase-delivery-cycle");
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        assert_eq!(claim.last_summary.as_deref(), Some("done"));
-        assert_eq!(
-            claim
-                .contenders
-                .iter()
-                .find(|contender| contender.selected)
-                .map(|contender| contender.workflow.as_str()),
-            Some("phase-delivery-cycle")
-        );
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        let run_id = claim.last_run_id.as_deref().expect("last run id");
-        let run_store = RunStore::new(global.join("runs"));
-        let run = run_store.load(run_id).unwrap();
-        assert_eq!(run.workflow_name, "phase-delivery-cycle");
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.workflow, "phase-delivery-cycle");
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            assert_eq!(claim.last_summary.as_deref(), Some("done"));
+            assert_eq!(
+                claim
+                    .contenders
+                    .iter()
+                    .find(|contender| contender.selected)
+                    .map(|contender| contender.workflow.as_str()),
+                Some("phase-delivery-cycle")
+            );
+
+            let run_id = claim.last_run_id.as_deref().expect("last run id");
+            let run_store = RunStore::new(global.join("runs"));
+            let run = run_store.load(run_id).unwrap();
+            assert_eq!(run.workflow_name, "phase-delivery-cycle");
+        });
     }
 
-    #[tokio::test]
-    async fn tick_uses_polled_wake_events_to_resume_await_external_claims() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_uses_polled_wake_events_to_resume_await_external_claims() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let issues_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_body);
-        });
-        let issue_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issue_body.clone());
-        });
-        let events_body = serde_json::json!([
-            {
-                "id": "evt-123",
-                "type": "IssuesEvent",
-                "created_at": "2026-05-08T20:10:00Z",
-                "payload": {
-                    "action": "labeled",
-                    "issue": { "number": 123 }
+            let server = MockServer::start();
+            let issues_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_body);
+            });
+            let issue_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issue_body.clone());
+            });
+            let events_body = serde_json::json!([
+                {
+                    "id": "evt-123",
+                    "type": "IssuesEvent",
+                    "created_at": "2026-05-08T20:10:00Z",
+                    "payload": {
+                        "action": "labeled",
+                        "issue": { "number": 123 }
+                    }
                 }
-            }
-        ]);
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/events");
-            then.status(200)
-                .header("content-type", "application/json")
-                .header("etag", "\"wake-1\"")
-                .json_body(events_body.clone());
-        });
+            ]);
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/events");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .header("etag", "\"wake-1\"")
+                    .json_body(events_body.clone());
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -14813,139 +14844,141 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(project.join(".rupu/config.toml"))
-            .unwrap()
-            .write_all(b"\n[triggers]\npoll_sources = [\"github:Section9Labs/rupu\"]\n")
-            .unwrap();
+            );
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(project.join(".rupu/config.toml"))
+                .unwrap()
+                .write_all(b"\n[triggers]\npoll_sources = [\"github:Section9Labs/rupu\"]\n")
+                .unwrap();
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: "github:Section9Labs/rupu/issues/123".into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::AwaitExternal,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: None,
-                last_error: None,
-                last_summary: None,
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
-                ),
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            })
-            .unwrap();
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: "github:Section9Labs/rupu/issues/123".into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::AwaitExternal,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: None,
+                    last_error: None,
+                    last_summary: None,
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .unwrap();
 
-        let cursor_file = autoflow_cursor_path(
-            &paths::autoflow_event_cursors_dir(&global),
-            &rupu_scm::EventSourceRef::Repo {
-                repo: rupu_scm::RepoRef {
-                    platform: rupu_scm::Platform::Github,
-                    owner: "Section9Labs".into(),
-                    repo: "rupu".into(),
+            let cursor_file = autoflow_cursor_path(
+                &paths::autoflow_event_cursors_dir(&global),
+                &rupu_scm::EventSourceRef::Repo {
+                    repo: rupu_scm::RepoRef {
+                        platform: rupu_scm::Platform::Github,
+                        owner: "Section9Labs".into(),
+                        repo: "rupu".into(),
+                    },
                 },
-            },
-        );
-        write_cursor(&cursor_file, "etag:|since:2026-05-08T19:00:00Z").unwrap();
+            );
+            write_cursor(&cursor_file, "etag:|since:2026-05-08T19:00:00Z").unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
 
-        tick_with_resolver(resolver).await.unwrap();
+            tick_with_resolver(resolver).await.unwrap();
 
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        assert!(claim.last_run_id.is_some());
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            assert!(claim.last_run_id.is_some());
+        });
     }
 
-    #[tokio::test]
-    async fn tick_uses_webhook_wake_events_to_resume_await_external_claims() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_uses_webhook_wake_events_to_resume_await_external_claims() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let issues_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issues_body);
-        });
-        let issue_body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(issue_body.clone());
-        });
+            let server = MockServer::start();
+            let issues_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issues_body);
+            });
+            let issue_body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issue_get_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(issue_body.clone());
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -14974,342 +15007,348 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
+            );
 
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: "github:Section9Labs/rupu/issues/123".into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::AwaitExternal,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: None,
+                    last_error: None,
+                    last_summary: None,
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .unwrap();
+
+            let wake_store = WakeStore::new(paths::autoflow_wakes_dir(&global));
+            wake_store
+                .enqueue(
+                    autoflow_wake::wake_request_from_webhook(&rupu_webhook::WebhookEvent {
+                        source: rupu_webhook::WebhookSource::Github,
+                        event_id: "github.issue.labeled".into(),
+                        delivery_id: Some("delivery-123".into()),
+                        payload: serde_json::json!({
+                            "issue": { "number": 123 },
+                            "repository": {
+                                "name": "rupu",
+                                "owner": { "login": "Section9Labs" }
+                            }
+                        }),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
+
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+
+            tick_with_resolver(resolver).await.unwrap();
+
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            let claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            assert!(claim.last_run_id.is_some());
+            assert!(wake_store.list_due(chrono::Utc::now()).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn tick_cleans_complete_claims_after_cleanup_window() {
+        crate::test_support::on_main_sized_stack(|| async {
+            let _guard = ENV_LOCK.lock().await;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
+
+            std::fs::create_dir_all(project.join(".rupu")).unwrap();
+            std::fs::write(
+                project.join(".rupu/config.toml"),
+                "[autoflow]\ncleanup_after = \"1d\"\n",
+            )
+            .unwrap();
+
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("main"),
+                )
+                .unwrap();
+
+            let worktree = ensure_issue_worktree(
                 &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
+                &paths::autoflow_worktrees_dir(&global),
+                "github:Section9Labs/rupu",
+                "github:Section9Labs/rupu/issues/42",
+                "rupu/issue-42",
                 Some("HEAD"),
             )
             .unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: "github:Section9Labs/rupu/issues/123".into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::AwaitExternal,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: None,
-                last_error: None,
-                last_summary: None,
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
-                ),
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            })
-            .unwrap();
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let issue_ref = "github:Section9Labs/rupu/issues/42";
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: issue_ref.into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::Complete,
+                    worktree_path: Some(worktree.path.display().to_string()),
+                    branch: Some("rupu/issue-42".into()),
+                    last_run_id: Some("run_done".into()),
+                    last_error: None,
+                    last_summary: None,
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: None,
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
+                })
+                .unwrap();
 
-        let wake_store = WakeStore::new(paths::autoflow_wakes_dir(&global));
-        wake_store
-            .enqueue(
-                autoflow_wake::wake_request_from_webhook(&rupu_webhook::WebhookEvent {
-                    source: rupu_webhook::WebhookSource::Github,
-                    event_id: "github.issue.labeled".into(),
-                    delivery_id: Some("delivery-123".into()),
-                    payload: serde_json::json!({
-                        "issue": { "number": 123 },
-                        "repository": {
-                            "name": "rupu",
-                            "owner": { "login": "Section9Labs" }
-                        }
-                    }),
+            std::env::set_var("RUPU_HOME", &global);
+            tick_with_resolver(Arc::new(InMemoryResolver::new()))
+                .await
+                .unwrap();
+            std::env::remove_var("RUPU_HOME");
+
+            assert!(claim_store.load(issue_ref).unwrap().is_none());
+            assert!(!worktree.path.exists());
+        });
+    }
+
+    #[test]
+    fn tick_reaps_stale_orphan_lock_and_runs_cycle() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
+
+            let server = MockServer::start();
+            let body = std::fs::read_to_string(format!(
+                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .replace("section9labs", "Section9Labs");
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            });
+
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
+autoflow:
+  enabled: true
+  priority: 100
+  selector:
+    states: ["open"]
+    labels_all: ["bug"]
+  reconcile_every: "10m"
+  claim:
+    ttl: "3h"
+  workspace:
+    strategy: worktree
+    branch: "rupu/issue-{{ issue.number }}"
+  outcome:
+    output: result
+contracts:
+  outputs:
+    result:
+      from_step: decide
+      format: json
+      schema: autoflow_outcome_v1
+steps:
+  - id: decide
+    agent: echo
+    actions: []
+    prompt: "issue={{ issue.number }}"
+"#,
+            );
+
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let issue_ref = "github:Section9Labs/rupu/issues/123";
+            let issue_dir = paths::autoflow_claims_dir(&global)
+                .join(rupu_workspace::autoflow_claim_store::issue_key(issue_ref));
+            std::fs::create_dir_all(&issue_dir).unwrap();
+            std::fs::write(
+                issue_dir.join(".lock"),
+                toml::to_string(&rupu_workspace::ActiveLockRecord {
+                    owner: "stale-owner".into(),
+                    acquired_at: "2026-05-08T20:00:00Z".into(),
+                    lease_expires_at: Some("2000-01-01T00:00:00Z".into()),
                 })
                 .unwrap(),
             )
             .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
 
-        tick_with_resolver(resolver).await.unwrap();
+            tick_with_resolver(resolver).await.unwrap();
 
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
 
-        let claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        assert!(claim.last_run_id.is_some());
-        assert!(wake_store.list_due(chrono::Utc::now()).unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn tick_cleans_complete_claims_after_cleanup_window() {
-        let _guard = ENV_LOCK.lock().await;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
-
-        std::fs::create_dir_all(project.join(".rupu")).unwrap();
-        std::fs::write(
-            project.join(".rupu/config.toml"),
-            "[autoflow]\ncleanup_after = \"1d\"\n",
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("main"),
-            )
-            .unwrap();
-
-        let worktree = ensure_issue_worktree(
-            &project,
-            &paths::autoflow_worktrees_dir(&global),
-            "github:Section9Labs/rupu",
-            "github:Section9Labs/rupu/issues/42",
-            "rupu/issue-42",
-            Some("HEAD"),
-        )
-        .unwrap();
-
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let issue_ref = "github:Section9Labs/rupu/issues/42";
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: issue_ref.into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::Complete,
-                worktree_path: Some(worktree.path.display().to_string()),
-                branch: Some("rupu/issue-42".into()),
-                last_run_id: Some("run_done".into()),
-                last_error: None,
-                last_summary: None,
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: None,
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339(),
-            })
-            .unwrap();
-
-        std::env::set_var("RUPU_HOME", &global);
-        tick_with_resolver(Arc::new(InMemoryResolver::new()))
-            .await
-            .unwrap();
-        std::env::remove_var("RUPU_HOME");
-
-        assert!(claim_store.load(issue_ref).unwrap().is_none());
-        assert!(!worktree.path.exists());
-    }
-
-    #[tokio::test]
-    async fn tick_reaps_stale_orphan_lock_and_runs_cycle() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
-
-        let server = MockServer::start();
-        let body = std::fs::read_to_string(format!(
-            "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-        .replace("section9labs", "Section9Labs");
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(body);
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let claim = claim_store.load(issue_ref).unwrap().unwrap();
+            assert_eq!(claim.status, ClaimStatus::Complete);
+            assert!(claim.last_run_id.is_some());
+            assert!(!issue_dir.join(".lock").exists());
         });
-
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
-autoflow:
-  enabled: true
-  priority: 100
-  selector:
-    states: ["open"]
-    labels_all: ["bug"]
-  reconcile_every: "10m"
-  claim:
-    ttl: "3h"
-  workspace:
-    strategy: worktree
-    branch: "rupu/issue-{{ issue.number }}"
-  outcome:
-    output: result
-contracts:
-  outputs:
-    result:
-      from_step: decide
-      format: json
-      schema: autoflow_outcome_v1
-steps:
-  - id: decide
-    agent: echo
-    actions: []
-    prompt: "issue={{ issue.number }}"
-"#,
-        );
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
-
-        let issue_ref = "github:Section9Labs/rupu/issues/123";
-        let issue_dir = paths::autoflow_claims_dir(&global)
-            .join(rupu_workspace::autoflow_claim_store::issue_key(issue_ref));
-        std::fs::create_dir_all(&issue_dir).unwrap();
-        std::fs::write(
-            issue_dir.join(".lock"),
-            toml::to_string(&rupu_workspace::ActiveLockRecord {
-                owner: "stale-owner".into(),
-                acquired_at: "2026-05-08T20:00:00Z".into(),
-                lease_expires_at: Some("2000-01-01T00:00:00Z".into()),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
-
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-
-        tick_with_resolver(resolver).await.unwrap();
-
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let claim = claim_store.load(issue_ref).unwrap().unwrap();
-        assert_eq!(claim.status, ClaimStatus::Complete);
-        assert!(claim.last_run_id.is_some());
-        assert!(!issue_dir.join(".lock").exists());
     }
 
-    #[tokio::test]
-    async fn tick_ignores_complete_claims_when_enforcing_max_active() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_ignores_complete_claims_when_enforcing_max_active() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let mut issues: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(format!(
-                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let base_issue = issues.as_array().unwrap()[0].clone();
-        let mut issue_123 = base_issue.clone();
-        issue_123["repository_url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
-        issue_123["html_url"] =
-            serde_json::json!("https://github.com/Section9Labs/rupu/issues/123");
-        issue_123["url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/123");
-        issue_123["number"] = serde_json::json!(123);
-        let mut issue_124 = issue_123.clone();
-        issue_124["html_url"] =
-            serde_json::json!("https://github.com/Section9Labs/rupu/issues/124");
-        issue_124["url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/124");
-        issue_124["number"] = serde_json::json!(124);
-        issue_124["title"] = serde_json::json!("Add missing regression");
-        issue_124["updated_at"] = serde_json::json!("2026-05-03T09:00:00Z");
-        issues = serde_json::json!([issue_123, issue_124]);
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .json_body(issues.clone());
-        });
+            let server = MockServer::start();
+            let mut issues: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(format!(
+                    "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let base_issue = issues.as_array().unwrap()[0].clone();
+            let mut issue_123 = base_issue.clone();
+            issue_123["repository_url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
+            issue_123["html_url"] =
+                serde_json::json!("https://github.com/Section9Labs/rupu/issues/123");
+            issue_123["url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/123");
+            issue_123["number"] = serde_json::json!(123);
+            let mut issue_124 = issue_123.clone();
+            issue_124["html_url"] =
+                serde_json::json!("https://github.com/Section9Labs/rupu/issues/124");
+            issue_124["url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/124");
+            issue_124["number"] = serde_json::json!(124);
+            issue_124["title"] = serde_json::json!("Add missing regression");
+            issue_124["updated_at"] = serde_json::json!("2026-05-03T09:00:00Z");
+            issues = serde_json::json!([issue_123, issue_124]);
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(issues.clone());
+            });
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
 autoflow:
   enabled: true
   priority: 100
@@ -15337,11 +15376,11 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
-        std::fs::write(
-            project.join(".rupu/config.toml"),
-            format!(
-                r#"[autoflow]
+            );
+            std::fs::write(
+                project.join(".rupu/config.toml"),
+                format!(
+                    r#"[autoflow]
 enabled = true
 permission_mode = "bypass"
 strict_templates = true
@@ -15350,327 +15389,331 @@ max_active = 1
 [scm.github]
 base_url = "{}"
 "#,
-                server.base_url()
-            ),
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
-
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: "github:Section9Labs/rupu/issues/123".into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::Complete,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: Some("run_123".into()),
-                last_error: None,
-                last_summary: None,
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: None,
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            })
-            .unwrap();
-
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
-
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-
-        tick_with_resolver(resolver).await.unwrap();
-
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        let new_claim = claim_store
-            .load("github:Section9Labs/rupu/issues/124")
-            .unwrap()
-            .unwrap();
-        assert_eq!(new_claim.status, ClaimStatus::Complete);
-        assert!(new_claim.last_run_id.is_some());
-    }
-
-    #[tokio::test]
-    async fn tick_frees_capacity_after_existing_claim_completes() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
-
-        let server = MockServer::start();
-        let mut issues: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(format!(
-                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let base_issue = issues.as_array().unwrap()[0].clone();
-        let mut issue_123 = base_issue.clone();
-        issue_123["repository_url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
-        issue_123["html_url"] =
-            serde_json::json!("https://github.com/Section9Labs/rupu/issues/123");
-        issue_123["url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/123");
-        issue_123["number"] = serde_json::json!(123);
-        issue_123["updated_at"] = serde_json::json!("2026-05-01T09:00:00Z");
-        let mut issue_124 = issue_123.clone();
-        issue_124["html_url"] =
-            serde_json::json!("https://github.com/Section9Labs/rupu/issues/124");
-        issue_124["url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/124");
-        issue_124["number"] = serde_json::json!(124);
-        issue_124["title"] = serde_json::json!("Add missing regression");
-        issue_124["updated_at"] = serde_json::json!("2026-05-03T09:00:00Z");
-        issues = serde_json::json!([issue_123.clone(), issue_124]);
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .json_body(issues.clone());
-        });
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
-            then.status(200)
-                .header("content-type", "application/json")
-                .json_body(issue_123.clone());
-        });
-
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "issue-supervisor-dispatch",
-            r#"name: issue-supervisor-dispatch
-autoflow:
-  enabled: true
-  priority: 100
-  selector:
-    states: ["open"]
-    labels_all: ["bug"]
-    limit: 100
-  reconcile_every: "10m"
-  claim:
-    ttl: "3h"
-  workspace:
-    strategy: worktree
-    branch: "rupu/issue-{{ issue.number }}"
-  outcome:
-    output: result
-contracts:
-  outputs:
-    result:
-      from_step: decide
-      format: json
-      schema: autoflow_outcome_v1
-steps:
-  - id: decide
-    agent: echo
-    actions: []
-    prompt: "issue={{ issue.number }}"
-"#,
-        );
-        std::fs::write(
-            project.join(".rupu/config.toml"),
-            format!(
-                r#"[autoflow]
-enabled = true
-permission_mode = "bypass"
-strict_templates = true
-max_active = 1
-
-[scm.github]
-base_url = "{}"
-"#,
-                server.base_url()
-            ),
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
-            )
-            .unwrap();
-
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        claim_store
-            .save(&AutoflowClaimRecord {
-                issue_ref: "github:Section9Labs/rupu/issues/123".into(),
-                repo_ref: "github:Section9Labs/rupu".into(),
-                source_ref: None,
-                issue_display_ref: None,
-                issue_title: None,
-                issue_url: None,
-                issue_state_name: None,
-                issue_tracker: None,
-                workflow: "issue-supervisor-dispatch".into(),
-                status: ClaimStatus::AwaitExternal,
-                worktree_path: Some(project.display().to_string()),
-                branch: Some("rupu/issue-123".into()),
-                last_run_id: None,
-                last_error: None,
-                last_summary: None,
-                pr_url: None,
-                artifacts: None,
-                artifact_manifest_path: None,
-                next_retry_at: None,
-                claim_owner: None,
-                lease_expires_at: Some(
-                    (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    server.base_url()
                 ),
-                pending_dispatch: None,
-                contenders: vec![],
-                updated_at: (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
-            })
-            .unwrap();
-
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
             )
-            .await;
-
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
-
-        tick_with_resolver(resolver).await.unwrap();
-
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
-
-        let claim_123 = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
             .unwrap();
-        let claim_124 = claim_store
-            .load("github:Section9Labs/rupu/issues/124")
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim_123.status, ClaimStatus::Complete);
-        assert_eq!(claim_124.status, ClaimStatus::Complete);
-        assert!(claim_123.last_run_id.is_some());
-        assert!(claim_124.last_run_id.is_some());
+
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: "github:Section9Labs/rupu/issues/123".into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::Complete,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: Some("run_123".into()),
+                    last_error: None,
+                    last_summary: None,
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: None,
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .unwrap();
+
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
+
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+
+            tick_with_resolver(resolver).await.unwrap();
+
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            let new_claim = claim_store
+                .load("github:Section9Labs/rupu/issues/124")
+                .unwrap()
+                .unwrap();
+            assert_eq!(new_claim.status, ClaimStatus::Complete);
+            assert!(new_claim.last_run_id.is_some());
+        });
     }
 
-    #[tokio::test]
-    async fn tick_continues_after_issue_level_failure() {
-        ensure_crypto_provider();
-        let _guard = ENV_LOCK.lock().await;
+    #[test]
+    fn tick_frees_capacity_after_existing_claim_completes() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        init_git_repo(&project);
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
 
-        let server = MockServer::start();
-        let mut issues: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(format!(
-                "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let base_issue = issues.as_array().unwrap()[0].clone();
-        let mut issue_123 = base_issue.clone();
-        issue_123["repository_url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
-        issue_123["html_url"] =
-            serde_json::json!("https://github.com/Section9Labs/rupu/issues/123");
-        issue_123["url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/123");
-        issue_123["number"] = serde_json::json!(123);
-        issue_123["labels"] = serde_json::json!([{
-            "id": 2,
-            "node_id": "LA_2",
-            "url": "https://api.github.com/repos/Section9Labs/rupu/labels/bad",
-            "name": "bad",
-            "color": "5319e7",
-            "default": false
-        }]);
-        let mut issue_124 = base_issue.clone();
-        issue_124["repository_url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
-        issue_124["html_url"] =
-            serde_json::json!("https://github.com/Section9Labs/rupu/issues/124");
-        issue_124["url"] =
-            serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/124");
-        issue_124["number"] = serde_json::json!(124);
-        issue_124["title"] = serde_json::json!("Valid autoflow issue");
-        issue_124["updated_at"] = serde_json::json!("2026-05-03T09:00:00Z");
-        issue_124["labels"] = serde_json::json!([{
-            "id": 1,
-            "node_id": "LA_1",
-            "url": "https://api.github.com/repos/Section9Labs/rupu/labels/bug",
-            "name": "bug",
-            "color": "d73a4a",
-            "default": true
-        }]);
-        issues = serde_json::json!([issue_123, issue_124]);
-        server.mock(|when, then| {
-            when.method(GET).path("/repos/Section9Labs/rupu/issues");
-            then.status(200)
-                .header("content-type", "application/json")
-                .json_body(issues.clone());
+            let server = MockServer::start();
+            let mut issues: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(format!(
+                    "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let base_issue = issues.as_array().unwrap()[0].clone();
+            let mut issue_123 = base_issue.clone();
+            issue_123["repository_url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
+            issue_123["html_url"] =
+                serde_json::json!("https://github.com/Section9Labs/rupu/issues/123");
+            issue_123["url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/123");
+            issue_123["number"] = serde_json::json!(123);
+            issue_123["updated_at"] = serde_json::json!("2026-05-01T09:00:00Z");
+            let mut issue_124 = issue_123.clone();
+            issue_124["html_url"] =
+                serde_json::json!("https://github.com/Section9Labs/rupu/issues/124");
+            issue_124["url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/124");
+            issue_124["number"] = serde_json::json!(124);
+            issue_124["title"] = serde_json::json!("Add missing regression");
+            issue_124["updated_at"] = serde_json::json!("2026-05-03T09:00:00Z");
+            issues = serde_json::json!([issue_123.clone(), issue_124]);
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(issues.clone());
+            });
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues/123");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(issue_123.clone());
+            });
+
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "issue-supervisor-dispatch",
+                r#"name: issue-supervisor-dispatch
+autoflow:
+  enabled: true
+  priority: 100
+  selector:
+    states: ["open"]
+    labels_all: ["bug"]
+    limit: 100
+  reconcile_every: "10m"
+  claim:
+    ttl: "3h"
+  workspace:
+    strategy: worktree
+    branch: "rupu/issue-{{ issue.number }}"
+  outcome:
+    output: result
+contracts:
+  outputs:
+    result:
+      from_step: decide
+      format: json
+      schema: autoflow_outcome_v1
+steps:
+  - id: decide
+    agent: echo
+    actions: []
+    prompt: "issue={{ issue.number }}"
+"#,
+            );
+            std::fs::write(
+                project.join(".rupu/config.toml"),
+                format!(
+                    r#"[autoflow]
+enabled = true
+permission_mode = "bypass"
+strict_templates = true
+max_active = 1
+
+[scm.github]
+base_url = "{}"
+"#,
+                    server.base_url()
+                ),
+            )
+            .unwrap();
+
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            claim_store
+                .save(&AutoflowClaimRecord {
+                    issue_ref: "github:Section9Labs/rupu/issues/123".into(),
+                    repo_ref: "github:Section9Labs/rupu".into(),
+                    source_ref: None,
+                    issue_display_ref: None,
+                    issue_title: None,
+                    issue_url: None,
+                    issue_state_name: None,
+                    issue_tracker: None,
+                    workflow: "issue-supervisor-dispatch".into(),
+                    status: ClaimStatus::AwaitExternal,
+                    worktree_path: Some(project.display().to_string()),
+                    branch: Some("rupu/issue-123".into()),
+                    last_run_id: None,
+                    last_error: None,
+                    last_summary: None,
+                    pr_url: None,
+                    artifacts: None,
+                    artifact_manifest_path: None,
+                    next_retry_at: None,
+                    claim_owner: None,
+                    lease_expires_at: Some(
+                        (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339(),
+                    ),
+                    pending_dispatch: None,
+                    contenders: vec![],
+                    updated_at: (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+                })
+                .unwrap();
+
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
+
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+
+            tick_with_resolver(resolver).await.unwrap();
+
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            let claim_123 = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            let claim_124 = claim_store
+                .load("github:Section9Labs/rupu/issues/124")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim_123.status, ClaimStatus::Complete);
+            assert_eq!(claim_124.status, ClaimStatus::Complete);
+            assert!(claim_123.last_run_id.is_some());
+            assert!(claim_124.last_run_id.is_some());
         });
+    }
 
-        write_autoflow_project(
-            &project,
-            &server.base_url(),
-            "good-autoflow",
-            r#"name: good-autoflow
+    #[test]
+    fn tick_continues_after_issue_level_failure() {
+        crate::test_support::on_main_sized_stack(|| async {
+            ensure_crypto_provider();
+            let _guard = ENV_LOCK.lock().await;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("home");
+            let project = tmp.path().join("repo");
+            init_git_repo(&project);
+
+            let server = MockServer::start();
+            let mut issues: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(format!(
+                    "{}/../rupu-scm/tests/fixtures/github/issues_list_happy.json",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let base_issue = issues.as_array().unwrap()[0].clone();
+            let mut issue_123 = base_issue.clone();
+            issue_123["repository_url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
+            issue_123["html_url"] =
+                serde_json::json!("https://github.com/Section9Labs/rupu/issues/123");
+            issue_123["url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/123");
+            issue_123["number"] = serde_json::json!(123);
+            issue_123["labels"] = serde_json::json!([{
+                "id": 2,
+                "node_id": "LA_2",
+                "url": "https://api.github.com/repos/Section9Labs/rupu/labels/bad",
+                "name": "bad",
+                "color": "5319e7",
+                "default": false
+            }]);
+            let mut issue_124 = base_issue.clone();
+            issue_124["repository_url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu");
+            issue_124["html_url"] =
+                serde_json::json!("https://github.com/Section9Labs/rupu/issues/124");
+            issue_124["url"] =
+                serde_json::json!("https://api.github.com/repos/Section9Labs/rupu/issues/124");
+            issue_124["number"] = serde_json::json!(124);
+            issue_124["title"] = serde_json::json!("Valid autoflow issue");
+            issue_124["updated_at"] = serde_json::json!("2026-05-03T09:00:00Z");
+            issue_124["labels"] = serde_json::json!([{
+                "id": 1,
+                "node_id": "LA_1",
+                "url": "https://api.github.com/repos/Section9Labs/rupu/labels/bug",
+                "name": "bug",
+                "color": "d73a4a",
+                "default": true
+            }]);
+            issues = serde_json::json!([issue_123, issue_124]);
+            server.mock(|when, then| {
+                when.method(GET).path("/repos/Section9Labs/rupu/issues");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(issues.clone());
+            });
+
+            write_autoflow_project(
+                &project,
+                &server.base_url(),
+                "good-autoflow",
+                r#"name: good-autoflow
 autoflow:
   enabled: true
   priority: 100
@@ -15697,10 +15740,10 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        );
-        std::fs::write(
-            project.join(".rupu/workflows/bad-autoflow.yaml"),
-            r#"name: bad-autoflow
+            );
+            std::fs::write(
+                project.join(".rupu/workflows/bad-autoflow.yaml"),
+                r#"name: bad-autoflow
 autoflow:
   enabled: true
   priority: 100
@@ -15727,11 +15770,11 @@ steps:
     actions: []
     prompt: "issue={{ issue.number }}"
 "#,
-        )
-        .unwrap();
-        std::fs::write(
-            project.join(".rupu/contracts/bad_outcome_v1.json"),
-            r#"{
+            )
+            .unwrap();
+            std::fs::write(
+                project.join(".rupu/contracts/bad_outcome_v1.json"),
+                r#"{
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "bad_outcome_v1",
   "type": "object",
@@ -15747,58 +15790,59 @@ steps:
   },
   "additionalProperties": false
 }"#,
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(&global).unwrap();
-        let repo_store = RepoRegistryStore {
-            root: paths::repos_dir(&global),
-        };
-        repo_store
-            .upsert(
-                "github:Section9Labs/rupu",
-                &project,
-                Some("https://github.com/Section9Labs/rupu.git"),
-                Some("HEAD"),
             )
             .unwrap();
 
-        let resolver = Arc::new(InMemoryResolver::new());
-        resolver
-            .put(
-                rupu_auth::backend::ProviderId::Github,
-                AuthMode::ApiKey,
-                StoredCredential::api_key("ghp_test"),
-            )
-            .await;
+            std::fs::create_dir_all(&global).unwrap();
+            let repo_store = RepoRegistryStore {
+                root: paths::repos_dir(&global),
+            };
+            repo_store
+                .upsert(
+                    "github:Section9Labs/rupu",
+                    &project,
+                    Some("https://github.com/Section9Labs/rupu.git"),
+                    Some("HEAD"),
+                )
+                .unwrap();
 
-        std::env::set_var("RUPU_HOME", &global);
-        std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
+            let resolver = Arc::new(InMemoryResolver::new());
+            resolver
+                .put(
+                    rupu_auth::backend::ProviderId::Github,
+                    AuthMode::ApiKey,
+                    StoredCredential::api_key("ghp_test"),
+                )
+                .await;
 
-        tick_with_resolver(resolver).await.unwrap();
+            std::env::set_var("RUPU_HOME", &global);
+            std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", COMPLETE_SCRIPT);
 
-        std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-        std::env::remove_var("RUPU_HOME");
+            tick_with_resolver(resolver).await.unwrap();
 
-        let claim_store = AutoflowClaimStore {
-            root: paths::autoflow_claims_dir(&global),
-        };
-        let bad_claim = claim_store
-            .load("github:Section9Labs/rupu/issues/123")
-            .unwrap()
-            .unwrap();
-        let good_claim = claim_store
-            .load("github:Section9Labs/rupu/issues/124")
-            .unwrap()
-            .unwrap();
-        assert_eq!(bad_claim.status, ClaimStatus::Blocked);
-        assert!(bad_claim
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("output failed schema"));
-        assert_eq!(good_claim.status, ClaimStatus::Complete);
-        assert!(good_claim.last_run_id.is_some());
+            std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
+            std::env::remove_var("RUPU_HOME");
+
+            let claim_store = AutoflowClaimStore {
+                root: paths::autoflow_claims_dir(&global),
+            };
+            let bad_claim = claim_store
+                .load("github:Section9Labs/rupu/issues/123")
+                .unwrap()
+                .unwrap();
+            let good_claim = claim_store
+                .load("github:Section9Labs/rupu/issues/124")
+                .unwrap()
+                .unwrap();
+            assert_eq!(bad_claim.status, ClaimStatus::Blocked);
+            assert!(bad_claim
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("output failed schema"));
+            assert_eq!(good_claim.status, ClaimStatus::Complete);
+            assert!(good_claim.last_run_id.is_some());
+        });
     }
 
     // ---- PR autoflow seam + collection --------------------------------------
