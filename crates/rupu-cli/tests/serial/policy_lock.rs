@@ -60,7 +60,7 @@ async fn run_writer(global_home: &std::path::Path, project: &std::path::Path) {
     let restore_cwd = std::env::current_dir().unwrap();
     std::env::set_current_dir(project).unwrap();
 
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "writer".into(),

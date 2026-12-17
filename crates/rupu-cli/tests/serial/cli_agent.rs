@@ -22,7 +22,7 @@ async fn agent_list_shows_global_and_project_with_chips() {
     std::env::set_var("RUPU_HOME", global.path());
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec!["rupu".into(), "agent".into(), "list".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "agent".into(), "list".into()]).await;
 
     // Reset cwd to a stable path before project tempdir is dropped.
     std::env::set_current_dir(tmp.path()).unwrap();
@@ -50,7 +50,7 @@ async fn agent_show_prints_body() {
     // Use tmp.path() as cwd — it has a .rupu/ subdir but that's fine; the
     // global path already contains agent x.
     std::env::set_current_dir(tmp.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "agent".into(),
         "show".into(),
@@ -72,7 +72,7 @@ async fn agent_show_missing_exits_nonzero() {
     let tmp = assert_fs::TempDir::new().unwrap();
     std::env::set_var("RUPU_HOME", tmp.path());
     std::env::set_current_dir(tmp.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "agent".into(),
         "show".into(),

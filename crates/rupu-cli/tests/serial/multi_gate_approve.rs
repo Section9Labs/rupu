@@ -74,7 +74,7 @@ fn runs(marker: &std::path::Path) -> usize {
 async fn rupu(args: &[&str]) {
     let mut argv = vec!["rupu".to_string()];
     argv.extend(args.iter().map(|a| a.to_string()));
-    let _exit = rupu_cli::run(argv).await;
+    let _exit = crate::rupu(argv).await;
 }
 
 /// Launch the workflow: `fanout` parks both gates in one wave.
