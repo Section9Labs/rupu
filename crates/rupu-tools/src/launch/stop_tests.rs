@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Exact-parent child wait cancellation. The tool cannot assert child cleanup;
 //! that remains the launcher owner's subsequent finish/drain responsibility.
 use super::*;
