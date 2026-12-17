@@ -72,6 +72,11 @@ pub struct TokenTotals {
     pub by_model: BTreeMap<(String, String), Tokens>,
     /// The sum over every model.
     pub total: Tokens,
+    /// The same calls per `(provider, model)` as fold rows, each call
+    /// classified by its model's built-in long-context boundary as it is
+    /// recorded — what [`price_totals`] prices, so a call past the boundary
+    /// bills at its long tier even after it is summed.
+    pub rows: BTreeMap<(String, String), rupu_transcript::UsageRow>,
 }
 
 impl TokenTotals {
@@ -82,11 +87,31 @@ impl TokenTotals {
             cached: row.cached_tokens,
             cache_write: row.cache_write_tokens,
         };
-        self.by_model
-            .entry((row.provider.clone(), row.model.clone()))
-            .or_default()
-            .add(&t);
+        let key = (row.provider.clone(), row.model.clone());
+        self.by_model.entry(key.clone()).or_default().add(&t);
         self.total.add(&t);
+        let boundary = rupu_config::pricing::long_context_boundary(&row.provider, &row.model);
+        self.rows
+            .entry(key)
+            .or_insert_with(|| rupu_transcript::UsageRow {
+                provider: row.provider.clone(),
+                model: row.model.clone(),
+                ..Default::default()
+            })
+            .add_call(
+                &rupu_transcript::CallUsage {
+                    tokens: rupu_transcript::TierTokens {
+                        input: row.input_tokens,
+                        output: row.output_tokens,
+                        cached: row.cached_tokens,
+                        cache_write: row.cache_write_tokens,
+                        cache_write_long: row.cache_write_long_tokens,
+                    },
+                    cache_write_unreported: row.cache_write_unreported,
+                    served_model: row.served_model.clone(),
+                },
+                boundary,
+            );
     }
 }
 
@@ -178,8 +203,9 @@ pub(crate) fn price_totals(totals: &TokenTotals, pricing: &PricingConfig) -> Pri
         ..PricedSpend::default()
     };
     for ((provider, model), t) in &totals.by_model {
-        match lookup(pricing, provider, model, "") {
-            Some(p) => out.usd += p.cost_usd(t.input, t.output, t.cached, t.cache_write),
+        let row = totals.rows.get(&(provider.clone(), model.clone()));
+        match row.and_then(|r| rupu_orchestrator::usage_summary::price_row(pricing, r)) {
+            Some(c) => out.usd += c.usd,
             None if t.billable() > 0 => out.unpriced.push(UnpricedModel {
                 provider: provider.clone(),
                 model: model.clone(),
@@ -334,6 +360,31 @@ mod tests {
 
     fn key(provider: &str, model: &str) -> (String, String) {
         (provider.to_string(), model.to_string())
+    }
+
+    #[test]
+    fn a_budget_prices_each_call_at_its_own_long_context_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        write_ledger(
+            &path,
+            &[
+                row("a", "openai-codex", "gpt-6-astra", 300_000, 3_500, 0, 0),
+                row("b", "openai-codex", "gpt-6-astra", 100_000, 3_500, 0, 0),
+            ],
+        );
+        let pricing = PricingConfig::default();
+        let price = lookup(&pricing, "openai-codex", "gpt-6-astra", "").unwrap();
+        let call = |input, output| rupu_config::CallTokens {
+            input,
+            output,
+            ..Default::default()
+        };
+        let want = price.cost_usd_call(&call(300_000, 3_500)).usd
+            + price.cost_usd_call(&call(100_000, 3_500)).usd;
+        let spend = price_ledgers(&[path], &pricing);
+        assert!((spend.usd - want).abs() < 1e-9, "{} vs {want}", spend.usd);
+        assert_eq!(spend.tokens, 407_000);
     }
 
     #[test]

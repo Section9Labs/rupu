@@ -2591,29 +2591,26 @@ impl LiveUsageTally {
         agent: &str,
         ev: &rupu_transcript::Event,
     ) -> bool {
-        let rupu_transcript::Event::Usage {
-            provider,
-            model,
-            input_tokens,
-            output_tokens,
-            cached_tokens,
-            cache_write_tokens,
-            ..
-        } = ev
-        else {
+        if !matches!(ev, rupu_transcript::Event::Usage { .. }) {
+            return false;
+        }
+        let Some((provider, model, call)) = rupu_transcript::call_usage(ev.clone()) else {
             return false;
         };
-        let (input, output, cached, cache_write) = (
-            u64::from(*input_tokens),
-            u64::from(*output_tokens),
-            u64::from(*cached_tokens),
-            u64::from(*cache_write_tokens),
-        );
-        self.input += input;
-        self.output += output;
-        if let Some(price) = rupu_config::pricing::lookup(pricing, provider, model, agent) {
-            self.cost =
-                Some(self.cost.unwrap_or(0.0) + price.cost_usd(input, output, cached, cache_write));
+        let t = call.tokens;
+        self.input += t.input;
+        self.output += t.output;
+        if let Some(price) = rupu_config::pricing::lookup(pricing, &provider, &model, agent) {
+            // Priced per call, so a call past the model's long-context
+            // boundary bills at its long tier.
+            let c = price.cost_usd_call(&rupu_config::CallTokens {
+                input: t.input,
+                output: t.output,
+                cached: t.cached,
+                cache_write: t.cache_write,
+                cache_write_long: t.cache_write_long,
+            });
+            self.cost = Some(self.cost.unwrap_or(0.0) + c.usd);
         }
         true
     }

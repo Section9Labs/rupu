@@ -414,18 +414,33 @@ fn session_usage_from_totals(
     pricing: &rupu_config::PricingConfig,
 ) -> crate::usage::UsageSummary {
     let total_tokens = dto.total_tokens_in + dto.total_tokens_out;
-    let cost_usd =
+    // Stored totals carry no per-call sizes: the largest recorded turn
+    // bounds them (else the session total), so on a model with a
+    // long-context tier the cost is partial when a call could have crossed
+    // its boundary.
+    let largest_turn = dto
+        .runs
+        .iter()
+        .map(|r| r.total_tokens_in)
+        .max()
+        .unwrap_or(dto.total_tokens_in);
+    let cost =
         rupu_config::pricing::lookup(pricing, &dto.provider_name, &dto.model, &dto.agent_name).map(
             |p| {
-                p.cost_usd(
-                    dto.total_tokens_in,
-                    dto.total_tokens_out,
-                    dto.total_tokens_cached,
-                    // A session's own totals carry no cache-write count.
-                    0,
-                )
+                p.cost_bucket(&rupu_config::TieredBucket {
+                    all: rupu_config::CallTokens {
+                        input: dto.total_tokens_in,
+                        output: dto.total_tokens_out,
+                        cached: dto.total_tokens_cached,
+                        // A session's own totals carry no cache-write count.
+                        ..Default::default()
+                    },
+                    max_call_input: Some(largest_turn),
+                    ..Default::default()
+                })
             },
         );
+    let cost_usd = cost.map(|c| c.usd);
     crate::usage::UsageSummary {
         input_tokens: dto.total_tokens_in,
         output_tokens: dto.total_tokens_out,
@@ -433,7 +448,7 @@ fn session_usage_from_totals(
         // A session's own totals carry no cache-write count.
         cache_write_tokens: 0,
         total_tokens,
-        priced: cost_usd.is_some(),
+        priced: cost.is_some_and(|c| !c.partial),
         cost_usd,
         runs: 1,
         partial: false,

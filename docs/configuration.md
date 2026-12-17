@@ -264,42 +264,79 @@ its own and falls back to the Gemini rates.
 Model ids are matched exact first, then with a trailing `[tag]` stripped
 (`claude-sonnet-4-6[1m]` → `claude-sonnet-4-6`), then with a date snapshot stripped —
 both OpenAI's `-YYYY-MM-DD` and Anthropic's compact `-YYYYMMDD`. The built-in table
-carries each vendor's standard-tier, short-context (≤200k prompt) list rate; long-context
-surcharges (OpenAI, Gemini Pro), batch/flex tiers, and regional uplifts are not modeled.
-Anthropic prompt-cache writes are modeled: the built-in Anthropic entries bill them at
-1.25x the input rate (the 5-minute TTL, rupu's only TTL). Override in config when accuracy matters.
+carries each vendor's standard-tier **list** rate. Every cost rupu shows is a list-price
+estimate: batch/flex/priority tiers, regional uplifts, negotiated discounts and credits
+are not modeled. A run is priced at the model it *asked for*; when the provider served it
+under another id (an alias resolving to a snapshot), the served id is shown next to the
+row (`served_models` in `rupu usage --format json` and the CP usage rows) but does not
+change the price. A model with no resolvable price is marked `unpriced` in
+`rupu models list` and Settings → Models: its usage would report tokens without a cost.
+
+Prompt caching is priced in three parts, each a disjoint subset of a call's input:
+cache reads (`cached_input_per_mtok`), short-lifetime cache writes
+(`cache_write_per_mtok` — Anthropic's 5-minute TTL at 1.25x input, OpenAI's 30-minute
+TTL at 1.25x input) and long-lifetime cache writes (`cache_write_long_per_mtok` —
+Anthropic's 1-hour TTL at 2x input, OpenAI's 12-hour TTL at 2.5x input). A call whose
+provider did not report its cache writes is priced as if it wrote none and the cost is
+marked partial (`*`); a reported zero is exact.
+
+**Long context.** Some models bill a whole call at a higher rate once its prompt is past a
+threshold (OpenAI's 272k-token models, Gemini Pro past 200k, some Anthropic models). The
+threshold applies **per call**: a call's prompt is its input tokens including cache reads
+and writes, and the call is priced entirely at the long rate when that prompt is *greater*
+than `above_input_tokens`. Two runs with the same token totals can therefore cost
+different amounts — one made of two 200k-token calls, the other of a 300k and a 100k
+call. Usage folds keep each call's tier, so `rupu usage`, `rupu workflow runs`, sessions,
+agentiflow budgets and the CP agree. The tier boundary rupu sorts calls by is the
+built-in one for the model; a `[pricing]` override whose `long_context` boundary
+differs from it is applied to the calls as they were sorted, and the cost is marked
+partial whenever a call could fall on the other side of the configured boundary.
 
 ```toml
 [pricing.anthropic."claude-sonnet-4-6"]
 input_per_mtok = 3.0
 output_per_mtok = 15.0
-cached_input_per_mtok = 0.30   # optional; omit to bill cached tokens at the full input rate
-cache_write_per_mtok = 3.75    # optional; omit to bill cache writes at the full input rate
+cached_input_per_mtok = 0.30      # optional; omit to bill cached tokens at the full input rate
+cache_write_per_mtok = 3.75       # optional; omit to bill cache writes at the full input rate
+cache_write_long_per_mtok = 6.0   # optional; omit to bill long-lifetime writes at cache_write_per_mtok
 
-[pricing.openai."gpt-5"]
-input_per_mtok = 1.25
-output_per_mtok = 10.0
+[pricing.openai-codex."gpt-5.6-sol"]
+input_per_mtok = 5.0
+output_per_mtok = 30.0
+cached_input_per_mtok = 0.50
+cache_write_per_mtok = 6.25
+cache_write_long_per_mtok = 12.5
+
+[pricing.openai-codex."gpt-5.6-sol".long_context]
+above_input_tokens = 272000       # a call whose prompt is larger is billed entirely below
+input_per_mtok = 10.0
+output_per_mtok = 45.0
+cached_input_per_mtok = 1.0
+cache_write_per_mtok = 12.5
+cache_write_long_per_mtok = 25.0
 
 [pricing.agents.security-reviewer]
 input_per_mtok = 3.0
 output_per_mtok = 15.0
 ```
 
-| Field                    | Type   | Required | Default | Notes |
-|--------------------------|--------|:--------:|---------|-------|
-| `input_per_mtok`         | float  | yes      | —       | USD per million input tokens |
-| `output_per_mtok`        | float  | yes      | —       | USD per million output tokens |
-| `cached_input_per_mtok`  | float  | no       | falls back to `input_per_mtok` | USD per million cached-input (cache read) tokens; `cached` is treated as a subset of `input` |
-| `cache_write_per_mtok`   | float  | no       | falls back to `input_per_mtok` | USD per million cache-write tokens; `cache_write` is a second, disjoint subset of `input` (Anthropic bills it at 1.25x input) |
+| Field                       | Type   | Required | Default | Notes |
+|-----------------------------|--------|:--------:|---------|-------|
+| `input_per_mtok`            | float  | yes      | —       | USD per million input tokens |
+| `output_per_mtok`           | float  | yes      | —       | USD per million output tokens (reasoning included, see below) |
+| `cached_input_per_mtok`     | float  | no       | falls back to `input_per_mtok` | USD per million cached-input (cache read) tokens; `cached` is treated as a subset of `input` |
+| `cache_write_per_mtok`      | float  | no       | falls back to `input_per_mtok` | USD per million short-lifetime cache-write tokens; a second, disjoint subset of `input` |
+| `cache_write_long_per_mtok` | float  | no       | falls back to `cache_write_per_mtok` (the cost then marked partial) | USD per million long-lifetime cache-write tokens (Anthropic 1h, OpenAI 12h); a subset of the cache writes |
+| `long_context`              | table  | no       | none: every call at the standard rates | The long-context tier: `above_input_tokens` (integer, required) and the same five rate keys (`input_per_mtok`, `output_per_mtok` required; the cache rates fall back as above, within the tier). Unknown keys are an error |
 
-`cost_usd(input_tokens, output_tokens, cached_tokens, cache_write_tokens)` expects `output_tokens` to
-already be the **billable** output figure. Gemini reports "thinking"/reasoning tokens
-(`thoughtsTokenCount`) outside `candidatesTokenCount`, but Google bills them at the
-output rate — that fold happens once, upstream, in `rupu-agent`'s runner
+Pricing expects `output_tokens` to already be the **billable** output figure. Gemini
+reports "thinking"/reasoning tokens (`thoughtsTokenCount`) outside
+`candidatesTokenCount`, but Google bills them at the output rate — that fold happens
+once, upstream, in `rupu-agent`'s runner
 (`billable_output_tokens = output_tokens + reasoning_tokens`), so every transcript's
 persisted `output_tokens` and every downstream cost call already include reasoning.
-There is no separate reasoning-token parameter to this function or to the `[pricing]`
-schema — passing reasoning tokens again here would double-bill them.
+There is no separate reasoning-token parameter to the price functions or to the `[pricing]`
+schema — passing reasoning tokens again would double-bill them.
 
 ---
 

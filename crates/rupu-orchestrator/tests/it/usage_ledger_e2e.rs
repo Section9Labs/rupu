@@ -319,7 +319,11 @@ async fn every_local_agent_launch_writes_ledger_rows() {
     // Every row's transcript is a real transcript containing a Usage event.
     for r in &rows {
         assert!(r.transcript.exists(), "{:?}", r.transcript);
-        let totals = rupu_transcript::aggregate(&[&r.transcript], Default::default());
+        let totals = rupu_transcript::aggregate(
+            &[&r.transcript],
+            Default::default(),
+            &rupu_transcript::no_long_context,
+        );
         assert_eq!(
             totals.iter().map(|t| t.input_tokens).sum::<u64>(),
             10,

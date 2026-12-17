@@ -97,6 +97,7 @@ fn collapse_to_single_host_row(mut body: RemoteUsageBody) -> RemoteUsageBody {
         cost_usd: s.cost_usd,
         priced: s.priced,
         runs: s.runs,
+        served_models: Vec::new(),
     }];
     body
 }
@@ -246,6 +247,10 @@ fn usage_body_from_remote_report(report: &serde_json::Value) -> Result<RemoteUsa
             cost_usd: r.get("cost_usd").and_then(|x| x.as_f64()),
             priced,
             runs: u64_at(r, "runs"),
+            served_models: r
+                .get("served_models")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
         });
     }
 
@@ -1188,7 +1193,7 @@ async fn get_usage_timeline(
 /// fan-out — `host_id` is always `"local"`.
 ///
 /// `cost_usd` is priced HERE, server-side, with the SAME
-/// `rupu_config::pricing::lookup` path `summarize`/`breakdown` use — the
+/// `rupu_orchestrator::usage_summary::price_row` path `summarize`/`breakdown` use — the
 /// client only ever sums a server-priced number, never prices client-side,
 /// so the two surfaces can't drift.
 #[derive(Debug, Serialize)]
@@ -1213,8 +1218,14 @@ struct UsageRunRow {
     cache_write_tokens: u64,
     total_tokens: u64,
     /// `None` = unpriced. Never fabricated — mirrors `UsageBreakdownRow.cost_usd`.
+    /// A list-price estimate, each call priced at its own long-context tier.
     cost_usd: Option<f64>,
+    /// `false` = unpriced, or priced but not exactly (see `price_row`).
     priced: bool,
+    /// The models the provider reported serving for `model` when they
+    /// differed (an alias). Pricing stays on `model`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    served_models: Vec<String>,
     /// Set when the row was priced at the global rates because its
     /// customer's layer does not resolve (`UsageSummary.pricing_error`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1242,7 +1253,7 @@ pub(crate) struct UsageRunsQuery {
 /// once) rather than re-deriving it, then flattens: one `UsageRunRow` per
 /// `UsageRow` a source produced, carrying that source's `run_id`/`kind`/
 /// `started_at` and a per-row price from the SAME
-/// `rupu_config::pricing::lookup` path `summarize`/`breakdown` use, with the
+/// `rupu_orchestrator::usage_summary::price_row` path `summarize`/`breakdown` use, with the
 /// pricing of the customer the source is attributed to. `?customer=` keeps
 /// that customer's sources only (`none` = no customer); a bad slug is a 400.
 async fn get_usage_runs(
@@ -1266,17 +1277,7 @@ async fn get_usage_runs(
         let pricing_error = src.price.pricing_error(&mut prices);
         let pricing = prices.get(src.price.slug());
         for row in src.rows {
-            let priced_cost =
-                rupu_config::pricing::lookup(pricing, &row.provider, &row.model, &row.agent).map(
-                    |price| {
-                        price.cost_usd(
-                            row.input_tokens,
-                            row.output_tokens,
-                            row.cached_tokens,
-                            row.cache_write_tokens,
-                        )
-                    },
-                );
+            let priced_cost = rupu_orchestrator::usage_summary::price_row(pricing, &row);
             out.push(UsageRunRow {
                 run_id: src.id.clone(),
                 kind: src.kind.as_str(),
@@ -1292,9 +1293,10 @@ async fn get_usage_runs(
                 cached_tokens: row.cached_tokens,
                 cache_write_tokens: row.cache_write_tokens,
                 total_tokens: row.input_tokens + row.output_tokens,
-                priced: priced_cost.is_some(),
-                cost_usd: priced_cost,
+                priced: priced_cost.is_some_and(|c| !c.partial),
+                cost_usd: priced_cost.map(|c| c.usd),
                 pricing_error: pricing_error.clone(),
+                served_models: row.served_models,
             });
         }
     }
@@ -1405,6 +1407,7 @@ mod tests {
             cost_usd: Some(1.0),
             priced: true,
             runs: 1,
+            served_models: Vec::new(),
         }
     }
 

@@ -6993,25 +6993,89 @@ fn session_total_cost_detail(
     session: &SessionRecord,
     state: &SessionInteractiveState,
 ) -> Option<String> {
-    let pricing = rupu_config::pricing::lookup(
-        &state.pricing,
-        &session.provider_name,
-        &session.model,
-        &session.agent_name,
-    )?;
+    let cost = session_total_cost(session, &state.pricing)?;
+    // `*` marks an estimate that could not be priced exactly (a turn whose
+    // calls may have crossed a long-context boundary but whose per-call
+    // sizes are gone, an unreported cache-write count, …).
     Some(format!(
-        "${:.2}",
-        // Cache reads are on the record and priced at the read rate. Cache
-        // writes are not (a session record's running totals carry no
-        // cache-write count), so they bill at the plain input rate — a small
-        // underestimate where the vendor charges a write premium.
-        pricing.cost_usd(
-            session.total_tokens_in,
-            session.total_tokens_out,
-            session.total_tokens_cached,
-            0,
-        )
+        "${:.2}{}",
+        cost.usd,
+        if cost.partial { "*" } else { "" }
     ))
+}
+
+/// A session's list-price estimate, priced the way the control plane prices
+/// it: each turn's transcript (the live one included) is folded through the
+/// shared usage index, so every call is priced at the long-context tier its
+/// own input put it in, with cache reads and writes at their rates. A turn
+/// whose transcript is gone contributes the totals recorded for it, and
+/// whatever of the session's own totals no turn accounts for (an older
+/// record, a turn not yet on record) is priced as one more row — those carry
+/// no per-call sizes, so on a model with a long-context tier the figure is
+/// partial when they could have crossed it. `None` when nothing has a price.
+fn session_total_cost(
+    session: &SessionRecord,
+    pricing: &rupu_config::PricingConfig,
+) -> Option<rupu_config::PricedCost> {
+    let totals_row = |input, output, cached| rupu_transcript::UsageRow {
+        provider: session.provider_name.clone(),
+        model: session.model.clone(),
+        agent: session.agent_name.clone(),
+        input_tokens: input,
+        output_tokens: output,
+        cached_tokens: cached,
+        runs: 1,
+        ..rupu_transcript::UsageRow::default()
+    };
+    let mut labeled: Vec<(String, PathBuf)> = Vec::new();
+    let mut rows: Vec<rupu_transcript::UsageRow> = Vec::new();
+    for r in &session.runs {
+        if r.transcript_path.is_file() {
+            labeled.push((r.run_id.clone(), r.transcript_path.clone()));
+        } else if r.total_tokens_in + r.total_tokens_out > 0 {
+            rows.push(totals_row(
+                r.total_tokens_in,
+                r.total_tokens_out,
+                r.total_tokens_cached,
+            ));
+        }
+    }
+    if let (Some(active), Some(id)) = (&session.active_transcript_path, &session.active_run_id) {
+        if active.is_file() && !labeled.iter().any(|(_, p)| p == active) {
+            labeled.push((id.clone(), active.clone()));
+        }
+    }
+    if !labeled.is_empty() {
+        rows.extend(
+            rupu_orchestrator::usage_summary::transcripts_usage(&labeled)
+                .rows
+                .iter()
+                .cloned(),
+        );
+    }
+    // The session's counters are the authority on how much it used; price
+    // what the turns don't account for at the session's model.
+    let (covered_in, covered_out, covered_cached) =
+        rows.iter().fold((0u64, 0u64, 0u64), |(i, o, c), r| {
+            (i + r.input_tokens, o + r.output_tokens, c + r.cached_tokens)
+        });
+    let rest = (
+        session.total_tokens_in.saturating_sub(covered_in),
+        session.total_tokens_out.saturating_sub(covered_out),
+        session.total_tokens_cached.saturating_sub(covered_cached),
+    );
+    if rest.0 + rest.1 > 0 {
+        rows.push(totals_row(rest.0, rest.1, rest.2.min(rest.0)));
+    }
+    let mut total: Option<rupu_config::PricedCost> = None;
+    for row in &rows {
+        if let Some(c) = rupu_orchestrator::usage_summary::price_row(pricing, row) {
+            let t = total.get_or_insert_with(Default::default);
+            t.usd += c.usd;
+            t.partial |= c.partial;
+        }
+    }
+    total
 }
 
 fn format_token_count(n: u64) -> String {
@@ -12052,6 +12116,100 @@ mod tests {
             session_total_cost_detail(&session, &state).as_deref(),
             Some("$5.50")
         );
+    }
+
+    #[test]
+    fn session_cost_prices_each_turn_transcript_per_call_tier() {
+        // Two turns on a tiered model, one call each: 300k and 100k input.
+        // Priced from the transcripts, the 300k call bills at the long tier;
+        // the session's own totals (400k) could not say which call crossed.
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, input: u32| {
+            let p = tmp.path().join(name);
+            let mut w = rupu_transcript::JsonlWriter::create(&p).unwrap();
+            w.write(&TranscriptEvent::RunStart {
+                run_id: name.into(),
+                workspace_id: "ws".into(),
+                agent: "a".into(),
+                provider: "openai-codex".into(),
+                model: "gpt-6-astra".into(),
+                started_at: chrono::Utc::now(),
+                mode: rupu_transcript::RunMode::Bypass,
+                schema: None,
+                system_prompt: None,
+                codename: None,
+                customer: None,
+                launch_skills: Vec::new(),
+                launch_preload_skills: Vec::new(),
+                launch_args: Vec::new(),
+            })
+            .unwrap();
+            w.write(&TranscriptEvent::Usage {
+                provider: "openai-codex".into(),
+                model: "gpt-6-astra".into(),
+                served_model: None,
+                input_tokens: input,
+                output_tokens: 3_500,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
+                purpose: None,
+            })
+            .unwrap();
+            p
+        };
+        let a = write("run_a.jsonl", 300_000);
+        let b = write("run_b.jsonl", 100_000);
+        let turn = |id: &str, path: PathBuf, input: u64| SessionRunRecord {
+            managed_ownership_recorded: false,
+            managed_owner: None,
+            run_id: id.into(),
+            prompt: String::new(),
+            transcript_path: path,
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+            status: None,
+            total_tokens_in: input,
+            total_tokens_out: 3_500,
+            total_tokens_cached: 0,
+            duration_ms: 0,
+            pid: None,
+            error: None,
+        };
+        let session = SessionRecord {
+            provider_name: "openai-codex".into(),
+            model: "gpt-6-astra".into(),
+            agent_name: "a".into(),
+            total_tokens_in: 400_000,
+            total_tokens_out: 7_000,
+            runs: vec![turn("run_a", a, 300_000), turn("run_b", b, 100_000)],
+            ..test_session_record()
+        };
+        let pricing = PricingConfig::default();
+        let price =
+            rupu_config::pricing::lookup(&pricing, "openai-codex", "gpt-6-astra", "a").unwrap();
+        let call = |input, output| rupu_config::CallTokens {
+            input,
+            output,
+            ..Default::default()
+        };
+        let want = price.cost_usd_call(&call(300_000, 3_500)).usd
+            + price.cost_usd_call(&call(100_000, 3_500)).usd;
+        let got = session_total_cost(&session, &pricing).unwrap();
+        assert!(!got.partial);
+        assert!((got.usd - want).abs() < 1e-9, "{} vs {want}", got.usd);
+
+        // The transcripts gone: the turns' totals are priced, and the 300k
+        // turn could have crossed the 272k boundary — partial.
+        let gone = SessionRecord {
+            runs: vec![
+                turn("run_a", tmp.path().join("missing_a.jsonl"), 300_000),
+                turn("run_b", tmp.path().join("missing_b.jsonl"), 100_000),
+            ],
+            ..session.clone()
+        };
+        assert!(session_total_cost(&gone, &pricing).unwrap().partial);
     }
 
     #[test]

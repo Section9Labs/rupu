@@ -355,9 +355,16 @@ pub struct UsageBreakdownRow {
     #[serde(default)]
     pub cache_write_tokens: u64,
     pub total_tokens: u64,
+    /// A list-price estimate; `None` when no contributing row has a price.
     pub cost_usd: Option<f64>,
+    /// `false` when a contributing row has no price or could not be priced
+    /// exactly (`rupu_orchestrator::usage_summary::price_row`).
     pub priced: bool,
     pub runs: u64,
+    /// When grouped by model: the models the provider reported serving for
+    /// it when they differed (an alias). Pricing stays on `model`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub served_models: Vec<String>,
 }
 
 /// Group token rows by the chosen dimension, price each group, and return
@@ -418,21 +425,27 @@ pub fn breakdown(
             cost_usd: None,
             priced: true,
             runs: 0,
+            served_models: Vec::new(),
         });
         entry.input_tokens += row.input_tokens;
         entry.output_tokens += row.output_tokens;
         entry.cached_tokens += row.cached_tokens;
         entry.cache_write_tokens += row.cache_write_tokens;
         entry.runs += row.runs;
-        match rupu_config::pricing::lookup(pricing, &row.provider, &row.model, &row.agent) {
-            Some(price) => {
-                let c = price.cost_usd(
-                    row.input_tokens,
-                    row.output_tokens,
-                    row.cached_tokens,
-                    row.cache_write_tokens,
-                );
-                entry.cost_usd = Some(entry.cost_usd.unwrap_or(0.0) + c);
+        if group_by == GroupBy::Model {
+            for m in &row.served_models {
+                if !entry.served_models.contains(m) {
+                    entry.served_models.push(m.clone());
+                }
+            }
+            entry.served_models.sort();
+        }
+        match rupu_orchestrator::usage_summary::price_row(pricing, row) {
+            Some(c) => {
+                entry.cost_usd = Some(entry.cost_usd.unwrap_or(0.0) + c.usd);
+                if c.partial {
+                    entry.priced = false;
+                }
             }
             None => entry.priced = false,
         }

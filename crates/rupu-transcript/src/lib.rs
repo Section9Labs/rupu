@@ -12,7 +12,10 @@ pub mod recorded;
 pub mod skills;
 pub mod writer;
 
-pub use aggregate::{aggregate, TimeWindow, UsageRow};
+pub use aggregate::{
+    aggregate, call_usage, no_long_context, CallUsage, LongContextBoundary, TierTokens, TimeWindow,
+    UsageRow,
+};
 pub use cursor::{transcript_key, DrainStats, JsonlCursor};
 pub use event::{
     Event, FileEditKind, RemoteToolIdentity, RunMode, RunStatus, SkillIndexEntry,
