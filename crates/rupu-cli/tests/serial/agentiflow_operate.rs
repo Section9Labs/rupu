@@ -146,6 +146,10 @@ impl Fixture {
 #[derive(Default)]
 struct Cleanup {
     groups: Vec<u32>,
+    /// Commands a run's `bash` tool started. Each runs in a process group of
+    /// its own (`rupu_tools::command_process`), so killing the run's group
+    /// does not reach them.
+    commands: Vec<u32>,
     children: Vec<std::process::Child>,
 }
 
@@ -153,6 +157,12 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         for pgid in &self.groups {
             kill_group(*pgid);
+        }
+        for pid in &self.commands {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status();
         }
         for child in &mut self.children {
             let _ = child.kill();
@@ -327,28 +337,110 @@ fn group_is_empty(pgid: u32) -> Option<bool> {
     }
 }
 
-/// Whether a process whose command line matches `pattern` is in group `pgid`.
-/// `None` where the probe is unavailable.
-#[cfg(target_os = "linux")]
-fn group_runs(pgid: u32, pattern: &str) -> Option<bool> {
+/// The live (not zombie) descendants of `ancestor` whose command line holds
+/// `pattern`. A run's `bash` tool starts each command in a process group of
+/// its own (`rupu_tools::command_process`), so a command is found by its
+/// ancestry, not its group. `None` where the probe is unavailable.
+fn descendants_running(ancestor: u32, pattern: &str) -> Option<Vec<u32>> {
+    let table = process_table()?;
+    let parent_of: std::collections::HashMap<u32, u32> =
+        table.iter().map(|p| (p.pid, p.ppid)).collect();
+    let descends = |mut pid: u32| {
+        // Bounded: a pid table read mid-change can hold a cycle.
+        for _ in 0..64 {
+            match parent_of.get(&pid) {
+                Some(&parent) if parent == ancestor => return true,
+                Some(&parent) if parent > 1 => pid = parent,
+                _ => return false,
+            }
+        }
+        false
+    };
     Some(
-        pids_in_group(pgid)
-            .into_iter()
-            .any(|pid| proc_cmdline(pid).contains(pattern)),
+        table
+            .iter()
+            .filter(|p| p.live && p.command.contains(pattern) && descends(p.pid))
+            .map(|p| p.pid)
+            .collect(),
     )
 }
 
+struct ProcessRow {
+    pid: u32,
+    ppid: u32,
+    live: bool,
+    command: String,
+}
+
+/// Every process, from `/proc` (the musl CI image has no procps).
+#[cfg(target_os = "linux")]
+fn process_table() -> Option<Vec<ProcessRow>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    Some(
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()))
+            .filter_map(|pid| {
+                let rest = proc_stat_after_comm(pid)?;
+                let mut fields = rest.split_whitespace();
+                let state = fields.next()?;
+                let ppid = fields.next()?.parse().ok()?;
+                Some(ProcessRow {
+                    pid,
+                    ppid,
+                    live: state != "Z" && state != "X",
+                    command: proc_cmdline(pid),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Every process, from `ps`.
 #[cfg(not(target_os = "linux"))]
-fn group_runs(pgid: u32, pattern: &str) -> Option<bool> {
-    let out = std::process::Command::new("pgrep")
-        .args(["-g", &pgid.to_string(), "-f", pattern])
+fn process_table() -> Option<Vec<ProcessRow>> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,stat=,command="])
         .output()
-        .ok()?;
-    match out.status.code() {
-        Some(0) => Some(true),
-        Some(1) => Some(false),
-        _ => None,
-    }
+        .ok()
+        .filter(|out| out.status.success())?;
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let ppid = fields.next()?.parse().ok()?;
+                let state = fields.next()?;
+                Some(ProcessRow {
+                    pid,
+                    ppid,
+                    live: !state.starts_with('Z'),
+                    command: fields.collect::<Vec<_>>().join(" "),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Wait until every pid in `pids` is dead.
+async fn all_die(pids: &[u32], secs: u64) -> bool {
+    poll(secs, || pids.iter().all(|&pid| is_dead(pid)).then_some(()))
+        .await
+        .is_some()
+}
+
+/// The live descendants of `ancestor` running `pattern`, once there are any.
+/// Registered with `cleanup`. Empty where the probe is unavailable.
+async fn running_command(ancestor: u32, pattern: &str, cleanup: &mut Cleanup) -> Vec<u32> {
+    let pids = poll(60, || match descendants_running(ancestor, pattern) {
+        None => Some(Vec::new()),
+        Some(pids) => (!pids.is_empty()).then_some(pids),
+    })
+    .await
+    .unwrap_or_else(|| panic!("`{pattern}` never ran under {ancestor}"));
+    cleanup.commands.extend(&pids);
+    pids
 }
 
 /// Wait for group `pgid` to be empty. Passes where the probe cannot tell.
@@ -494,11 +586,12 @@ async fn coordinator_pid(fx: &Fixture, id: &str, cleanup: &mut Cleanup) -> u32 {
     pid
 }
 
-/// The unit a run's lead dispatched: its id, and the process group it leads,
-/// once it is alive and has begun running its (mock) bash tool.
+/// The unit a run's lead dispatched: its id, the process group it leads and
+/// the `sleep 300` its (mock) bash tool runs, once that has begun.
 struct LiveUnit {
     id: String,
     pgid: u32,
+    command: Vec<u32>,
 }
 
 async fn live_unit(fx: &Fixture, run_id: &str, cleanup: &mut Cleanup) -> LiveUnit {
@@ -510,14 +603,19 @@ async fn live_unit(fx: &Fixture, run_id: &str, cleanup: &mut Cleanup) -> LiveUni
                 continue;
             };
             // The unit is really running its script (not merely spawned) once
-            // its bash tool's `sleep 300` is in its group. (Its transcript
+            // its bash tool's `sleep 300` runs under it. (Its transcript
             // cannot say so: a tool call is flushed after the tool returns.)
-            // Without `pgrep`, a live group leader has to do.
-            let running = group_runs(pgid, "sleep 300").unwrap_or(true);
-            if running && pid_is_running(pgid) {
+            // Without a process probe, a live group leader has to do.
+            let command = match descendants_running(pgid, "sleep 300") {
+                Some(pids) if pids.is_empty() => continue,
+                Some(pids) => pids,
+                None => Vec::new(),
+            };
+            if pid_is_running(pgid) {
                 return Some(LiveUnit {
                     id: entry.started.run_id,
                     pgid,
+                    command,
                 });
             }
         }
@@ -526,6 +624,7 @@ async fn live_unit(fx: &Fixture, run_id: &str, cleanup: &mut Cleanup) -> LiveUni
     .await
     .unwrap_or_else(|| panic!("the lead's unit never came up in {}", dir.display()));
     cleanup.groups.push(unit.pgid);
+    cleanup.commands.extend(&unit.command);
     unit
 }
 
@@ -642,6 +741,8 @@ async fn hard_stop_now_kills_the_coordinator_and_units() {
         group_is_empty(unit.pgid) != Some(true),
         "the unit's group is empty before the stop"
     );
+    // The `sleep 120` the lead's bash tool runs, in a group of its own.
+    let lead_command = running_command(pid, "sleep 120", &mut cleanup).await;
 
     let stop = fx
         .rupu(&script, &["agentiflow", "stop", &id, "--now"])
@@ -673,8 +774,9 @@ async fn hard_stop_now_kills_the_coordinator_and_units() {
         "{last}"
     );
 
-    // The processes: the coordinator, and everything in the unit's group (the
-    // `rupu run` and the `sleep 300` its bash tool started).
+    // The processes: the coordinator, everything in the unit's group (its
+    // `rupu run`), and the `sleep 300` its bash tool started, which runs in
+    // a group of its own (`rupu_tools::command_process`).
     assert!(
         poll(15, || is_dead(pid).then_some(())).await.is_some(),
         "the coordinator {pid} outlived `stop --now`"
@@ -685,11 +787,21 @@ async fn hard_stop_now_kills_the_coordinator_and_units() {
         unit.id,
         unit.pgid
     );
+    assert!(
+        all_die(&unit.command, 15).await,
+        "the unit's command {:?} outlived `stop --now`",
+        unit.command
+    );
     // The coordinator led its own group, and the `sleep 120` its lead's bash
-    // tool was running is in it: left behind, it would be work nobody can stop.
+    // tool was running is its command: left behind, either would be work
+    // nobody can stop.
     assert!(
         group_goes_away(pid, 15).await,
-        "what the lead's tool started (group {pid}) outlived `stop --now`"
+        "the coordinator's group {pid} outlived `stop --now`"
+    );
+    assert!(
+        all_die(&lead_command, 15).await,
+        "what the lead's tool started {lead_command:?} outlived `stop --now`"
     );
 
     // And the run is over for good: the status the operator sees agrees.
@@ -803,12 +915,18 @@ async fn serve_reaps_a_dead_coordinator_and_stops_its_unit() {
             .is_some_and(|r| r.starts_with("orphaned:")),
         "{last}"
     );
-    // The unit the dead coordinator left running is stopped.
+    // The unit the dead coordinator left running is stopped, and with it
+    // the command its bash tool started.
     assert!(
         group_goes_away(unit.pgid, 15).await,
         "the orphaned unit {} (group {}) was left running",
         unit.id,
         unit.pgid
+    );
+    assert!(
+        all_die(&unit.command, 15).await,
+        "the orphaned unit's command {:?} was left running",
+        unit.command
     );
     // The unit is dead, and nothing about the run is still being watched.
     assert_eq!(status_json(&fx, "[]", &id)["status"], "failed");

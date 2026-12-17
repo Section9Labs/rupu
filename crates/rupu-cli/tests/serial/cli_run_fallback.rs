@@ -42,7 +42,7 @@ async fn rupu_run_falls_back_to_the_agents_chain_after_a_refusal() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "guarded".into(),

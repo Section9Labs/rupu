@@ -106,7 +106,7 @@ async fn parked_under_network(run_id: &str) -> Fixture {
 async fn rupu(args: &[&str]) {
     let mut argv = vec!["rupu".to_string()];
     argv.extend(args.iter().map(|a| a.to_string()));
-    let _exit = rupu_cli::run(argv).await;
+    let _exit = crate::rupu(argv).await;
 }
 
 /// The resumed `mark` step ran under the `network` engagement: its

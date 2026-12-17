@@ -893,14 +893,15 @@ async fn first_turn_notes_have_durable_exact_creation_receipt_and_one_starter_ca
     let body = note_body(&state, &id, "create_first");
     let (status, response) = post(state.clone(), &id, "", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    let calls = starter.0.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].project_notes.as_ref().unwrap().project_id, id);
-    assert_eq!(
-        calls[0].project_notes.as_ref().unwrap().notes[0].expected_revision,
-        1
-    );
-    drop(calls);
+    {
+        let calls = starter.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].project_notes.as_ref().unwrap().project_id, id);
+        assert_eq!(
+            calls[0].project_notes.as_ref().unwrap().notes[0].expected_revision,
+            1
+        );
+    }
     // Notes changed after acceptance: recovery returns the original receipt,
     // never resolves the newer content or starts a second first turn.
     let workspace = super::super::projects::load_workspace(&state, &id).unwrap();

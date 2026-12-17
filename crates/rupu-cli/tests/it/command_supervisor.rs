@@ -18,7 +18,7 @@ fn qualify_helper_startup() {
         let directory = tempfile::tempdir().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_rupu"));
         command
-            .args([MODE, "/usr/bin/true"])
+            .args([MODE, "/bin/sh", "-c", "true"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .current_dir(directory.path())
@@ -152,6 +152,22 @@ fn wait_pid(path: &Path) -> u32 {
     }
 }
 
+/// Whether `pid` names a live, non-zombie process. Linux reads
+/// `/proc/<pid>/stat` (busybox `ps`, as in the Alpine CI image, has no
+/// `-p`); elsewhere `ps` reports the state.
+#[cfg(target_os = "linux")]
+fn executing(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // The state follows the parenthesised command name, which may itself
+    // hold spaces or parentheses.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| state != "Z" && state != "X")
+}
+
+#[cfg(not(target_os = "linux"))]
 fn executing(pid: u32) -> bool {
     let output = Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "stat="])

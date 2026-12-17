@@ -86,7 +86,7 @@ async fn approve_then_run_step_executes_and_run_completes() {
 
     // 1. Launch (default mode). The first step is the gate, so this parks
     //    immediately (AwaitingApproval) without a provider call.
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -101,7 +101,7 @@ async fn approve_then_run_step_executes_and_run_completes() {
 
     // 2. Approve the parked gate — this is the path that rebuilds opts from
     //    disk and resumes into the `run:` step.
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "approve".into(),
@@ -151,7 +151,7 @@ async fn approve_resumed_run_honors_a_pause_requested_on_the_parked_run() {
     let restore_cwd = std::env::current_dir().unwrap();
     std::env::set_current_dir(&project).unwrap();
 
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "run".into(),
@@ -170,7 +170,7 @@ async fn approve_resumed_run_honors_a_pause_requested_on_the_parked_run() {
         .set_pause_marker(&run_id)
         .expect("set pause marker on the parked run");
 
-    let _exit = rupu_cli::run(vec![
+    let _exit = crate::rupu(vec![
         "rupu".into(),
         "workflow".into(),
         "approve".into(),

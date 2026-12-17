@@ -2,14 +2,18 @@
 use super::tests::{idle_dense_session, with_mock_home};
 use super::*;
 
-#[tokio::test]
-async fn cooperative_cancel_keeps_worker_and_next_turn_usable() {
-    cancel_then_continue(false).await;
+#[test]
+fn cooperative_cancel_keeps_worker_and_next_turn_usable() {
+    crate::test_support::on_main_sized_stack(|| async {
+        cancel_then_continue(false).await;
+    });
 }
 
-#[tokio::test]
-async fn cooperative_cancel_orchestration_keeps_worker_and_next_turn_usable() {
-    cancel_then_continue(true).await;
+#[test]
+fn cooperative_cancel_orchestration_keeps_worker_and_next_turn_usable() {
+    crate::test_support::on_main_sized_stack(|| async {
+        cancel_then_continue(true).await;
+    });
 }
 
 async fn cancel_then_continue(orchestration: bool) {

@@ -70,7 +70,7 @@ async fn rupu_run_writes_transcript_under_mock_provider() {
     // Force PWD to project so workspace discovery uses it.
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "echo".into(),
@@ -128,7 +128,7 @@ async fn rupu_run_unknown_agent_exits_nonzero() {
     let tmp = assert_fs::TempDir::new().unwrap();
     std::env::set_var("RUPU_HOME", tmp.path());
     std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
-    let exit = rupu_cli::run(vec!["rupu".into(), "run".into(), "nonexistent".into()]).await;
+    let exit = crate::rupu(vec!["rupu".into(), "run".into(), "nonexistent".into()]).await;
     std::env::remove_var("RUPU_HOME");
     assert_ne!(
         format!("{exit:?}"),
@@ -159,7 +159,7 @@ async fn rupu_run_auto_tracks_current_checkout() {
     std::env::set_var("RUPU_MOCK_PROVIDER_SCRIPT", MOCK_SCRIPT);
     std::env::set_current_dir(project.path()).unwrap();
 
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "echo".into(),
@@ -262,7 +262,7 @@ async fn rupu_run_bare_dispatches_child_agent_via_dispatch_agent_tool() {
     std::env::set_current_dir(project.path()).unwrap();
 
     let run_id = "run_bare_dispatch_test_1";
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "run".into(),
         "parent".into(),
@@ -349,7 +349,7 @@ async fn run_echo_with(tmp: &assert_fs::TempDir, extra: &[&str]) -> (std::path::
     ];
     argv.extend(extra.iter().map(|a| a.to_string()));
     argv.push("say hi".into());
-    let exit = rupu_cli::run(argv).await;
+    let exit = crate::rupu(argv).await;
 
     std::env::set_current_dir(tmp.path()).unwrap();
     std::env::remove_var("RUPU_MOCK_PROVIDER_SCRIPT");
@@ -461,7 +461,7 @@ async fn run_echo_without_credentials(tmp: &assert_fs::TempDir, run_id: Option<&
         argv.extend(["--run-id".to_string(), id.to_string()]);
     }
     argv.push("go".into());
-    let exit = rupu_cli::run(argv).await;
+    let exit = crate::rupu(argv).await;
 
     std::env::set_current_dir(tmp.path()).unwrap();
     std::env::remove_var("RUPU_HOME");

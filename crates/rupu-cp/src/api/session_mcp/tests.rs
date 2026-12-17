@@ -61,7 +61,7 @@ async fn request(state: AppState, method: &str, path: &str, body: Value) -> (Sta
         .await
         .unwrap();
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap();
     (

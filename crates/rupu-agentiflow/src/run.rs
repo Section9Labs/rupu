@@ -615,6 +615,44 @@ impl LeadDriver for RecordingLead<'_> {
     }
 }
 
+/// What [`check_definition`] parsed out of a definition.
+struct Checked {
+    ceiling_wall_clock: Option<chrono::Duration>,
+    ceiling_rounds: Option<u32>,
+    per_round_max_turns: u32,
+}
+
+/// Everything about the definition that can be rejected without touching the
+/// disk. `run_agentiflow` runs it before it claims the run's execution lease
+/// (which creates the run directory), so a refused launch leaves nothing.
+fn check_definition(def: &AgentiflowDef, active: &ActiveSet) -> Result<Checked, AgentiflowError> {
+    def.validate(active)?;
+    let ceiling = def.round.as_ref().and_then(|r| r.ceiling.as_ref());
+    let ceiling_wall_clock = match ceiling.and_then(|c| c.wall_clock.as_deref()) {
+        Some(w) => Some(
+            parse_duration(w)
+                .map_err(|e| AgentiflowError::Invalid(format!("round.ceiling.wall_clock: {e}")))?,
+        ),
+        None => None,
+    };
+    let ceiling_rounds = ceiling.and_then(|c| c.rounds);
+    let per_round_max_turns = def
+        .round
+        .as_ref()
+        .and_then(|r| r.lead_max_turns)
+        .unwrap_or(DEFAULT_LEAD_MAX_TURNS);
+    if per_round_max_turns == 0 {
+        return Err(AgentiflowError::Invalid(
+            "round.lead_max_turns must be at least 1".into(),
+        ));
+    }
+    Ok(Checked {
+        ceiling_wall_clock,
+        ceiling_rounds,
+        per_round_max_turns,
+    })
+}
+
 /// Run an agentiflow to a stop and persist the result.
 ///
 /// 1. Validates `def` against `active` (fail closed) and the run id, and
@@ -671,6 +709,7 @@ impl LeadDriver for RecordingLead<'_> {
 /// meter never fails a round or the run.
 pub fn run_agentiflow(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, AgentiflowError> {
     validate_run_id(&opts.run_id)?;
+    check_definition(&opts.def, &opts.active)?;
     let run_dir = agentiflow_dir(&opts.global).join(&opts.run_id);
     #[cfg(unix)]
     let _unowned_lease = if rupu_runtime::managed_work::Context::current()?.is_none() {
@@ -761,27 +800,14 @@ fn run_agentiflow_inner(opts: RunAgentiflowOpts) -> Result<EnvelopeOutcome, Agen
             let now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::from(now);
 
             // ---- everything that can be rejected without touching the disk ----------
-            def.validate(&active)?;
+            // (`run_agentiflow` already checked it before claiming the run's
+            // lease; this is where the parsed values come from.)
+            let Checked {
+                ceiling_wall_clock,
+                ceiling_rounds,
+                per_round_max_turns,
+            } = check_definition(&def, &active)?;
             validate_run_id(&id)?;
-
-            let ceiling = def.round.as_ref().and_then(|r| r.ceiling.as_ref());
-            let ceiling_wall_clock = match ceiling.and_then(|c| c.wall_clock.as_deref()) {
-                Some(w) => Some(parse_duration(w).map_err(|e| {
-                    AgentiflowError::Invalid(format!("round.ceiling.wall_clock: {e}"))
-                })?),
-                None => None,
-            };
-            let ceiling_rounds = ceiling.and_then(|c| c.rounds);
-            let per_round_max_turns = def
-                .round
-                .as_ref()
-                .and_then(|r| r.lead_max_turns)
-                .unwrap_or(DEFAULT_LEAD_MAX_TURNS);
-            if per_round_max_turns == 0 {
-                return Err(AgentiflowError::Invalid(
-                    "round.lead_max_turns must be at least 1".into(),
-                ));
-            }
 
             // `budget.usd` can only be enforced against spend that can be priced.
             // The lead's own model is what is known at launch (the units' models

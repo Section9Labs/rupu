@@ -1165,7 +1165,7 @@ steps:
 
     std::env::set_var("RUPU_HOME", global.path());
     std::env::set_current_dir(project.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "run".into(),
@@ -1206,7 +1206,7 @@ steps:
 
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_current_dir(project.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "run".into(),
@@ -1253,7 +1253,7 @@ steps:
 
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_current_dir(project.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "run".into(),
@@ -1294,7 +1294,7 @@ steps:
 
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_current_dir(project.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "run".into(),
@@ -1341,7 +1341,7 @@ steps:
 
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_current_dir(project.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "run".into(),
@@ -1413,7 +1413,7 @@ steps:
 
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_current_dir(project.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "run".into(),
@@ -1485,7 +1485,7 @@ steps:
 
     std::env::set_var("RUPU_HOME", home.path());
     std::env::set_current_dir(project.path()).unwrap();
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "run".into(),
@@ -1562,7 +1562,7 @@ async fn autoflow_release_deletes_claim() {
         .unwrap();
 
     std::env::set_var("RUPU_HOME", &home);
-    let exit = rupu_cli::run(vec![
+    let exit = crate::rupu(vec![
         "rupu".into(),
         "autoflow".into(),
         "release".into(),
