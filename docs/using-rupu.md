@@ -727,6 +727,7 @@ Persistent agent sessions:
 - `rupu session send <session-id> <prompt>`
 - `rupu session attach <session-id>`
 - `rupu session stop <session-id>`
+- `rupu session hibernate <session-id>` / `rupu session hibernate --idle`
 - `rupu session compact <session-id> [--window <tokens>]`
 - `rupu session usage-timeline <session-id>`
 - `rupu session archive <session-id>`
@@ -784,6 +785,33 @@ rupu that predates cooperative cancel still has to be stopped after its current 
 `POST /api/sessions/:id/commands` with `{"command": "/cancel", "expected_run_id": "<run>"}`
 (contract: [session-command-api.md](session-command-api.md); routes:
 [cp-api.md](cp-api.md#sessions)).
+
+### Stopping, hibernating and upgrading sessions
+
+**Stop is cancellation.** `rupu session stop <id>` ends the session's worker and
+the turn it is running (recorded `aborted`), drops every queued turn and leaves the
+session's message space. A stopped session refuses `rupu session send` (and the CP's
+send answers 409) until `rupu session attach <id>` reactivates it.
+
+**Hibernate cancels nothing.** `rupu session hibernate <id>` releases an idle
+session's worker process now: the session stays `idle`, keeps its queue and its
+place in its message space (peers can still message it), and its next send starts a
+fresh worker. It refuses (exit 1, with the reason) while a turn runs, turns are queued
+or claimed, or for a session in `ask` permission mode, whose next worker needs a
+fresh approval handoff. `rupu session hibernate --idle` does this for every active
+session that qualifies and skips the rest. Over HTTP it is
+`POST /api/sessions/:id/hibernate`; over MCP, `sessions.hibernate`.
+
+Idle workers also hibernate on their own after `[session].worker_idle_timeout_secs`
+(default 30 minutes; `0` turns it off; `ask` sessions are exempt) — see
+[configuration.md](configuration.md#session). An idle worker checks its session and
+queue with a `stat` and backs off to one poll a second, so a new turn can take up to
+a second to start once a worker has been idle for a while.
+
+**Upgrades.** A worker runs the `rupu` binary it was started from. When the binary
+on disk is newer, the next send replaces an idle worker; a worker that is busy with a
+turn is never replaced (that would lose the turn): it finishes its work and then
+retires itself, and the next send starts one on the new binary.
 
 ### Built-in session (`rupu-session`)
 

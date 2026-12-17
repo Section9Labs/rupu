@@ -343,6 +343,17 @@ A run's message space (see [messaging.md](messaging.md)).
 
 ---
 
+## `[session]`
+
+The warm worker process behind a session's turns (see
+[using-rupu.md](using-rupu.md#stopping-hibernating-and-upgrading-sessions)).
+
+| Key                        | Type    | Default | Notes |
+|----------------------------|---------|---------|-------|
+| `worker_idle_timeout_secs` | integer | `1800`  | Seconds a session's worker may sit idle (no queued, claimed or running turn) before it hibernates: the process exits, the session stays `idle` with its queue and message-space membership, and the next send starts a fresh worker. `0` = never. Sessions in `ask` permission mode never hibernate on their own (their next worker needs a fresh approval handoff) |
+
+---
+
 ## `[policy]`
 
 | Key    | Type            | Default | Notes |
