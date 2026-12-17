@@ -5139,6 +5139,7 @@ dependencies = [
  "httpmock",
  "reqwest 0.12.28",
  "reqwest-middleware",
+ "rupu-config",
  "rupu-netflow",
  "serde",
  "serde_json",

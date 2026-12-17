@@ -425,6 +425,8 @@ mod tests {
                 output_per_mtok: 10.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg
@@ -449,6 +451,9 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
+            served_model: None,
             rollup: false,
         }
     }

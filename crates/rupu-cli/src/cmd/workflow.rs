@@ -2812,13 +2812,8 @@ fn run_cost_usd(
     let mut total = 0.0f64;
     let mut any = false;
     for r in rows {
-        if let Some(p) = rupu_config::pricing::lookup(pricing, &r.provider, &r.model, &r.agent) {
-            total += p.cost_usd(
-                r.input_tokens,
-                r.output_tokens,
-                r.cached_tokens,
-                r.cache_write_tokens,
-            );
+        if let Some(c) = rupu_orchestrator::usage_summary::price_row(pricing, r) {
+            total += c.usd;
             any = true;
         }
     }
@@ -2995,15 +2990,7 @@ async fn show_run(
             input_tokens: r.input_tokens,
             output_tokens: r.output_tokens,
             cached_tokens: r.cached_tokens,
-            cost_usd: rupu_config::pricing::lookup(&cfg.pricing, &r.provider, &r.model, &r.agent)
-                .map(|p| {
-                    p.cost_usd(
-                        r.input_tokens,
-                        r.output_tokens,
-                        r.cached_tokens,
-                        r.cache_write_tokens,
-                    )
-                }),
+            cost_usd: rupu_orchestrator::usage_summary::price_row(&cfg.pricing, r).map(|c| c.usd),
         })
         .collect::<Vec<_>>();
     let usage_totals = (!usage_rows.is_empty()).then(|| WorkflowShowRunUsageTotals {

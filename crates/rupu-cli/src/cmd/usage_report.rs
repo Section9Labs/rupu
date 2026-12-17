@@ -34,6 +34,14 @@ pub struct UsageFact {
     pub cached_tokens: u64,
     /// Prompt-cache writes — a subset of `input_tokens`, like `cached_tokens`.
     pub cache_write_tokens: u64,
+    /// Models the provider reported serving for `model` when they differed
+    /// (an alias). Pricing stays on `model`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub served_models: Vec<String>,
+    /// The fold row this fact came from, with its per-call tier split —
+    /// what the fact is priced from.
+    #[serde(skip)]
+    pub row: UsageRow,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -213,8 +221,11 @@ impl UsageDataset {
             if !window_contains(window, summary.started_at) {
                 continue;
             }
-            let rows =
-                rupu_transcript::aggregate(std::slice::from_ref(&path), TimeWindow::default());
+            let rows = rupu_transcript::aggregate(
+                std::slice::from_ref(&path),
+                TimeWindow::default(),
+                &rupu_config::pricing::long_context_boundary,
+            );
             let metadata = StandaloneUsageMetadata::from_summary(
                 &summary,
                 load_standalone_metadata(&path, &summary.run_id),
@@ -493,6 +504,8 @@ impl WorkflowUsageMetadata {
             output_tokens: row.output_tokens,
             cached_tokens: row.cached_tokens,
             cache_write_tokens: row.cache_write_tokens,
+            served_models: row.served_models.clone(),
+            row: row.clone(),
         }
     }
 }
@@ -548,6 +561,8 @@ impl StandaloneUsageMetadata {
             output_tokens: row.output_tokens,
             cached_tokens: row.cached_tokens,
             cache_write_tokens: row.cache_write_tokens,
+            served_models: row.served_models.clone(),
+            row: row.clone(),
         }
     }
 }
@@ -704,6 +719,8 @@ mod tests {
                 output_tokens,
                 cached_tokens: 0,
                 cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
                 purpose: None,
             })
             .unwrap();
@@ -1076,6 +1093,9 @@ mod tests {
                 output_tokens: output,
                 cached_tokens: 0,
                 cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
+                served_model: None,
                 rollup: false,
             });
         }

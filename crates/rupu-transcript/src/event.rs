@@ -269,11 +269,22 @@ pub enum Event {
         #[serde(default)]
         cached_tokens: u32,
         /// Prompt tokens written to the provider's prompt cache on this call
-        /// — a subset of `input_tokens`, like `cached_tokens`. Only Anthropic
-        /// reports it; omitted when `0`, so older lines and non-caching
-        /// providers' lines are unchanged.
+        /// — a subset of `input_tokens`, like `cached_tokens`. Anthropic and
+        /// OpenAI's Responses API report it; omitted when `0`, so older lines
+        /// and non-caching providers' lines are unchanged.
         #[serde(default, skip_serializing_if = "is_zero_u32")]
         cache_write_tokens: u32,
+        /// The share of `cache_write_tokens` written at the provider's LONG
+        /// cache lifetime (Anthropic 1 h, OpenAI 12 h), billed at a higher
+        /// write rate. Omitted when `0`.
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        cache_write_long_tokens: u32,
+        /// The provider gave no cache-write count for this call (as opposed
+        /// to reporting `0`): any writes are inside `input_tokens`, priced as
+        /// plain input, so a cost on a model that bills writes is partial.
+        /// Omitted when `false`, which is also how older lines read.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cache_write_unreported: bool,
         /// Why this call happened, when it is not a normal agent turn.
         /// `Some("compaction")` = the context-compaction summariser call —
         /// real, billed spend that is NOT an agent turn (turn counters skip

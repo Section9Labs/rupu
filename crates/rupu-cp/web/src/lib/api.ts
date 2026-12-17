@@ -2622,6 +2622,9 @@ export interface CatalogModel {
   input_tokens: number | null;
   output_tokens: number | null;
   source: 'live' | 'custom' | 'baked-in';
+  /** A price resolves for the model; `false` = its usage would show no cost
+   *  (the built-in price table is behind the provider). Absent from older servers. */
+  priced?: boolean;
 }
 
 /** One provider block from `GET /api/models`. */

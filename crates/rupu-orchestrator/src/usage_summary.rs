@@ -14,14 +14,15 @@
 //! (`rupu_autoflow`) read the same process-wide index through here.
 //!
 //! Pricing is `rupu_config::pricing` (USD price lookup +
-//! `ModelPricing::cost_usd`), applied here, never stored. Cost is an
-//! estimate: when a model has no resolvable price we report tokens with
-//! `priced = false` and never fabricate a dollar figure.
+//! `ModelPricing::cost_bucket`, through [`price_row`]), applied here, never
+//! stored. Cost is a list-price estimate: when a model has no resolvable
+//! price we report tokens with `priced = false` and never fabricate a dollar
+//! figure.
 
 use crate::runs::RunStore;
 use crate::usage_index::{RunUsage, UsageIndex};
 use chrono::{DateTime, Utc};
-use rupu_config::PricingConfig;
+use rupu_config::{CallTokens, PricedCost, PricingConfig, TieredBucket};
 use rupu_transcript::UsageRow;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -48,7 +49,9 @@ pub struct UsageSummary {
     /// `None` when no contributing row was priced. Otherwise the sum of the
     /// priced rows' cost (a partial total when `priced == false`).
     pub cost_usd: Option<f64>,
-    /// `false` when at least one contributing model lacked a price.
+    /// `false` when at least one contributing model lacked a price, or a
+    /// contribution could not be priced exactly (see [`price_row`]): the
+    /// cost is then a partial estimate.
     pub priced: bool,
     /// Distinct runs contributing (for rollups).
     pub runs: u64,
@@ -66,6 +69,52 @@ pub struct UsageSummary {
     pub pricing_error: Option<String>,
 }
 
+/// A fold row as the bucket [`rupu_config::ModelPricing::cost_bucket`]
+/// prices: its totals, its long-context share and what that was classified
+/// with.
+pub fn tiered_bucket(row: &UsageRow) -> TieredBucket {
+    let tokens = |input, output, cached, cache_write, cache_write_long| CallTokens {
+        input,
+        output,
+        cached,
+        cache_write,
+        cache_write_long,
+    };
+    let l = &row.long_context;
+    TieredBucket {
+        all: tokens(
+            row.input_tokens,
+            row.output_tokens,
+            row.cached_tokens,
+            row.cache_write_tokens,
+            row.cache_write_long_tokens,
+        ),
+        long: tokens(
+            l.input,
+            l.output,
+            l.cached,
+            l.cache_write,
+            l.cache_write_long,
+        ),
+        boundary: row.long_context_boundary,
+        // A row built from stored totals carries no per-call size.
+        max_call_input: (row.max_call_input > 0 || row.input_tokens == 0)
+            .then_some(row.max_call_input),
+        cache_write_unreported_calls: row.cache_write_unreported_calls,
+    }
+}
+
+/// Price one fold row — THE row pricing every usage report goes through
+/// (CLI and CP alike), so they can't disagree. Each of the row's calls is
+/// priced at the tier its own input put it in. `None` = no price resolves
+/// for the row's `(provider, model, agent)`; `partial` = priced, but not
+/// exactly (a long-context boundary that differs from the built-in one, an
+/// unreported cache-write count on a model that bills writes).
+pub fn price_row(pricing: &PricingConfig, row: &UsageRow) -> Option<PricedCost> {
+    rupu_config::pricing::lookup(pricing, &row.provider, &row.model, &row.agent)
+        .map(|price| price.cost_bucket(&tiered_bucket(row)))
+}
+
 /// Fold token rows into a single summary, pricing each row.
 pub fn summarize(rows: &[UsageRow], pricing: &PricingConfig) -> UsageSummary {
     let mut out = UsageSummary {
@@ -80,15 +129,13 @@ pub fn summarize(rows: &[UsageRow], pricing: &PricingConfig) -> UsageSummary {
         out.cached_tokens += row.cached_tokens;
         out.cache_write_tokens += row.cache_write_tokens;
         out.runs += row.runs;
-        match rupu_config::pricing::lookup(pricing, &row.provider, &row.model, &row.agent) {
-            Some(price) => {
+        match price_row(pricing, row) {
+            Some(cost) => {
                 any_priced = true;
-                cost_acc += price.cost_usd(
-                    row.input_tokens,
-                    row.output_tokens,
-                    row.cached_tokens,
-                    row.cache_write_tokens,
-                );
+                cost_acc += cost.usd;
+                if cost.partial {
+                    out.priced = false;
+                }
             }
             None => out.priced = false,
         }

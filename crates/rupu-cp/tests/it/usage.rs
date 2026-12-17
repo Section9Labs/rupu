@@ -90,6 +90,8 @@ fn write_run_transcript(path: &std::path::Path, model: &str) {
         output_tokens: 200,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         purpose: None,
     };
     let mut buf = Vec::new();
@@ -294,6 +296,8 @@ async fn usage_priced_only_reports_empty_unpriced_gap() {
                 output_tokens: 200,
                 cached_tokens: 0,
                 cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
                 purpose: None,
             })
             .unwrap(),
@@ -583,6 +587,8 @@ fn write_run_transcript_for(
         output_tokens,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         purpose: None,
     };
     let mut buf = Vec::new();
@@ -807,6 +813,8 @@ async fn usage_runs_rows_carry_cache_write_tokens() {
         output_tokens: 5,
         cached_tokens: 0,
         cache_write_tokens: 30,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         purpose: None,
     })
     .unwrap();
@@ -1165,6 +1173,8 @@ fn write_fold_transcript(
             output_tokens: *output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         });
     }
@@ -1358,6 +1368,9 @@ async fn usage_endpoint_counts_inflight_step_from_ledger() {
         output_tokens: output,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
+        served_model: None,
         rollup: false,
     };
     let mut ledger = Vec::new();
@@ -1838,6 +1851,9 @@ fn ledger_line(id: &str, step: &str, input: u64, output: u64) -> Vec<u8> {
         output_tokens: output,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
+        served_model: None,
         rollup: false,
     };
     let mut line = serde_json::to_vec(&row).unwrap();
@@ -1995,6 +2011,9 @@ fn agent_ledger_line(
         output_tokens: output,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
+        served_model: None,
         rollup: false,
     };
     let mut line = serde_json::to_vec(&row).unwrap();
@@ -2113,6 +2132,9 @@ fn located_ledger_line(
         output_tokens: 1,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
+        served_model: None,
         rollup: false,
     };
     let mut line = serde_json::to_vec(&row).unwrap();
@@ -2233,6 +2255,8 @@ fn write_usage_events(path: &std::path::Path, usages: &[(u32, Option<&str>)]) {
             output_tokens: 1,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: purpose.map(str::to_string),
         };
         buf.extend(serde_json::to_vec(&ev).unwrap());

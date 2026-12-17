@@ -17,6 +17,8 @@ fn usage(input: u32, output: u32, cached: u32) -> Usage {
         output_tokens: output,
         cached_tokens: cached,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         reasoning_tokens: 0,
     }
 }
@@ -161,6 +163,8 @@ async fn on_usage_reports_billable_output_including_reasoning() {
             output_tokens: 6,
             cached_tokens: 3,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             reasoning_tokens: 9,
         },
     }]);

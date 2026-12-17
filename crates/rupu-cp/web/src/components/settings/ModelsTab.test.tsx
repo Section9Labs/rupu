@@ -383,6 +383,22 @@ describe('ModelsTab', () => {
     expect(within(sectionFor('gemini')).queryByText('stale')).not.toBeInTheDocument();
   });
 
+  it('flags a model with no price as unpriced', async () => {
+    vi.spyOn(api, 'getModelCatalog').mockResolvedValue([
+      {
+        ...CATALOG[0],
+        models: [
+          { id: 'claude-demo-1', input_tokens: 1_000_000, output_tokens: 128_000, source: 'live', priced: true },
+          { id: 'claude-demo-new', input_tokens: 200_000, output_tokens: 64_000, source: 'live', priced: false },
+        ],
+      },
+      CATALOG[1],
+    ]);
+    render(<ModelsTab />);
+    await screen.findByText('claude-demo-new');
+    expect(screen.getAllByText('unpriced')).toHaveLength(1);
+  });
+
   it('renders an unknown (null) limit as a dash', async () => {
     vi.spyOn(api, 'getModelCatalog').mockResolvedValue([
       {

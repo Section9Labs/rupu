@@ -322,6 +322,10 @@ pub enum Cmd {
         action: cmd::cp::Action,
     },
     /// Aggregate token spend across persisted transcripts.
+    ///
+    /// Costs are list-price estimates from `[pricing]` and the built-in
+    /// table, priced per call (long-context tiers, cache reads and writes);
+    /// `*` marks a cost that is partial or inexact.
     Usage(Box<cmd::usage::UsageArgs>),
     /// Re-attach to an existing run.
     Watch(cmd::watch::WatchArgs),

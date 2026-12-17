@@ -230,11 +230,23 @@ pub struct Usage {
     #[serde(default, alias = "cache_read_input_tokens")]
     pub cached_tokens: u32,
     /// Prompt tokens written to the provider's prompt cache on this call — a
-    /// SUBSET of `input_tokens`, like `cached_tokens` (cache reads). Only
-    /// Anthropic reports it (`cache_creation_input_tokens`); billed at the
-    /// cache-write rate (1.25x input for the 5-minute TTL).
+    /// SUBSET of `input_tokens`, like `cached_tokens` (cache reads).
+    /// Anthropic reports it as `cache_creation_input_tokens`, OpenAI's
+    /// Responses API as `input_tokens_details.cache_write_tokens`; billed at
+    /// the cache-write rate.
     #[serde(default)]
     pub cache_write_tokens: u32,
+    /// The share of `cache_write_tokens` written at the vendor's LONG cache
+    /// lifetime (Anthropic's 1-hour TTL, OpenAI's 12-hour one), which bills
+    /// at a higher write rate.
+    #[serde(default)]
+    pub cache_write_long_tokens: u32,
+    /// The provider gave no cache-write count for this call (OpenAI reports
+    /// it "when available"), as opposed to reporting zero. Writes it made
+    /// are then inside `input_tokens` and priced as plain input, so a cost
+    /// on a model that bills writes is only an estimate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_write_unreported: bool,
     /// Reasoning/"thinking" tokens, billed separately from `output_tokens`.
     ///
     /// Only Gemini populates this (from `usageMetadata.thoughtsTokenCount`,
@@ -754,6 +766,8 @@ mod tests {
                 output_tokens: 0,
                 cached_tokens: 0,
                 cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
                 reasoning_tokens: 0,
             },
         }

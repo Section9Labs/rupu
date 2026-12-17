@@ -212,6 +212,8 @@ fn write_mirrored_transcript(path: &Path, run_id: &str) {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         })
         .unwrap();
@@ -317,7 +319,11 @@ async fn every_local_agent_launch_writes_ledger_rows() {
     // Every row's transcript is a real transcript containing a Usage event.
     for r in &rows {
         assert!(r.transcript.exists(), "{:?}", r.transcript);
-        let totals = rupu_transcript::aggregate(&[&r.transcript], Default::default());
+        let totals = rupu_transcript::aggregate(
+            &[&r.transcript],
+            Default::default(),
+            &rupu_transcript::no_long_context,
+        );
         assert_eq!(
             totals.iter().map(|t| t.input_tokens).sum::<u64>(),
             10,

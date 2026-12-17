@@ -46,7 +46,9 @@ pub use findings_config::FindingsConfig;
 pub use layer::{layer_files, layer_files_locked, LayerError, LayerPaths};
 pub use netflow_config::NetflowConfig;
 pub use policy_config::{AgentiflowConfig, CpConfig, PolicyConfig};
-pub use pricing_config::{ModelPricing, PricingConfig};
+pub use pricing_config::{
+    CallTokens, LongContextTier, ModelPricing, PriceTier, PricedCost, PricingConfig, TieredBucket,
+};
 pub use provider_config::{CustomModel, ProviderConfig};
 pub use recovery_config::{FallbackEntry, RecoveryConfig};
 pub use resolve::{resolve, KeyProvenance, KeySource, LockOwner, Resolved};

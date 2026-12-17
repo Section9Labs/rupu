@@ -2976,6 +2976,13 @@ impl AnthropicClient {
                     if let Some(n) = field("cache_creation_input_tokens") {
                         acc.wire.cache_creation_input_tokens = n as u32;
                     }
+                    if let Some(split) = usage
+                        .get("cache_creation")
+                        .filter(|c| !c.is_null())
+                        .and_then(|c| serde_json::from_value(c.clone()).ok())
+                    {
+                        acc.wire.cache_creation = Some(split);
+                    }
                     // Anthropic's output_tokens already includes reasoning
                     // tokens, so reasoning_tokens stays at 0 — see the
                     // contrast note on `Usage::reasoning_tokens`.
@@ -3121,6 +3128,16 @@ struct AnthropicWireUsage {
     cache_read_input_tokens: u32,
     #[serde(default, deserialize_with = "null_as_zero")]
     cache_creation_input_tokens: u32,
+    /// The writes split by TTL; absent on older API versions.
+    #[serde(default)]
+    cache_creation: Option<AnthropicCacheCreation>,
+}
+
+/// `usage.cache_creation`: `cache_creation_input_tokens` split by TTL.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+struct AnthropicCacheCreation {
+    #[serde(default, deserialize_with = "null_as_zero")]
+    ephemeral_1h_input_tokens: u32,
 }
 
 /// `#[serde(default)]` covers a missing key, not an explicit `null` — and the
@@ -3144,6 +3161,13 @@ impl AnthropicWireUsage {
             output_tokens: self.output_tokens,
             cached_tokens: self.cache_read_input_tokens,
             cache_write_tokens: self.cache_creation_input_tokens,
+            // rupu requests only the 5-minute TTL, but a 1-hour write bills
+            // at a higher rate, so take the split when the API gives it.
+            cache_write_long_tokens: self
+                .cache_creation
+                .map_or(0, |c| c.ephemeral_1h_input_tokens)
+                .min(self.cache_creation_input_tokens),
+            cache_write_unreported: false,
             reasoning_tokens: 0,
         }
     }
@@ -9078,5 +9102,31 @@ mod tests {
             }
             other => panic!("expected one tool call, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_write_ttl_tests {
+    use super::*;
+
+    #[test]
+    fn one_hour_writes_are_the_long_lifetime_share() {
+        let wire: AnthropicWireUsage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 10, "output_tokens": 2,
+            "cache_read_input_tokens": 100, "cache_creation_input_tokens": 60,
+            "cache_creation": {"ephemeral_5m_input_tokens": 20, "ephemeral_1h_input_tokens": 40}
+        }))
+        .unwrap();
+        let u = wire.normalize();
+        assert_eq!(u.input_tokens, 170);
+        assert_eq!(u.cache_write_tokens, 60);
+        assert_eq!(u.cache_write_long_tokens, 40);
+        assert!(!u.cache_write_unreported);
+
+        let old: AnthropicWireUsage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 10, "cache_creation_input_tokens": 60, "cache_creation": null
+        }))
+        .unwrap();
+        assert_eq!(old.normalize().cache_write_long_tokens, 0);
     }
 }

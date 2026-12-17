@@ -379,7 +379,7 @@ rupu models refresh           # re-fetch live caches
 rupu models refresh --provider anthropic
 ```
 
-`rupu models list` shows each model's input limit (`CONTEXT`), `OUTPUT` cap, `SOURCE` and — for live rows — how long ago they were `FETCHED`; an unknown limit or a non-live row's age shows `-`. The `--format json|csv` reports carry the same fields (`context`, `output`, `fetched_at`; the JSON report is version 2, with `null` for unknown values and the CSV cells left empty).
+`rupu models list` shows each model's input limit (`CONTEXT`), `OUTPUT` cap, `SOURCE`, — for live rows — how long ago they were `FETCHED`, and `PRICE`: `list` when a price resolves for it (`[pricing]` or the built-in table), `unpriced` when its usage would show tokens with no cost; an unknown limit or a non-live row's age shows `-`. The `--format json|csv` reports carry the same fields (`context`, `output`, `fetched_at`, `priced`; the JSON report is version 2, with `null` for unknown values and the CSV cells left empty).
 
 `--provider` accepts a **declared account name** as well as a built-in vendor
 name — `rupu models refresh --provider anthropic-work` refreshes that account

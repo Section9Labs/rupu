@@ -61,6 +61,9 @@ fn usage(home: &Home, run: &str, rows: &[(&str, u64, u64)]) {
             output_tokens: *output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
+            served_model: None,
             rollup: false,
         };
         writeln!(f, "{}", serde_json::to_string(&row).unwrap()).unwrap();

@@ -181,11 +181,13 @@ that is not an agent turn (turn counters skip it; token and cost totals include 
 |-----------------|------------------|----------------------------------------------------------------|
 | `provider`      | string           | Provider name (e.g., `anthropic`)                             |
 | `model`         | string           | Requested model id (used for pricing attribution)              |
-| `served_model`  | string, optional | Actual model the provider served, if it differs from `model`   |
+| `served_model`  | string, optional | Actual model the provider served, if it differs from `model` (an alias such as `gpt-daybreak-blue-latest`). Kept beside `model` in the usage ledger and usage reports; pricing stays on `model` |
 | `input_tokens`  | u32              | Input tokens for this response                                 |
 | `output_tokens` | u32              | Billable output tokens (includes any reasoning tokens)         |
 | `cached_tokens` | u32              | Prompt-cache reads included in `input_tokens` (default `0`)    |
-| `cache_write_tokens` | u32, optional | Prompt-cache writes included in `input_tokens`. Only Anthropic reports it; omitted when `0` |
+| `cache_write_tokens` | u32, optional | Prompt-cache writes included in `input_tokens` (Anthropic `cache_creation_input_tokens`, OpenAI `input_tokens_details.cache_write_tokens`); omitted when `0` |
+| `cache_write_long_tokens` | u32, optional | The share of `cache_write_tokens` written at the provider's long cache lifetime (Anthropic 1 h, OpenAI 12 h), billed at a higher write rate; omitted when `0` |
+| `cache_write_unreported` | bool, optional | `true` when the provider gave no cache-write count for this call (OpenAI reports it "when available") — distinct from a reported `0`. Cost on a model that bills writes is then marked partial. Omitted when `false` |
 | `purpose`       | string, optional | Why the call happened when it is not a normal turn: `"compaction"` today. Absent for a normal turn |
 
 ```json

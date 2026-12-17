@@ -552,6 +552,11 @@ pub struct CatalogModel {
     pub output_tokens: Option<u32>,
     /// `live` | `custom` | `baked-in`
     pub source: String,
+    /// A price resolves for the model (`[pricing]` or the built-in table,
+    /// as `rupu_config::pricing::lookup` finds it). `false` flags a model a
+    /// provider lists that rupu would report spend for without a cost —
+    /// the built-in price table has drifted behind the provider.
+    pub priced: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -571,6 +576,9 @@ pub async fn catalog(
 ) -> Result<Vec<CatalogProvider>, UnknownProvider> {
     let names = resolve_targets(only, cfg, cfg_path)?;
     let registry = build_registry(cfg, cache_dir).await;
+    // Named accounts price through their kind, as a run's usage does.
+    let mut priced_cfg = cfg.clone();
+    priced_cfg.attach_provider_kinds();
     let mut out = Vec::new();
     for p in names {
         let fetched_at = registry.fetched_at(&p).await;
@@ -603,6 +611,9 @@ pub async fn catalog(
                     ModelSource::BakedIn => "baked-in",
                 }
                 .to_string(),
+                // No agent: the per-agent fallback price is not a model's.
+                priced: rupu_config::pricing::lookup(&priced_cfg.pricing, &p, &m.entry.id, "")
+                    .is_some(),
                 id: m.entry.id,
             });
         }

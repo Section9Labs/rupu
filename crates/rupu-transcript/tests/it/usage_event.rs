@@ -10,6 +10,8 @@ fn usage_event_serde_roundtrip() {
         output_tokens: 567,
         cached_tokens: 890,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         purpose: None,
     };
     let json = serde_json::to_string(&e).unwrap();
@@ -27,8 +29,12 @@ fn usage_event_serde_roundtrip() {
             output_tokens,
             cached_tokens,
             cache_write_tokens,
+            cache_write_long_tokens,
+            cache_write_unreported,
             purpose,
         } => {
+            assert_eq!(cache_write_long_tokens, 0);
+            assert!(!cache_write_unreported);
             assert_eq!(provider, "anthropic");
             assert_eq!(model, "claude-sonnet-4-6");
             assert_eq!(served_model, None);
@@ -52,6 +58,8 @@ fn usage_event_with_served_model_roundtrips() {
         output_tokens: 20,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         purpose: None,
     };
     let json = serde_json::to_string(&e).unwrap();
@@ -102,6 +110,8 @@ fn usage_purpose_round_trips_and_defaults_to_none() {
         output_tokens: 2,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         purpose: Some("compaction".into()),
     };
     let json = serde_json::to_string(&with).unwrap();
@@ -129,6 +139,8 @@ fn usage_cache_write_tokens_round_trips() {
         output_tokens: 40,
         cached_tokens: 600,
         cache_write_tokens: 30,
+        cache_write_long_tokens: 0,
+        cache_write_unreported: false,
         purpose: None,
     };
     let json = serde_json::to_string(&e).unwrap();
@@ -162,4 +174,45 @@ fn old_usage_line_without_cache_write_tokens_defaults_to_zero_and_omits_it() {
     // Zero is never written, so non-caching providers' lines are unchanged.
     let json = serde_json::to_string(&ev).unwrap();
     assert!(!json.contains("cache_write_tokens"), "{json}");
+}
+
+#[test]
+fn usage_long_writes_and_unreported_writes_round_trip_and_default_off() {
+    let e = Event::Usage {
+        provider: "openai-codex".into(),
+        model: "gpt-5.6-sol".into(),
+        served_model: None,
+        input_tokens: 10,
+        output_tokens: 1,
+        cached_tokens: 0,
+        cache_write_tokens: 6,
+        cache_write_long_tokens: 2,
+        cache_write_unreported: false,
+        purpose: None,
+    };
+    let json = serde_json::to_string(&e).unwrap();
+    assert!(json.contains("\"cache_write_long_tokens\":2"));
+    assert!(!json.contains("cache_write_unreported"));
+    assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e);
+
+    let old = r#"{"type":"usage","data":{"provider":"p","model":"m","input_tokens":1,"output_tokens":1}}"#;
+    match serde_json::from_str::<Event>(old).unwrap() {
+        Event::Usage {
+            cache_write_long_tokens,
+            cache_write_unreported,
+            ..
+        } => {
+            assert_eq!(cache_write_long_tokens, 0);
+            assert!(!cache_write_unreported, "older lines read as reported");
+        }
+        _ => unreachable!(),
+    }
+    let unreported = r#"{"type":"usage","data":{"provider":"p","model":"m","input_tokens":1,"output_tokens":1,"cache_write_unreported":true}}"#;
+    assert!(matches!(
+        serde_json::from_str::<Event>(unreported).unwrap(),
+        Event::Usage {
+            cache_write_unreported: true,
+            ..
+        }
+    ));
 }

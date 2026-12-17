@@ -51,6 +51,10 @@ pub struct PricingConfig {
 /// optional — some vendors don't charge separately for cache hits or
 /// writes, so leaving either absent makes the cost calculator treat those
 /// tokens as fully-priced input.
+///
+/// These are LIST prices: every figure rupu derives from them is a
+/// list-price estimate, not a bill (batch/flex discounts, regional uplifts
+/// and negotiated rates are not modeled).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelPricing {
@@ -62,27 +66,260 @@ pub struct ModelPricing {
     /// are billed at the full `input_per_mtok` rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_per_mtok: Option<f64>,
-    /// USD per million cache-WRITE tokens (prompt-cache creation). When
-    /// `None`, cache writes are billed at the full `input_per_mtok` rate.
-    /// Anthropic is the vendor that bills writes at a premium (1.25x input
-    /// for the 5-minute TTL); OpenAI and Gemini bill no separate write.
+    /// USD per million cache-WRITE tokens (prompt-cache creation) at the
+    /// vendor's SHORT cache lifetime (Anthropic's 5-minute TTL, OpenAI's
+    /// 30-minute one). When `None`, cache writes are billed at the full
+    /// `input_per_mtok` rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_per_mtok: Option<f64>,
+    /// USD per million cache-write tokens at the vendor's LONG cache
+    /// lifetime (Anthropic's 1-hour TTL, OpenAI's 12-hour one). When
+    /// `None`, long-lifetime writes fall back to `cache_write_per_mtok`
+    /// (and the cost is marked partial when any were reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long_per_mtok: Option<f64>,
+    /// The long-context tier: a request whose input (cache reads and
+    /// writes included) is ABOVE `above_input_tokens` is priced, whole, at
+    /// these rates. TOML: `[pricing.<provider>."<model>".long_context]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContextTier>,
+}
+
+/// The rates a model charges for a request past its long-context boundary.
+/// The whole request moves tier, not just the tokens past the boundary.
+/// Unset cache rates fall back to this tier's `input_per_mtok`, the same
+/// rule as the standard tier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LongContextTier {
+    /// The boundary: a request with MORE input tokens than this is long.
+    pub above_input_tokens: u64,
+    pub input_per_mtok: f64,
+    pub output_per_mtok: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long_per_mtok: Option<f64>,
+}
+
+/// Which of a model's rate tiers a request is priced at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PriceTier {
+    #[default]
+    Standard,
+    /// Past the model's long-context boundary.
+    Long,
+}
+
+/// Token counts of one call, or of a bucket of calls priced at one tier.
+///
+/// `input` is the WHOLE prompt; `cached` (reads) and `cache_write` (writes)
+/// are disjoint subsets of it, and `cache_write_long` is the share of
+/// `cache_write` written at the vendor's long cache lifetime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallTokens {
+    pub input: u64,
+    /// Billable output (reasoning already folded in).
+    pub output: u64,
+    pub cached: u64,
+    pub cache_write: u64,
+    pub cache_write_long: u64,
+}
+
+impl CallTokens {
+    pub fn add(&mut self, o: &CallTokens) {
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cached = self.cached.saturating_add(o.cached);
+        self.cache_write = self.cache_write.saturating_add(o.cache_write);
+        self.cache_write_long = self.cache_write_long.saturating_add(o.cache_write_long);
+    }
+
+    /// `self - o`, clamped at zero per field (the standard-tier remainder of
+    /// a bucket once its long-tier share is taken out).
+    pub fn minus(&self, o: &CallTokens) -> CallTokens {
+        CallTokens {
+            input: self.input.saturating_sub(o.input),
+            output: self.output.saturating_sub(o.output),
+            cached: self.cached.saturating_sub(o.cached),
+            cache_write: self.cache_write.saturating_sub(o.cache_write),
+            cache_write_long: self.cache_write_long.saturating_sub(o.cache_write_long),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        *self == CallTokens::default()
+    }
+}
+
+/// A priced bucket: the USD estimate and whether some of it could not be
+/// priced exactly (the figure is then a lower bound or a best guess).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PricedCost {
+    pub usd: f64,
+    pub partial: bool,
+}
+
+/// A bucket of calls as a usage fold keeps it, for [`ModelPricing::cost_bucket`]:
+/// every call's tokens, the share of them from calls the fold classified as
+/// long-context, and what the classification was made with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TieredBucket {
+    /// Every call in the bucket.
+    pub all: CallTokens,
+    /// The calls whose input was above `boundary` (a subset of `all`).
+    pub long: CallTokens,
+    /// The long-context boundary the fold classified calls with
+    /// ([`crate::pricing::long_context_boundary`], built-in and
+    /// config-independent); `None` = no call was classified long.
+    pub boundary: Option<u64>,
+    /// The largest single call's input in the bucket; `None` = unknown (a
+    /// bucket built from stored totals), taken as `all.input`.
+    pub max_call_input: Option<u64>,
+    /// Calls whose provider did not say how many tokens they wrote to its
+    /// prompt cache (they are priced as plain input).
+    pub cache_write_unreported_calls: u64,
+}
+
+/// The concrete rates one tier charges, unset cache rates still unset.
+#[derive(Debug, Clone, Copy)]
+struct Rates {
+    input: f64,
+    output: f64,
+    cached: Option<f64>,
+    write: Option<f64>,
+    write_long: Option<f64>,
+}
+
+impl Rates {
+    fn cost(&self, t: &CallTokens) -> PricedCost {
+        let cached = t.cached.min(t.input);
+        let write = t.cache_write.min(t.input - cached);
+        let write_long = t.cache_write_long.min(write);
+        let write_short = write - write_long;
+        let uncached = t.input - cached - write;
+        let read_rate = self.cached.unwrap_or(self.input);
+        let write_rate = self.write.unwrap_or(self.input);
+        // A long-lifetime write with no long rate falls back to the short
+        // write rate — an under-estimate when the vendor charges more for it.
+        let write_long_rate = self.write_long.unwrap_or(write_rate);
+        let partial = write_long > 0 && self.write_long.is_none() && self.write.is_some();
+        PricedCost {
+            usd: (uncached as f64 * self.input
+                + cached as f64 * read_rate
+                + write_short as f64 * write_rate
+                + write_long as f64 * write_long_rate
+                + t.output as f64 * self.output)
+                / 1_000_000.0,
+            partial,
+        }
+    }
 }
 
 impl ModelPricing {
+    fn rates(&self, tier: PriceTier) -> Rates {
+        match (tier, self.long_context) {
+            (PriceTier::Long, Some(l)) => Rates {
+                input: l.input_per_mtok,
+                output: l.output_per_mtok,
+                cached: l.cached_input_per_mtok,
+                write: l.cache_write_per_mtok,
+                write_long: l.cache_write_long_per_mtok,
+            },
+            _ => Rates {
+                input: self.input_per_mtok,
+                output: self.output_per_mtok,
+                cached: self.cached_input_per_mtok,
+                write: self.cache_write_per_mtok,
+                write_long: self.cache_write_long_per_mtok,
+            },
+        }
+    }
+
+    /// The tier ONE call is priced at: long when its input is above this
+    /// price's long-context boundary.
+    pub fn tier_for_input(&self, input_tokens: u64) -> PriceTier {
+        match self.long_context {
+            Some(l) if input_tokens > l.above_input_tokens => PriceTier::Long,
+            _ => PriceTier::Standard,
+        }
+    }
+
+    /// Price ONE call: the tier comes from that call's own input.
+    pub fn cost_usd_call(&self, call: &CallTokens) -> PricedCost {
+        self.rates(self.tier_for_input(call.input)).cost(call)
+    }
+
+    /// Price a bucket of calls that were ALL priced at `tier` (a fold
+    /// already split by tier). With no long tier configured, `Long` prices
+    /// at the standard rates.
+    pub fn cost_usd_tier(&self, tier: PriceTier, bucket: &CallTokens) -> PricedCost {
+        self.rates(tier).cost(bucket)
+    }
+
+    /// Price a usage bucket a fold split by tier (see [`TieredBucket`]).
+    ///
+    /// The fold classified each call with the BUILT-IN boundary, so a price
+    /// whose own long-context boundary matches it prices the two shares at
+    /// their tiers exactly. A price with no long tier (say a flat user
+    /// override) prices every call at its standard rates. When the
+    /// boundaries differ the split can't be redone from sums: the shares
+    /// are priced as the fold split them, and the result is `partial`
+    /// unless no call in the bucket could have crossed either boundary.
+    ///
+    /// Also `partial` when a call's cache writes went unreported on a model
+    /// that bills writes separately, or a long-lifetime write had no rate.
+    pub fn cost_bucket(&self, b: &TieredBucket) -> PricedCost {
+        let price_boundary = self.long_context.map(|l| l.above_input_tokens);
+        let mut partial = false;
+        let (standard, long) = match price_boundary {
+            None => (b.all, CallTokens::default()),
+            Some(pb) => {
+                if Some(pb) != b.boundary {
+                    let max_call = b.max_call_input.unwrap_or(b.all.input);
+                    let lowest = b.boundary.map_or(pb, |fb| fb.min(pb));
+                    partial = max_call > lowest;
+                }
+                (b.all.minus(&b.long), b.long)
+            }
+        };
+        let s = self.cost_usd_tier(PriceTier::Standard, &standard);
+        let l = if long.is_zero() {
+            PricedCost::default()
+        } else {
+            self.cost_usd_tier(PriceTier::Long, &long)
+        };
+        let write_billed = self.cache_write_per_mtok.is_some()
+            || self
+                .long_context
+                .is_some_and(|l| l.cache_write_per_mtok.is_some());
+        PricedCost {
+            usd: s.usd + l.usd,
+            partial: partial
+                || s.partial
+                || l.partial
+                || (b.cache_write_unreported_calls > 0 && write_billed),
+        }
+    }
+
     /// Compute the USD cost for one (input, output, cached, cache-write)
-    /// tuple.
+    /// tuple at the STANDARD rates — i.e. a bucket already known to hold
+    /// only standard-tier calls (or a price with no long-context tier). A
+    /// single call should go through [`cost_usd_call`](Self::cost_usd_call),
+    /// which picks its tier.
     ///
     /// `input_tokens` is the WHOLE prompt, and `cached_tokens` (cache
     /// reads) and `cache_write_tokens` (cache creations) are two disjoint
     /// SUBSETS of it — the convention all three major vendors use
-    /// (Anthropic prompt caching, OpenAI `cached_tokens`, Gemini
-    /// context-cache reads). Anthropic's wire format reports the three
-    /// counts separately, but the provider layer normalizes them upstream
-    /// so `input_tokens` already includes reads and writes (see
-    /// `rupu_providers::anthropic::AnthropicWireUsage`). Uncached input is
-    /// therefore `input - cached - cache_write`, and the formula is:
+    /// (Anthropic prompt caching, OpenAI `cached_tokens` /
+    /// `cache_write_tokens`, Gemini context-cache reads). Anthropic's wire
+    /// format reports the three counts separately, but the provider layer
+    /// normalizes them upstream so `input_tokens` already includes reads
+    /// and writes (see `rupu_providers::anthropic::AnthropicWireUsage`).
+    /// Uncached input is therefore `input - cached - cache_write`, and the
+    /// formula is:
     ///
     /// ```text
     /// cost = (input - cached - cache_write) * input_per_mtok       / 1e6
@@ -124,16 +361,17 @@ impl ModelPricing {
         cached_tokens: u64,
         cache_write_tokens: u64,
     ) -> f64 {
-        let cached = cached_tokens.min(input_tokens);
-        let write = cache_write_tokens.min(input_tokens - cached);
-        let uncached = input_tokens - cached - write;
-        let read_rate = self.cached_input_per_mtok.unwrap_or(self.input_per_mtok);
-        let write_rate = self.cache_write_per_mtok.unwrap_or(self.input_per_mtok);
-        (uncached as f64 * self.input_per_mtok
-            + cached as f64 * read_rate
-            + write as f64 * write_rate
-            + output_tokens as f64 * self.output_per_mtok)
-            / 1_000_000.0
+        self.cost_usd_tier(
+            PriceTier::Standard,
+            &CallTokens {
+                input: input_tokens,
+                output: output_tokens,
+                cached: cached_tokens,
+                cache_write: cache_write_tokens,
+                cache_write_long: 0,
+            },
+        )
+        .usd
     }
 }
 
@@ -148,6 +386,8 @@ mod tests {
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.30),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         assert_eq!(p.cost_usd(0, 0, 0, 0), 0.0);
     }
@@ -160,6 +400,8 @@ mod tests {
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.30),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         let c = p.cost_usd(1_000_000, 0, 0, 0);
         assert!((c - 3.0).abs() < 1e-9, "got {c}");
@@ -177,6 +419,8 @@ mod tests {
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.30),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         let c = p.cost_usd(1_000_000, 100_000, 800_000, 0);
         assert!((c - 2.34).abs() < 1e-9, "got {c}");
@@ -191,6 +435,8 @@ mod tests {
             output_per_mtok: 15.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         let c = p.cost_usd(1_000_000, 100_000, 800_000, 0);
         assert!((c - 4.50).abs() < 1e-9, "got {c}");
@@ -206,6 +452,8 @@ mod tests {
             output_per_mtok: 0.0,
             cached_input_per_mtok: Some(0.30),
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         // 100 input, 500 cached → uncached clamps to 0, cached clamps to 100.
         // cost = 100 * 0.30 / 1e6 = 0.00003
@@ -220,6 +468,8 @@ mod tests {
             output_per_mtok: 20.0,
             cached_input_per_mtok: Some(0.20),
             cache_write_per_mtok: Some(5.0),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         // 1M prompt = 700k read + 200k write + 100k uncached; 10k output.
         let c = p.cost_usd(1_000_000, 10_000, 700_000, 200_000);
@@ -234,6 +484,8 @@ mod tests {
             output_per_mtok: 15.0,
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         assert!((p.cost_usd(1_000_000, 0, 0, 1_000_000) - 3.0).abs() < 1e-9);
     }
@@ -245,6 +497,8 @@ mod tests {
             output_per_mtok: 0.0,
             cached_input_per_mtok: Some(0.1),
             cache_write_per_mtok: Some(1.25),
+            cache_write_long_per_mtok: None,
+            long_context: None,
         };
         // Malformed report: read+write > input. Never negative uncached.
         let c = p.cost_usd(100, 0, 80, 80);
@@ -308,5 +562,244 @@ output_per_mtok = 15.0
 
         let agent = cfg.agents.get("security-reviewer").copied().unwrap();
         assert_eq!(agent.input_per_mtok, 3.0);
+    }
+
+    fn tiered() -> ModelPricing {
+        ModelPricing {
+            input_per_mtok: 10.0,
+            output_per_mtok: 50.0,
+            cached_input_per_mtok: Some(1.0),
+            cache_write_per_mtok: Some(12.5),
+            cache_write_long_per_mtok: Some(25.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: 272_000,
+                input_per_mtok: 20.0,
+                output_per_mtok: 75.0,
+                cached_input_per_mtok: Some(2.0),
+                cache_write_per_mtok: Some(25.0),
+                cache_write_long_per_mtok: Some(50.0),
+            }),
+        }
+    }
+
+    fn call(input: u64, output: u64) -> CallTokens {
+        CallTokens {
+            input,
+            output,
+            ..CallTokens::default()
+        }
+    }
+
+    #[test]
+    fn a_call_at_the_boundary_is_standard_and_one_past_it_is_long() {
+        let p = tiered();
+        assert_eq!(p.tier_for_input(272_000), PriceTier::Standard);
+        assert_eq!(p.tier_for_input(272_001), PriceTier::Long);
+        let std = p.cost_usd_call(&call(272_000, 1_000)).usd;
+        let long = p.cost_usd_call(&call(272_001, 1_000)).usd;
+        assert!((std - (0.272 * 10.0 + 0.001 * 50.0)).abs() < 1e-9);
+        assert!((long - (0.272_001 * 20.0 + 0.001 * 75.0)).abs() < 1e-9);
+        // No long tier: one rate whatever the input.
+        let flat = ModelPricing {
+            long_context: None,
+            ..tiered()
+        };
+        assert_eq!(flat.tier_for_input(10_000_000), PriceTier::Standard);
+    }
+
+    #[test]
+    fn long_lifetime_writes_use_their_own_rate() {
+        let p = tiered();
+        let c = p
+            .cost_usd_call(&CallTokens {
+                input: 1_000_000,
+                output: 0,
+                cached: 0,
+                cache_write: 1_000_000,
+                cache_write_long: 400_000,
+            })
+            .usd;
+        // Standard tier? No: 1M input is past the boundary — long rates.
+        assert!((c - (0.6 * 25.0 + 0.4 * 50.0)).abs() < 1e-9, "{c}");
+        let small = p
+            .cost_usd_call(&CallTokens {
+                input: 100_000,
+                output: 0,
+                cached: 0,
+                cache_write: 100_000,
+                cache_write_long: 40_000,
+            })
+            .usd;
+        assert!(
+            (small - (0.06 * 12.5 + 0.04 * 25.0)).abs() < 1e-9,
+            "{small}"
+        );
+    }
+
+    #[test]
+    fn long_writes_without_a_long_rate_fall_back_and_are_partial() {
+        let p = ModelPricing {
+            cache_write_long_per_mtok: None,
+            long_context: None,
+            ..tiered()
+        };
+        let c = p.cost_usd_call(&CallTokens {
+            input: 100,
+            output: 0,
+            cached: 0,
+            cache_write: 100,
+            cache_write_long: 100,
+        });
+        assert!(c.partial);
+        assert!((c.usd - 100.0 * 12.5 / 1e6).abs() < 1e-12);
+    }
+
+    /// Two runs with the same 400,000 input / 7,000 output totals: two 200k
+    /// calls vs a 300k call and a 100k call. A fold that prices sums misses
+    /// the difference; a bucket split by tier does not.
+    #[test]
+    fn same_totals_split_differently_by_tier_price_differently() {
+        let p = tiered();
+        let even = [call(200_000, 3_500), call(200_000, 3_500)];
+        let skew = [call(300_000, 3_500), call(100_000, 3_500)];
+        let bucket = |calls: &[CallTokens]| {
+            let mut b = TieredBucket {
+                boundary: Some(272_000),
+                ..TieredBucket::default()
+            };
+            for c in calls {
+                b.all.add(c);
+                if c.input > 272_000 {
+                    b.long.add(c);
+                }
+                b.max_call_input = Some(b.max_call_input.unwrap_or(0).max(c.input));
+            }
+            b
+        };
+        let even_cost = p.cost_bucket(&bucket(&even));
+        let skew_cost = p.cost_bucket(&bucket(&skew));
+        let even_want = 0.4 * 10.0 + 0.007 * 50.0;
+        let skew_want = 0.3 * 20.0 + 0.0035 * 75.0 + 0.1 * 10.0 + 0.0035 * 50.0;
+        assert!((even_cost.usd - even_want).abs() < 1e-9, "{even_cost:?}");
+        assert!((skew_cost.usd - skew_want).abs() < 1e-9, "{skew_cost:?}");
+        assert!(!even_cost.partial && !skew_cost.partial);
+        // And a bucket priced call by call agrees.
+        let per_call: f64 = skew.iter().map(|c| p.cost_usd_call(c).usd).sum();
+        assert!((per_call - skew_want).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_configured_boundary_that_differs_from_the_builtin_one_is_partial() {
+        let mut p = tiered();
+        p.long_context.as_mut().unwrap().above_input_tokens = 128_000;
+        let mut b = TieredBucket {
+            boundary: Some(272_000),
+            all: call(200_000, 0),
+            max_call_input: Some(200_000),
+            ..TieredBucket::default()
+        };
+        // 200k is long under the configured 128k boundary but the fold
+        // classified with 272k: can't redo the split from sums.
+        assert!(p.cost_bucket(&b).partial);
+        // No call could cross either boundary: exact.
+        b.all = call(100_000, 0);
+        b.max_call_input = Some(100_000);
+        let c = p.cost_bucket(&b);
+        assert!(!c.partial);
+        assert!((c.usd - 1.0).abs() < 1e-9);
+        // Unknown per-call sizes (stored totals): the total bounds them.
+        b.max_call_input = None;
+        b.all = call(300_000, 0);
+        assert!(p.cost_bucket(&b).partial);
+    }
+
+    #[test]
+    fn a_flat_price_ignores_the_fold_split() {
+        let flat = ModelPricing {
+            long_context: None,
+            ..tiered()
+        };
+        let b = TieredBucket {
+            boundary: Some(272_000),
+            all: call(300_000, 0),
+            long: call(300_000, 0),
+            max_call_input: Some(300_000),
+            ..TieredBucket::default()
+        };
+        let c = flat.cost_bucket(&b);
+        assert!(!c.partial);
+        assert!((c.usd - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unreported_cache_writes_mark_a_write_billed_model_partial_only() {
+        let b = TieredBucket {
+            all: call(1_000, 0),
+            cache_write_unreported_calls: 1,
+            ..TieredBucket::default()
+        };
+        assert!(tiered().cost_bucket(&b).partial);
+        let no_write_rate = ModelPricing {
+            cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
+            ..tiered()
+        };
+        assert!(!no_write_rate.cost_bucket(&b).partial);
+        // A reported zero is not unreported.
+        let reported = TieredBucket {
+            cache_write_unreported_calls: 0,
+            ..b
+        };
+        assert!(!tiered().cost_bucket(&reported).partial);
+    }
+
+    #[test]
+    fn long_context_round_trips_through_toml() {
+        let p: ModelPricing = toml::from_str(
+            r#"
+input_per_mtok = 5.0
+output_per_mtok = 30.0
+cached_input_per_mtok = 0.5
+cache_write_per_mtok = 6.25
+cache_write_long_per_mtok = 12.5
+
+[long_context]
+above_input_tokens = 272000
+input_per_mtok = 10.0
+output_per_mtok = 45.0
+cached_input_per_mtok = 1.0
+"#,
+        )
+        .unwrap();
+        let l = p.long_context.unwrap();
+        assert_eq!(l.above_input_tokens, 272_000);
+        assert_eq!(l.cached_input_per_mtok, Some(1.0));
+        assert_eq!(l.cache_write_per_mtok, None);
+        assert_eq!(p.cache_write_long_per_mtok, Some(12.5));
+        let back: ModelPricing = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        // Unknown keys inside the tier are refused.
+        assert!(toml::from_str::<ModelPricing>(
+            "input_per_mtok = 1.0\n[long_context]\nabove = 5\n"
+        )
+        .is_err());
+        // Nested in a `[pricing]` section.
+        let cfg: PricingConfig = toml::from_str(
+            r#"
+[openai-codex."gpt-5.6-sol"]
+input_per_mtok = 5.0
+output_per_mtok = 30.0
+
+[openai-codex."gpt-5.6-sol".long_context]
+above_input_tokens = 272000
+input_per_mtok = 10.0
+output_per_mtok = 45.0
+"#,
+        )
+        .unwrap();
+        assert!(cfg.models["openai-codex"]["gpt-5.6-sol"]
+            .long_context
+            .is_some());
     }
 }

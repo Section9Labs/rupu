@@ -140,6 +140,20 @@ pub struct UsageTurn {
     pub cached_tokens: u64,
     /// Cache writes — a subset of `input_tokens`, like `cached_tokens`.
     pub cache_write_tokens: u64,
+    /// The share of `cache_write_tokens` written at the provider's long
+    /// cache lifetime.
+    pub cache_write_long_tokens: u64,
+    /// The provider gave no cache-write count (vs. reporting `0`).
+    pub cache_write_unreported: bool,
+    /// The model the provider says it served, when it differs from `model`
+    /// (an alias). Recorded beside `model`; pricing stays on `model`.
+    pub served_model: Option<String>,
+}
+
+/// The model a reply says served it, when it differs from the requested one.
+fn served_model_of(requested: &str, reply_model: &str) -> Option<String> {
+    let s = reply_model.trim();
+    (!s.is_empty() && s != requested).then(|| s.to_string())
 }
 
 pub type OnUsageCallback = std::sync::Arc<dyn Fn(&UsageTurn) + Send + Sync>;
@@ -694,6 +708,8 @@ fn record_compaction_usage(opts: &Run, writer: &mut JsonlWriter, cu: &rupu_provi
         output_tokens: billable as u32,
         cached_tokens: cu.cached_tokens,
         cache_write_tokens: cu.cache_write_tokens,
+        cache_write_long_tokens: cu.cache_write_long_tokens,
+        cache_write_unreported: cu.cache_write_unreported,
         purpose: Some("compaction".to_string()),
     }) {
         tracing::warn!(error = %e, "failed to write compaction usage event to transcript");
@@ -707,6 +723,9 @@ fn record_compaction_usage(opts: &Run, writer: &mut JsonlWriter, cu: &rupu_provi
             output_tokens: billable,
             cached_tokens: cu.cached_tokens as u64,
             cache_write_tokens: cu.cache_write_tokens as u64,
+            cache_write_long_tokens: cu.cache_write_long_tokens as u64,
+            cache_write_unreported: cu.cache_write_unreported,
+            served_model: None,
         });
     }
 }
@@ -3028,6 +3047,7 @@ async fn run_agent_inner(
             // The call is billed whether or not the transcript write below
             // succeeds: report it to the usage hook (the run's ledger) FIRST,
             // so a failed write can't drop its row.
+            let served_model = served_model_of(&opts.model, &resp.model);
             if let Some(cb) = &opts.hooks.on_usage {
                 cb(&UsageTurn {
                     kind: UsageKind::Turn,
@@ -3037,23 +3057,21 @@ async fn run_agent_inner(
                     output_tokens: billable_output_tokens,
                     cached_tokens: resp.usage.cached_tokens as u64,
                     cache_write_tokens: resp.usage.cache_write_tokens as u64,
+                    cache_write_long_tokens: resp.usage.cache_write_long_tokens as u64,
+                    cache_write_unreported: resp.usage.cache_write_unreported,
+                    served_model: served_model.clone(),
                 });
             }
             writer.write(&Event::Usage {
                 provider: opts.provider_name.clone(),
                 model: opts.model.clone(), // requested model (meaningful attribution; priced)
-                served_model: {
-                    let s = resp.model.trim();
-                    if !s.is_empty() && s != opts.model {
-                        Some(s.to_string())
-                    } else {
-                        None
-                    }
-                },
+                served_model,
                 input_tokens: resp.usage.input_tokens,
                 output_tokens: billable_output_tokens as u32,
                 cached_tokens: resp.usage.cached_tokens,
                 cache_write_tokens: resp.usage.cache_write_tokens,
+                cache_write_long_tokens: resp.usage.cache_write_long_tokens,
+                cache_write_unreported: resp.usage.cache_write_unreported,
                 purpose: None,
             })?;
             total_cached += resp.usage.cached_tokens as u64;
@@ -5294,6 +5312,8 @@ mod on_tool_call_tests {
                     output_tokens: 8,
                     cached_tokens: 0,
                     cache_write_tokens: 0,
+                    cache_write_long_tokens: 0,
+                    cache_write_unreported: false,
                     reasoning_tokens,
                 },
             }]);
@@ -5361,6 +5381,8 @@ mod on_tool_call_tests {
                 output_per_mtok: 10.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             };
             // This Gemini fixture reports no cache reads or writes (the
             // scripted `Usage` above zeroes both), so 0 is the real count.
@@ -6204,6 +6226,8 @@ mod compaction_tests {
                 output_tokens: 11,
                 cached_tokens: 0,
                 cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
                 reasoning_tokens: 0,
             },
         }]);

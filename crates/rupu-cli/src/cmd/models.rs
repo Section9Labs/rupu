@@ -77,6 +77,9 @@ struct ModelListRow {
     context: Option<u64>,
     output: Option<u64>,
     fetched_at: Option<String>,
+    /// A price resolves for the model (`[pricing]` or the built-in table);
+    /// `false` = its usage would be reported without a cost.
+    priced: bool,
 }
 
 #[derive(Serialize)]
@@ -87,6 +90,7 @@ struct ModelListCsvRow {
     context: String,
     output: String,
     fetched_at: String,
+    priced: bool,
 }
 
 #[derive(Serialize)]
@@ -125,13 +129,14 @@ impl CollectionOutput for ModelListOutput {
             "context",
             "output",
             "fetched_at",
+            "priced",
         ])
     }
 
     fn render_table(&self) -> anyhow::Result<()> {
         let mut table = crate::output::tables::new_table();
         table.set_header(vec![
-            "PROVIDER", "MODEL", "SOURCE", "CONTEXT", "OUTPUT", "FETCHED",
+            "PROVIDER", "MODEL", "SOURCE", "CONTEXT", "OUTPUT", "FETCHED", "PRICE",
         ]);
         let limit_cell = |limit: Option<u64>| {
             comfy_table::Cell::new(
@@ -148,6 +153,7 @@ impl CollectionOutput for ModelListOutput {
                 limit_cell(row.context),
                 limit_cell(row.output),
                 comfy_table::Cell::new(fetched_age(row.fetched_at.as_deref())),
+                comfy_table::Cell::new(if row.priced { "list" } else { "unpriced" }),
             ]);
         }
         println!("{table}");
@@ -195,6 +201,7 @@ async fn list(filter: Option<String>, global_format: Option<OutputFormat>) -> an
                 context: m.input_tokens.map(u64::from),
                 output: m.output_tokens.map(u64::from),
                 fetched_at: fetched_at.map(|t| t.to_rfc3339()),
+                priced: m.priced,
             });
         }
     }
@@ -213,6 +220,7 @@ async fn list(filter: Option<String>, global_format: Option<OutputFormat>) -> an
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
             fetched_at: row.fetched_at.clone().unwrap_or_default(),
+            priced: row.priced,
         })
         .collect();
     let output = ModelListOutput {

@@ -1390,6 +1390,8 @@ mod tests {
                 output_per_mtok: 1.0,
                 cached_input_per_mtok: None,
                 cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+                long_context: None,
             },
         );
         cfg

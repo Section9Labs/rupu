@@ -11060,7 +11060,11 @@ fn ledger_run_id(opts: &OrchestratorRunOpts, workflow_run_id: &str) -> String {
 /// transcript on the coordinator (spec 2026-09-29 §3.4). `(0, 0)` when the
 /// mirror never materialised locally — a missing file aggregates to nothing.
 fn mirrored_unit_tokens(transcript_path: &Path) -> (u64, u64) {
-    rupu_transcript::aggregate(&[transcript_path], Default::default())
+    rupu_transcript::aggregate(
+        &[transcript_path],
+        Default::default(),
+        &rupu_transcript::no_long_context,
+    )
         .iter()
         .fold((0u64, 0u64), |(i, o), r| {
             (i + r.input_tokens, o + r.output_tokens)

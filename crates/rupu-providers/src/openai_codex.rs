@@ -1457,16 +1457,26 @@ fn has_function_call(resp: &serde_json::Value, content: &[ContentBlock]) -> bool
 /// `output_tokens` already includes reasoning tokens on the Codex wire, so
 /// `reasoning_tokens` stays at 0 (see the contrast note on
 /// `Usage::reasoning_tokens`). Prompt-cache hits live under
-/// `input_tokens_details.cached_tokens` and are a subset of `input_tokens`,
-/// the convention the cost calculator assumes; the breakdown is absent on
-/// servers that do not report it.
+/// `input_tokens_details.cached_tokens` and cache writes under
+/// `input_tokens_details.cache_write_tokens` (split by lifetime in
+/// `cache_write_tokens_details.{ttl_30m_tokens, ttl_12h_tokens}`); both are
+/// subsets of `input_tokens`, the convention the cost calculator assumes.
+/// OpenAI reports writes only "when available": a missing count is kept
+/// apart from a reported zero (`cache_write_unreported`), since those writes
+/// are then priced as plain input.
 fn usage_from_value(usage: &serde_json::Value) -> Usage {
+    let details = &usage["input_tokens_details"];
+    let cache_write = details["cache_write_tokens"].as_u64();
     Usage {
         input_tokens: usage["input_tokens"].as_u64().unwrap_or(0) as u32,
         output_tokens: usage["output_tokens"].as_u64().unwrap_or(0) as u32,
-        cached_tokens: usage["input_tokens_details"]["cached_tokens"]
+        cached_tokens: details["cached_tokens"].as_u64().unwrap_or(0) as u32,
+        cache_write_tokens: cache_write.unwrap_or(0) as u32,
+        cache_write_long_tokens: details["cache_write_tokens_details"]["ttl_12h_tokens"]
             .as_u64()
-            .unwrap_or(0) as u32,
+            .unwrap_or(0)
+            .min(cache_write.unwrap_or(0)) as u32,
+        cache_write_unreported: cache_write.is_none(),
         ..Default::default()
     }
 }
@@ -1480,9 +1490,7 @@ fn absorb_terminal_response(
 ) {
     if let Some(usage) = resp.get("usage").filter(|u| !u.is_null()) {
         let usage = usage_from_value(usage);
-        acc.input_tokens = usage.input_tokens;
-        acc.output_tokens = usage.output_tokens;
-        acc.cached_tokens = usage.cached_tokens;
+        acc.usage = usage.clone();
         on_event(StreamEvent::UsageSnapshot(usage));
     }
 }
@@ -1714,9 +1722,8 @@ struct ResponseAccumulator {
     /// The last function call whose arguments did not parse. Only the last
     /// is kept, as in the Anthropic accumulator.
     bad_tool: Option<serde_json::Value>,
-    input_tokens: u32,
-    output_tokens: u32,
-    cached_tokens: u32,
+    /// The terminal event's usage; `None` counts until one arrives.
+    usage: Usage,
     current_tool_id: Option<String>,
     current_tool_name: Option<String>,
     current_tool_input: String,
@@ -1737,9 +1744,7 @@ impl ResponseAccumulator {
             terminal_seen: false,
             refusal: String::new(),
             bad_tool: None,
-            input_tokens: 0,
-            output_tokens: 0,
-            cached_tokens: 0,
+            usage: Usage::default(),
             current_tool_id: None,
             current_tool_name: None,
             current_tool_input: String::new(),
@@ -1777,12 +1782,7 @@ impl ResponseAccumulator {
             model: self.model,
             content,
             stop: finalize_stop(self.stop, has_tool_use, &self.refusal, self.bad_tool),
-            usage: Usage {
-                input_tokens: self.input_tokens,
-                output_tokens: self.output_tokens,
-                cached_tokens: self.cached_tokens,
-                ..Default::default()
-            },
+            usage: self.usage,
         })
     }
 }
@@ -5446,5 +5446,119 @@ mod outcome_tests {
         let body = reply_of(r.unwrap_err());
         assert_eq!(body.kind.as_deref(), Some("rate_limit_exceeded"));
         assert_eq!(body.class, ErrorClass::RateLimited);
+    }
+}
+
+#[cfg(test)]
+mod cache_write_usage_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn client() -> OpenAiCodexClient {
+        OpenAiCodexClient::new(
+            crate::auth::AuthCredentials::ApiKey { key: "k".into() },
+            None,
+            Arc::new(rupu_netflow::NullSink),
+        )
+        .unwrap()
+    }
+
+    /// A gpt-5.6-sol usage object: 100,000 cache reads, 100,000 cache writes
+    /// (50,000 at each lifetime), 10,000 output, `input` in total.
+    fn sol_usage(input: u64) -> serde_json::Value {
+        serde_json::json!({
+            "input_tokens": input,
+            "output_tokens": 10_000,
+            "input_tokens_details": {
+                "cached_tokens": 100_000,
+                "cache_write_tokens": 100_000,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 50_000, "ttl_12h_tokens": 50_000}
+            }
+        })
+    }
+
+    fn streamed(usage: serde_json::Value) -> (Usage, Vec<Usage>) {
+        let c = client();
+        let mut acc = ResponseAccumulator::new();
+        let mut snapshots = Vec::new();
+        for ev in [
+            serde_json::json!({"type": "response.output_text.delta", "delta": "ok"}),
+            serde_json::json!({"type": "response.completed", "response": {
+                "id": "resp_s", "model": "gpt-5.6-sol", "status": "completed",
+                "output": [], "usage": usage}}),
+        ] {
+            let sse = crate::sse::SseEvent {
+                event_type: "message".into(),
+                data: ev.to_string(),
+            };
+            c.process_sse_event(&sse, &mut acc, &mut |e| {
+                if let StreamEvent::UsageSnapshot(u) = e {
+                    snapshots.push(u);
+                }
+            })
+            .unwrap();
+        }
+        (acc.into_response().unwrap().usage, snapshots)
+    }
+
+    fn unary(usage: serde_json::Value) -> Usage {
+        parse_response(&serde_json::json!({
+            "id": "resp_u", "model": "gpt-5.6-sol", "status": "completed",
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": usage
+        }))
+        .unwrap()
+        .usage
+    }
+
+    fn priced(u: &Usage) -> f64 {
+        let sol = rupu_config::pricing::lookup(
+            &rupu_config::PricingConfig::default(),
+            "openai-codex",
+            "gpt-5.6-sol",
+            "any",
+        )
+        .unwrap();
+        let c = sol.cost_usd_call(&rupu_config::CallTokens {
+            input: u64::from(u.input_tokens),
+            output: u64::from(u.output_tokens),
+            cached: u64::from(u.cached_tokens),
+            cache_write: u64::from(u.cache_write_tokens),
+            cache_write_long: u64::from(u.cache_write_long_tokens),
+        });
+        assert!(!c.partial);
+        c.usd
+    }
+
+    #[test]
+    fn cache_writes_and_their_lifetime_split_are_read_on_both_paths() {
+        for (input, want) in [(272_000, 1.64750), (272_001, 3.14501)] {
+            let (stream, snaps) = streamed(sol_usage(input));
+            let one = unary(sol_usage(input));
+            for u in [&stream, &snaps[0], &one] {
+                assert_eq!(u.input_tokens as u64, input);
+                assert_eq!(u.cached_tokens, 100_000);
+                assert_eq!(u.cache_write_tokens, 100_000);
+                assert_eq!(u.cache_write_long_tokens, 50_000);
+                assert!(!u.cache_write_unreported);
+                let usd = priced(u);
+                assert!((usd - want).abs() < 1e-9, "{input}: {usd} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_cache_write_count_is_not_a_reported_zero() {
+        let missing = serde_json::json!({"input_tokens": 10, "output_tokens": 1,
+            "input_tokens_details": {"cached_tokens": 0}});
+        let zero = serde_json::json!({"input_tokens": 10, "output_tokens": 1,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}});
+        assert!(unary(missing.clone()).cache_write_unreported);
+        assert!(streamed(missing).0.cache_write_unreported);
+        let u = unary(zero.clone());
+        assert!(!u.cache_write_unreported);
+        assert_eq!(u.cache_write_tokens, 0);
+        assert!(!streamed(zero).0.cache_write_unreported);
     }
 }

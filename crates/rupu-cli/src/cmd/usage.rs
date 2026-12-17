@@ -364,14 +364,19 @@ struct CostTally {
     sum_usd: f64,
     priced_items: u64,
     unpriced_items: u64,
+    /// Items priced, but not exactly (see `price_row`).
+    inexact_items: u64,
 }
 
 impl CostTally {
-    fn add(&mut self, cost_usd: Option<f64>) {
-        match cost_usd {
-            Some(value) => {
-                self.sum_usd += value;
+    fn add(&mut self, cost: Option<rupu_config::PricedCost>) {
+        match cost {
+            Some(c) => {
+                self.sum_usd += c.usd;
                 self.priced_items += 1;
+                if c.partial {
+                    self.inexact_items += 1;
+                }
             }
             None => self.unpriced_items += 1,
         }
@@ -382,7 +387,7 @@ impl CostTally {
     }
 
     fn partial(&self) -> bool {
-        self.priced_items > 0 && self.unpriced_items > 0
+        (self.priced_items > 0 && self.unpriced_items > 0) || self.inexact_items > 0
     }
 }
 
@@ -652,9 +657,16 @@ struct UsageBreakdownRow {
     /// Prompt-cache writes (JSON only).
     cache_write_tokens: u64,
     runs: u64,
+    /// A list-price estimate: each call priced at its model's list rates
+    /// for the tier its own input put it in.
     #[serde(skip_serializing_if = "Option::is_none")]
     cost_usd: Option<f64>,
     cost_partial: bool,
+    /// When the group includes the model: the models the provider reported
+    /// serving for it when they differed (an alias). JSON only; pricing
+    /// stays on the requested model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    served_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -820,6 +832,14 @@ fn build_breakdown_rows(
         acc.cache_write_tokens += fact.cache_write_tokens;
         acc.run_ids.insert(fact.run_id.clone());
         acc.cost.add(cost_for_fact(fact, pricing));
+        if matches!(group_by, UsageGroupBy::Model | UsageGroupBy::Composite) {
+            for m in &fact.served_models {
+                if !row.served_models.contains(m) {
+                    row.served_models.push(m.clone());
+                    row.served_models.sort();
+                }
+            }
+        }
         entry.0 = row;
     }
 
@@ -859,6 +879,7 @@ fn row_template(group_by: UsageGroupBy, fact: &UsageFact) -> UsageBreakdownRow {
             runs: 0,
             cost_usd: None,
             cost_partial: false,
+            served_models: Vec::new(),
         },
         UsageGroupBy::Provider => UsageBreakdownRow {
             group: fact.provider.clone(),
@@ -875,6 +896,7 @@ fn row_template(group_by: UsageGroupBy, fact: &UsageFact) -> UsageBreakdownRow {
             runs: 0,
             cost_usd: None,
             cost_partial: false,
+            served_models: Vec::new(),
         },
         UsageGroupBy::Model => UsageBreakdownRow {
             group: fact.model.clone(),
@@ -891,6 +913,7 @@ fn row_template(group_by: UsageGroupBy, fact: &UsageFact) -> UsageBreakdownRow {
             runs: 0,
             cost_usd: None,
             cost_partial: false,
+            served_models: Vec::new(),
         },
         UsageGroupBy::Agent => UsageBreakdownRow {
             group: fact.agent.clone(),
@@ -907,6 +930,7 @@ fn row_template(group_by: UsageGroupBy, fact: &UsageFact) -> UsageBreakdownRow {
             runs: 0,
             cost_usd: None,
             cost_partial: false,
+            served_models: Vec::new(),
         },
         UsageGroupBy::Workflow => UsageBreakdownRow {
             group: fact
@@ -926,6 +950,7 @@ fn row_template(group_by: UsageGroupBy, fact: &UsageFact) -> UsageBreakdownRow {
             runs: 0,
             cost_usd: None,
             cost_partial: false,
+            served_models: Vec::new(),
         },
         UsageGroupBy::Repo => UsageBreakdownRow {
             group: fact.repo_ref.clone().unwrap_or_else(|| "standalone".into()),
@@ -942,6 +967,7 @@ fn row_template(group_by: UsageGroupBy, fact: &UsageFact) -> UsageBreakdownRow {
             runs: 0,
             cost_usd: None,
             cost_partial: false,
+            served_models: Vec::new(),
         },
         UsageGroupBy::Day => UsageBreakdownRow {
             group: day.clone(),
@@ -958,6 +984,7 @@ fn row_template(group_by: UsageGroupBy, fact: &UsageFact) -> UsageBreakdownRow {
             runs: 0,
             cost_usd: None,
             cost_partial: false,
+            served_models: Vec::new(),
         },
     }
 }
@@ -1044,15 +1071,13 @@ fn join_values(values: &[String]) -> String {
     }
 }
 
-fn cost_for_fact(fact: &UsageFact, pricing: &rupu_config::PricingConfig) -> Option<f64> {
-    rupu_config::pricing::lookup(pricing, &fact.provider, &fact.model, &fact.agent).map(|price| {
-        price.cost_usd(
-            fact.input_tokens,
-            fact.output_tokens,
-            fact.cached_tokens,
-            fact.cache_write_tokens,
-        )
-    })
+/// The fact's list-price estimate, through the one row pricing the CP uses
+/// too (`price_row`: each call at its own long-context tier).
+fn cost_for_fact(
+    fact: &UsageFact,
+    pricing: &rupu_config::PricingConfig,
+) -> Option<rupu_config::PricedCost> {
+    rupu_orchestrator::usage_summary::price_row(pricing, &fact.row)
 }
 
 fn compare_cost_then_tokens(
@@ -1425,7 +1450,7 @@ fn print_cost_note(no_pricing: bool, partial_cost: bool) {
             "(no pricing data — add `[pricing.<provider>.\"<model>\"]` or `[pricing.agents.<agent>]` to your config.toml to enable cost)",
         );
     } else if partial_cost {
-        println!("(some usage rows have no pricing data; cost totals marked with `*` are partial)");
+        println!("(costs are list-price estimates; `*` marks a cost that is partial — some usage has no price — or inexact, e.g. unreported cache writes)");
     }
 }
 
@@ -1601,6 +1626,7 @@ mod tests {
             runs: 1,
             cost_usd: Some(cost_usd),
             cost_partial: false,
+            served_models: Vec::new(),
         }
     }
 

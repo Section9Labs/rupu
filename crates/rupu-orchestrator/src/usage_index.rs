@@ -29,7 +29,7 @@ use crate::transcript_paths::{agent_mirror_path, cache_path, global_dir_of};
 use crate::usage_ledger::{LedgerKind, LedgerRow};
 use crate::usage_summary::TurnPoint;
 use chrono::{DateTime, Utc};
-use rupu_transcript::{transcript_key, Event, JsonlCursor, UsageRow};
+use rupu_transcript::{transcript_key, CallUsage, Event, JsonlCursor, TierTokens, UsageRow};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -60,6 +60,15 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    fn of_row(r: &UsageRow) -> Tokens {
+        Tokens {
+            input: r.input_tokens,
+            output: r.output_tokens,
+            cached: r.cached_tokens,
+            cache_write: r.cache_write_tokens,
+        }
+    }
+
     fn add(&mut self, o: Tokens) {
         self.input = self.input.saturating_add(o.input);
         self.output = self.output.saturating_add(o.output);
@@ -106,7 +115,25 @@ struct AgentAgg {
     step_id: Option<String>,
     unit_index: Option<usize>,
     parent: Option<String>,
-    by_model: BTreeMap<ModelKey, Tokens>,
+    /// Per model key, every call folded in (`runs` unset) — each call
+    /// classified by tier as it arrives.
+    by_model: BTreeMap<ModelKey, UsageRow>,
+}
+
+/// Fold one call into `map[key]`, classifying it against its model's
+/// built-in long-context boundary
+/// ([`rupu_config::pricing::long_context_boundary`]) — config-independent,
+/// since this index is shared by every customer.
+fn add_call(map: &mut BTreeMap<ModelKey, UsageRow>, key: ModelKey, call: &CallUsage) {
+    let boundary = rupu_config::pricing::long_context_boundary(&key.0, &key.1);
+    map.entry(key)
+        .or_insert_with_key(|k| UsageRow {
+            provider: k.0.clone(),
+            model: k.1.clone(),
+            agent: k.2.clone(),
+            ..UsageRow::default()
+        })
+        .add_call(call, boundary);
 }
 
 /// One ledger row's point, before labelling.
@@ -179,6 +206,17 @@ impl LedgerFold {
             cached: row.cached_tokens,
             cache_write: row.cache_write_tokens,
         };
+        let call = CallUsage {
+            tokens: TierTokens {
+                input: row.input_tokens,
+                output: row.output_tokens,
+                cached: row.cached_tokens,
+                cache_write: row.cache_write_tokens,
+                cache_write_long: row.cache_write_long_tokens,
+            },
+            cache_write_unreported: row.cache_write_unreported,
+            served_model: row.served_model.clone(),
+        };
         if let Some(key) = transcript_key(&row.transcript) {
             if self.keys.insert(key.clone()) {
                 self.transcripts.push((key, row.transcript.clone()));
@@ -206,10 +244,11 @@ impl LedgerFold {
         if agg.parent.is_none() {
             agg.parent = row.parent_agent_run_id;
         }
-        agg.by_model
-            .entry((row.provider, row.model, row.agent))
-            .or_default()
-            .add(t);
+        add_call(
+            &mut agg.by_model,
+            (row.provider, row.model, row.agent),
+            &call,
+        );
         self.points.push(LedgerPoint {
             agent_run_id: row.agent_run_id,
             tokens: t,
@@ -229,9 +268,9 @@ struct TranscriptFold {
     cursor: JsonlCursor,
     /// `(provider, model, agent)` of the latest `RunStart`.
     start: Option<ModelKey>,
-    /// Tokens after `RunStart`, keyed by the event's own provider/model and
-    /// the run-start agent.
-    by_model: BTreeMap<ModelKey, Tokens>,
+    /// Calls after `RunStart`, keyed by the event's own provider/model and
+    /// the run-start agent (`runs` unset).
+    by_model: BTreeMap<ModelKey, UsageRow>,
     /// Every non-compaction `Usage`, even one before `RunStart` — so it is
     /// also the ordinal of the latest one in the file.
     turns: u64,
@@ -284,17 +323,12 @@ impl TranscriptFold {
                 agent,
                 ..
             } => self.start = Some((provider, model, agent)),
-            Event::Usage {
-                provider,
-                model,
-                input_tokens,
-                output_tokens,
-                cached_tokens,
-                cache_write_tokens,
-                purpose,
-                ..
-            } => {
-                let transcript_turn = if purpose.as_deref() != Some(COMPACTION) {
+            ev @ Event::Usage { .. } => {
+                let compaction = matches!(
+                    &ev,
+                    Event::Usage { purpose: Some(p), .. } if p == COMPACTION
+                );
+                let transcript_turn = if !compaction {
                     self.turns += 1;
                     Some(self.turns)
                 } else {
@@ -303,16 +337,17 @@ impl TranscriptFold {
                 let Some((_, _, agent)) = &self.start else {
                     return; // no RunStart yet: an orphan, not counted in tokens
                 };
-                let t = Tokens {
-                    input: u64::from(input_tokens),
-                    output: u64::from(output_tokens),
-                    cached: u64::from(cached_tokens),
-                    cache_write: u64::from(cache_write_tokens),
+                let agent = agent.clone();
+                let Some((provider, model, call)) = rupu_transcript::call_usage(ev) else {
+                    return;
                 };
-                self.by_model
-                    .entry((provider, model, agent.clone()))
-                    .or_default()
-                    .add(t);
+                let t = Tokens {
+                    input: call.tokens.input,
+                    output: call.tokens.output,
+                    cached: call.tokens.cached,
+                    cache_write: call.tokens.cache_write,
+                };
+                add_call(&mut self.by_model, (provider, model, agent), &call);
                 self.points.push(FoldPoint {
                     tokens: t,
                     transcript_turn,
@@ -385,25 +420,28 @@ struct Acc {
     duration_ms: Option<u64>,
 }
 
-fn add_row(map: &mut BTreeMap<ModelKey, UsageRow>, key: &ModelKey, t: Tokens) {
+/// One contributing transcript's (or ledger agent's) calls for one model key:
+/// merged with their tier split, and `runs += 1`.
+fn add_row(map: &mut BTreeMap<ModelKey, UsageRow>, key: &ModelKey, calls: &UsageRow) {
     let row = map.entry(key.clone()).or_insert_with(|| UsageRow {
         provider: key.0.clone(),
         model: key.1.clone(),
         agent: key.2.clone(),
         ..UsageRow::default()
     });
-    row.input_tokens = row.input_tokens.saturating_add(t.input);
-    row.output_tokens = row.output_tokens.saturating_add(t.output);
-    row.cached_tokens = row.cached_tokens.saturating_add(t.cached);
-    row.cache_write_tokens = row.cache_write_tokens.saturating_add(t.cache_write);
+    row.merge(calls);
     row.runs += 1;
 }
 
 impl Acc {
     /// One contributing transcript's tokens for one model key (`runs += 1`).
-    fn row(&mut self, label: &str, key: &ModelKey, t: Tokens) {
-        add_row(&mut self.rows, key, t);
-        add_row(self.by_step.entry(label.to_string()).or_default(), key, t);
+    fn row(&mut self, label: &str, key: &ModelKey, calls: &UsageRow) {
+        add_row(&mut self.rows, key, calls);
+        add_row(
+            self.by_step.entry(label.to_string()).or_default(),
+            key,
+            calls,
+        );
     }
 
     fn point(
@@ -431,12 +469,12 @@ impl Acc {
     /// key; a file with `RunStart` and no usage still counts as a zero row).
     /// Its points reach the output through the [`Series`], not from here.
     fn transcript(&mut self, label: &str, f: &TranscriptFold) {
-        for (key, t) in &f.by_model {
-            self.row(label, key, *t);
+        for (key, calls) in &f.by_model {
+            self.row(label, key, calls);
         }
         if f.by_model.is_empty() {
             if let Some(start) = &f.start {
-                self.row(label, start, Tokens::default());
+                self.row(label, start, &UsageRow::default());
             }
         }
         self.turns += f.turns;
@@ -630,10 +668,13 @@ fn build_usage(
     for id in ids {
         let agg = &ledger.agents[id];
         let (label, unit) = attribute(id, &ledger.agents, known_step);
-        for (key, t) in &agg.by_model {
-            acc.row(&label, key, *t);
+        for (key, calls) in &agg.by_model {
+            acc.row(&label, key, calls);
             if let Some(u) = unit {
-                acc.by_unit.entry((label.clone(), u)).or_default().add(*t);
+                acc.by_unit
+                    .entry((label.clone(), u))
+                    .or_default()
+                    .add(Tokens::of_row(calls));
             }
         }
         attributed.insert(id.as_str(), label);
@@ -1450,6 +1491,9 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
+            served_model: None,
             rollup: false,
         };
         serde_json::to_string(&row).unwrap() + "\n"
@@ -1474,6 +1518,8 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: purpose.map(str::to_string),
         })
     }
@@ -1856,6 +1902,180 @@ mod tests {
         assert!(!u.partial);
     }
 
+    /// `line` (one [`ledger_line`]) re-keyed to `provider` / `model`, with
+    /// `served` as its served model.
+    fn with_model(line: String, provider: &str, model: &str, served: Option<&str>) -> String {
+        let mut row: LedgerRow = serde_json::from_str(line.trim_end()).unwrap();
+        row.provider = provider.into();
+        row.model = model.into();
+        row.served_model = served.map(str::to_string);
+        serde_json::to_string(&row).unwrap() + "\n"
+    }
+
+    /// The cost of a run's rows at the built-in rates, through the one row
+    /// pricing every report uses.
+    fn run_cost(u: &RunUsage) -> (f64, bool) {
+        let s =
+            crate::usage_summary::summarize_run_usage(u, &rupu_config::PricingConfig::default());
+        (s.cost_usd.unwrap(), !s.priced)
+    }
+
+    /// Two runs with the same 400,000 input / 7,000 output on a model with a
+    /// long-context tier: two 200k calls vs a 300k and a 100k call. Summing
+    /// before pricing would price them the same; the fold keeps each call's
+    /// tier, through the ledger and through a fallback transcript alike, and
+    /// a call carried by both is counted once.
+    #[test]
+    fn calls_keep_their_long_context_tier_through_the_fold() {
+        const P: &str = "openai-codex";
+        const M: &str = "gpt-6-astra";
+        let price = rupu_config::pricing::lookup(&Default::default(), P, M, "coder").unwrap();
+        let call = |input, output| rupu_config::CallTokens {
+            input,
+            output,
+            ..Default::default()
+        };
+        let even_want = 2.0 * price.cost_usd_call(&call(200_000, 3_500)).usd;
+        let skew_want = price.cost_usd_call(&call(300_000, 3_500)).usd
+            + price.cost_usd_call(&call(100_000, 3_500)).usd;
+        assert!((skew_want - even_want).abs() > 1.0, "the tiers must matter");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = run_store(tmp.path());
+        let idx = UsageIndex::default();
+        let ledger_run = |id: &str, calls: &[(u64, u64)], transcript: &Path| {
+            create_run(&store, id, RunStatus::Running);
+            let lines: String = calls
+                .iter()
+                .enumerate()
+                .map(|(n, &(i, o))| {
+                    with_model(
+                        ledger_line(
+                            &format!("{id}_{n}"),
+                            Some("s"),
+                            None,
+                            "run_A",
+                            None,
+                            transcript,
+                            i,
+                            o,
+                            LedgerKind::Turn,
+                        ),
+                        P,
+                        M,
+                        None,
+                    )
+                })
+                .collect();
+            append(&store.usage_ledger_path(id), &lines);
+        };
+
+        // Ledger only.
+        ledger_run(
+            "run_EVEN",
+            &[(200_000, 3_500), (200_000, 3_500)],
+            &tmp.path().join("e.jsonl"),
+        );
+        let skew_t = tmp.path().join("transcripts/skew.jsonl");
+        append(
+            &skew_t,
+            &transcript_lines("coder", P, M, &[(300_000, 3_500), (100_000, 3_500)]),
+        );
+        // Ledger + the same calls in its known transcript: counted once.
+        ledger_run("run_SKEW", &[(300_000, 3_500), (100_000, 3_500)], &skew_t);
+        store
+            .append_step_result("run_SKEW", &step_result("s", &skew_t))
+            .unwrap();
+        // The transcript alone (a run with no ledger rows).
+        create_run(&store, "run_FILE", RunStatus::Running);
+        store
+            .append_step_result("run_FILE", &step_result("s", &skew_t))
+            .unwrap();
+
+        let even = idx.run_usage(&store, "run_EVEN");
+        let skew = idx.run_usage(&store, "run_SKEW");
+        let file = idx.run_usage(&store, "run_FILE");
+        for u in [&even, &skew, &file] {
+            assert_eq!(total(u), tok(400_000, 7_000));
+        }
+        let (e, e_partial) = run_cost(&even);
+        let (k, k_partial) = run_cost(&skew);
+        let (f, f_partial) = run_cost(&file);
+        assert!(!e_partial && !k_partial && !f_partial);
+        assert!((e - even_want).abs() < 1e-9, "{e} vs {even_want}");
+        assert!((k - skew_want).abs() < 1e-9, "{k} vs {skew_want}");
+        assert!((f - skew_want).abs() < 1e-9, "{f} vs {skew_want}");
+        assert_eq!(skew.rows[0].long_context.input, 300_000);
+        assert_eq!(skew.rows[0].long_context_boundary, Some(272_000));
+    }
+
+    #[test]
+    fn an_alias_keeps_both_the_requested_and_the_served_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = run_store(tmp.path());
+        create_run(&store, "run_ALIAS", RunStatus::Running);
+        let t = tmp.path().join("a.jsonl");
+        append(
+            &store.usage_ledger_path("run_ALIAS"),
+            &with_model(
+                ledger_line(
+                    "01AL",
+                    Some("s"),
+                    None,
+                    "run_A",
+                    None,
+                    &t,
+                    10,
+                    1,
+                    LedgerKind::Turn,
+                ),
+                "openai-codex",
+                "gpt-daybreak-blue-latest",
+                Some("gpt-5.6-sol"),
+            ),
+        );
+        let u = UsageIndex::default().run_usage(&store, "run_ALIAS");
+        assert_eq!(u.rows.len(), 1);
+        assert_eq!(u.rows[0].model, "gpt-daybreak-blue-latest");
+        assert_eq!(u.rows[0].served_models, vec!["gpt-5.6-sol".to_string()]);
+    }
+
+    #[test]
+    fn an_unreported_cache_write_count_marks_a_write_billed_model_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = run_store(tmp.path());
+        create_run(&store, "run_UNREP", RunStatus::Running);
+        let t = tmp.path().join("u.jsonl");
+        let mut row: LedgerRow = serde_json::from_str(
+            with_model(
+                ledger_line(
+                    "01U",
+                    Some("s"),
+                    None,
+                    "run_A",
+                    None,
+                    &t,
+                    10,
+                    1,
+                    LedgerKind::Turn,
+                ),
+                "openai-codex",
+                "gpt-5.6-sol",
+                None,
+            )
+            .trim_end(),
+        )
+        .unwrap();
+        row.cache_write_unreported = true;
+        append(
+            &store.usage_ledger_path("run_UNREP"),
+            &(serde_json::to_string(&row).unwrap() + "\n"),
+        );
+        let u = UsageIndex::default().run_usage(&store, "run_UNREP");
+        assert_eq!(u.rows[0].cache_write_unreported_calls, 1);
+        assert!(run_cost(&u).1, "partial");
+    }
+
     /// `line` (one [`ledger_line`]) with `cache_write_tokens` set to `n`.
     fn with_cache_write(line: String, n: u64) -> String {
         let mut row: LedgerRow = serde_json::from_str(line.trim_end()).unwrap();
@@ -1929,6 +2149,8 @@ mod tests {
             output_tokens: 9,
             cached_tokens: 20,
             cache_write_tokens: 7,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         });
         append(&a, &text);
