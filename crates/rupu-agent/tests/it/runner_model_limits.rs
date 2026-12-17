@@ -33,15 +33,6 @@ fn final_text_turn(u: Usage) -> ScriptedTurn {
     }
 }
 
-fn dense_msg(role: Role, label: &str) -> Message {
-    Message {
-        role,
-        content: vec![ContentBlock::Text {
-            text: format!("{label}: {}", "x".repeat(1000)),
-        }],
-    }
-}
-
 /// The compaction summariser's scripted reply; the marker lets a test tell a
 /// post-compaction history from the original one.
 const SUMMARY: &str = "SUMMARY-MARKER: condensed earlier work";
@@ -54,14 +45,27 @@ fn summary_turn(u: Usage) -> ScriptedTurn {
     }
 }
 
-/// Four dense messages: enough for `partition_for_compaction` to find a
-/// middle to summarise (mirrors `runner_usage_hook.rs`).
+/// `label: ` followed by `n` chars.
+fn sized_msg(role: Role, label: &str, n: usize) -> Message {
+    Message {
+        role,
+        content: vec![ContentBlock::Text {
+            text: format!("{label}: {}", "x".repeat(n)),
+        }],
+    }
+}
+
+/// Four messages, ~8,500 chars with the run's prompt: a middle for
+/// `partition_for_compaction` to summarise, and a last pair (`assistant 1`
+/// and the prompt) large enough that one summariser request of the task and
+/// the middle fits under a 9,000-token threshold (90% of a 10,000-token
+/// window) even when the history is over the window.
 fn dense_seed() -> Vec<Message> {
     vec![
-        dense_msg(Role::User, "task"),
-        dense_msg(Role::Assistant, "assistant 0"),
-        dense_msg(Role::User, "user 0"),
-        dense_msg(Role::Assistant, "assistant 1"),
+        sized_msg(Role::User, "task", 1_000),
+        sized_msg(Role::Assistant, "assistant 0", 2_500),
+        sized_msg(Role::User, "user 0", 2_500),
+        sized_msg(Role::Assistant, "assistant 1", 2_500),
     ]
 }
 
@@ -86,13 +90,14 @@ fn compaction_count(path: &std::path::Path) -> usize {
 /// After an overflow-triggered compaction the captured requests are: the
 /// failed turn, the summariser call, the retried turn. The retry must carry
 /// the compacted history, not the original one.
-fn assert_retried_turn_carries_compacted_history(captured: &[LlmRequest]) {
+/// `passes`: the summariser calls the compaction made.
+fn assert_retried_turn_carries_compacted_history(captured: &[LlmRequest], passes: usize) {
     assert_eq!(
         captured.len(),
-        3,
-        "failed turn, summariser call, retried turn"
+        2 + passes,
+        "failed turn, {passes} summariser call(s), retried turn"
     );
-    let (failed, retried) = (&captured[0], &captured[2]);
+    let (failed, retried) = (&captured[0], &captured[1 + passes]);
     assert!(
         !failed
             .messages
@@ -212,7 +217,7 @@ async fn unknown_output_cap_is_not_sent() {
 #[tokio::test]
 async fn overflow_error_clamps_the_limit_and_compacts_instead_of_trimming() {
     let provider = CapturingMockProvider::new(vec![
-        ScriptedTurn::ProviderError("prompt is too long: 1500 tokens > 1000 maximum".into()),
+        ScriptedTurn::ProviderError("prompt is too long: 10500 tokens > 10000 maximum".into()),
         summary_turn(usage(100, 10, 0)), // the compaction summariser's send
         final_text_turn(usage(300, 6, 0)), // the retried turn
     ]);
@@ -223,14 +228,14 @@ async fn overflow_error_clamps_the_limit_and_compacts_instead_of_trimming() {
     opts.prompt.initial_messages = dense_seed();
     opts.limits = ModelLimits::unknown()
         .with_input(1_000_000)
-        .with_percent(50);
+        .with_percent(90);
     let result = run_agent(opts).await.unwrap();
-    assert_eq!(result.final_limits.input.tokens, Some(1000));
+    assert_eq!(result.final_limits.input.tokens, Some(10_000));
     assert_eq!(result.final_limits.input.source, LimitSource::Observed);
     let n = notices(&transcript);
     assert!(
         n.iter()
-            .any(|(k, m)| k == "model_limits_clamped" && m.contains("1,000,000 → 1,000")),
+            .any(|(k, m)| k == "model_limits_clamped" && m.contains("1,000,000 → 10,000")),
         "{n:?}"
     );
     assert!(
@@ -238,16 +243,16 @@ async fn overflow_error_clamps_the_limit_and_compacts_instead_of_trimming() {
         "compaction, not trimming: {n:?}"
     );
     assert_eq!(compaction_count(&transcript), 1);
-    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap());
+    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap(), 1);
 }
 
 /// Spec §7: with the input limit known, an overflow whose message carries no
 /// `max` still compacts with a summary (once) before the trim loop is
 /// considered. The limit is not touched, so no clamp notice either.
 ///
-/// The limit is 1000 rather than 1,000,000 so the seeded history has a middle
-/// to summarise: compaction keeps roughly `threshold / 2` tokens verbatim,
-/// which at 1M would cover the whole four-message seed.
+/// The limit is 10,000 rather than 1,000,000 so the seeded history has a
+/// middle to summarise: compaction keeps roughly `threshold / 2` tokens
+/// verbatim, which at 1M would cover the whole four-message seed.
 #[tokio::test]
 async fn overflow_without_a_parsed_max_still_compacts_when_the_limit_is_known() {
     let provider = CapturingMockProvider::new(vec![
@@ -260,7 +265,7 @@ async fn overflow_without_a_parsed_max_still_compacts_when_the_limit_is_known() 
     let transcript = tmp.path().join("run.jsonl");
     let mut opts = build_opts(Box::new(provider), &tmp, transcript.clone());
     opts.prompt.initial_messages = dense_seed();
-    opts.limits = ModelLimits::unknown().with_input(1000).with_percent(50);
+    opts.limits = ModelLimits::unknown().with_input(10_000).with_percent(90);
     let result = run_agent(opts).await.unwrap();
 
     assert_eq!(compaction_count(&transcript), 1);
@@ -275,10 +280,10 @@ async fn overflow_without_a_parsed_max_still_compacts_when_the_limit_is_known() 
     );
     assert_eq!(
         result.final_limits.input,
-        Limit::new(1000, LimitSource::Agent),
+        Limit::new(10_000, LimitSource::Agent),
         "the limit is unchanged"
     );
-    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap());
+    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap(), 1);
 }
 
 /// Same as above for a parsed `max` that is not below the current limit:
@@ -286,7 +291,7 @@ async fn overflow_without_a_parsed_max_still_compacts_when_the_limit_is_known() 
 #[tokio::test]
 async fn overflow_with_a_max_that_does_not_lower_the_limit_still_compacts() {
     let provider = CapturingMockProvider::new(vec![
-        ScriptedTurn::ProviderError("prompt is too long: 1500 tokens > 2000 maximum".into()),
+        ScriptedTurn::ProviderError("prompt is too long: 10500 tokens > 20000 maximum".into()),
         summary_turn(usage(100, 10, 0)),
         final_text_turn(usage(300, 6, 0)),
     ]);
@@ -295,7 +300,7 @@ async fn overflow_with_a_max_that_does_not_lower_the_limit_still_compacts() {
     let transcript = tmp.path().join("run.jsonl");
     let mut opts = build_opts(Box::new(provider), &tmp, transcript.clone());
     opts.prompt.initial_messages = dense_seed();
-    opts.limits = ModelLimits::unknown().with_input(1000).with_percent(50);
+    opts.limits = ModelLimits::unknown().with_input(10_000).with_percent(90);
     let result = run_agent(opts).await.unwrap();
 
     assert_eq!(compaction_count(&transcript), 1);
@@ -306,13 +311,13 @@ async fn overflow_with_a_max_that_does_not_lower_the_limit_still_compacts() {
     );
     assert!(
         !n.iter().any(|(k, _)| k == "model_limits_clamped"),
-        "2000 is above the current 1000, so the limit is not clamped: {n:?}"
+        "20000 is above the current 10000, so the limit is not clamped: {n:?}"
     );
     assert_eq!(
         result.final_limits.input,
-        Limit::new(1000, LimitSource::Agent)
+        Limit::new(10_000, LimitSource::Agent)
     );
-    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap());
+    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap(), 1);
 }
 
 /// A provider that can only stream: `send` fails loudly, `stream` emits a few
@@ -521,10 +526,11 @@ fn sizing_seed() -> Vec<Message> {
 /// Run one proactively-compacting turn over [`sizing_seed`] with `limits`;
 /// returns the captured requests and the run's final messages.
 async fn run_sizing_turn(limits: ModelLimits) -> (Vec<LlmRequest>, Vec<Message>) {
-    let provider = CapturingMockProvider::new(vec![
-        final_text_turn(usage(150_000, 8, 0)),
-        summary_turn(usage(100, 10, 0)),
-    ]);
+    // The run ends after the turn: summaries the compaction doesn't ask
+    // for are never read.
+    let mut turns = vec![final_text_turn(usage(150_000, 8, 0))];
+    turns.extend((0..8).map(|_| summary_turn(usage(100, 10, 0))));
+    let provider = CapturingMockProvider::new(turns);
     let captured = provider.captured.clone();
     let tmp = tempfile::tempdir().unwrap();
     let mut opts = build_opts(Box::new(provider), &tmp, tmp.path().join("run.jsonl"));
@@ -586,7 +592,18 @@ async fn compacted_history_lands_under_the_threshold() {
     );
     let threshold = limits.compact_threshold().unwrap();
     assert_eq!(threshold, 50_000);
-    let (_, final_messages) = run_sizing_turn(limits).await;
+    let (reqs, final_messages) = run_sizing_turn(limits).await;
+    // 130,000 tokens to summarise under a 50,000-token threshold: in passes,
+    // each request under it (one token per char, plus the summariser's
+    // system prompt).
+    assert!(reqs.len() > 2, "passes: {}", reqs.len() - 1);
+    for req in &reqs[1..] {
+        let tokens = text_chars(&req.messages) + req.system.as_deref().map_or(0, str::len);
+        assert!(
+            tokens as u64 <= threshold,
+            "a {tokens}-token summariser request"
+        );
+    }
     assert!(
         message_text(&final_messages[0]).contains(SUMMARY),
         "the history was compacted"
@@ -668,7 +685,8 @@ async fn input_plus_max_tokens_below_the_floor_compacts_instead() {
     let transcript = tmp.path().join("run.jsonl");
     let mut opts = build_opts(Box::new(provider), &tmp, transcript.clone());
     opts.prompt.initial_messages = dense_seed();
-    opts.limits = ModelLimits::unknown().with_input(1000).with_percent(50);
+    // The window the error names; the history is the 200,000 tokens it says.
+    opts.limits = ModelLimits::unknown().with_input(201_000).with_percent(90);
     let result = run_agent(opts).await.expect("compaction recovers");
 
     assert_eq!(compaction_count(&transcript), 1);
@@ -679,9 +697,9 @@ async fn input_plus_max_tokens_below_the_floor_compacts_instead() {
     );
     assert_eq!(
         result.final_limits.input,
-        Limit::new(1000, LimitSource::Agent)
+        Limit::new(201_000, LimitSource::Agent)
     );
-    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap());
+    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap(), 1);
 }
 
 /// A provider that fails its first streamed call with `err`, then delegates.
@@ -855,14 +873,12 @@ async fn long_context_unavailable_notice_tells_a_session_to_start_anew() {
 /// handling compacts.
 #[tokio::test]
 async fn long_context_unavailable_then_overflow_reaches_compaction() {
-    let big = |role: Role, label: &str| Message {
-        role,
-        content: vec![ContentBlock::Text {
-            text: format!("{label}: {}", "x".repeat(100_000)),
-        }],
-    };
     let inner = CapturingMockProvider::new(vec![
         ScriptedTurn::ProviderError("prompt is too long: 250000 tokens > 200000 maximum".into()),
+        // ~250K tokens of history over a 72,000-token threshold (200K × 50%,
+        // less the 128K output cap): the middle is summarised in two passes,
+        // each under the threshold — one request would itself overflow.
+        summary_turn(usage(100, 10, 0)),
         summary_turn(usage(100, 10, 0)),
         final_text_turn(usage(300, 6, 0)),
     ]);
@@ -875,10 +891,10 @@ async fn long_context_unavailable_then_overflow_reaches_compaction() {
     let transcript = tmp.path().join("run.jsonl");
     let mut opts = build_opts(Box::new(provider), &tmp, transcript.clone());
     opts.prompt.initial_messages = vec![
-        big(Role::User, "task"),
-        big(Role::Assistant, "a0"),
-        big(Role::User, "u0"),
-        big(Role::Assistant, "a1"),
+        sized_msg(Role::User, "task", 5_000),
+        sized_msg(Role::Assistant, "a0", 100_000),
+        sized_msg(Role::User, "u0", 100_000),
+        sized_msg(Role::Assistant, "a1", 50_000),
     ];
     opts.limits = live_1m_limits();
     let result = run_agent(opts).await.expect("compaction recovers");
@@ -891,7 +907,19 @@ async fn long_context_unavailable_then_overflow_reaches_compaction() {
     assert!(!notices(&transcript)
         .iter()
         .any(|(k, _)| k == "context_trim"));
-    assert_retried_turn_carries_compacted_history(&captured.lock().unwrap());
+    let captured = captured.lock().unwrap();
+    assert_retried_turn_carries_compacted_history(&captured, 2);
+    // At the overflow's calibration (250,000 tokens over the history's
+    // chars), every summariser request stays under the threshold.
+    let tokens_per_char = 250_000.0 / text_chars(&captured[0].messages) as f64;
+    for req in &captured[1..3] {
+        let chars = text_chars(&req.messages) + req.system.as_deref().map_or(0, str::len);
+        assert!(
+            (chars as f64 * tokens_per_char) <= 72_000.0,
+            "a summariser request of ~{} tokens",
+            chars as f64 * tokens_per_char
+        );
+    }
 }
 
 /// `Compaction.seq` numbers the compactions that actually ran, with no gaps:
@@ -900,7 +928,7 @@ async fn long_context_unavailable_then_overflow_reaches_compaction() {
 #[tokio::test]
 async fn compaction_seq_counts_only_compactions_that_ran() {
     let provider = CapturingMockProvider::new(vec![
-        // Turn 1: over the 500-token threshold, and a tool call so the run
+        // Turn 1: over the 9,000-token threshold, and a tool call so the run
         // continues.
         ScriptedTurn::AssistantBlocksWithUsage {
             content: vec![ContentBlock::ToolUse {
@@ -909,19 +937,22 @@ async fn compaction_seq_counts_only_compactions_that_ran() {
                 input: serde_json::json!({}),
             }],
             stop: StopReason::ToolUse,
-            usage: usage(600, 5, 0),
+            usage: usage(9_500, 5, 0),
         },
         // Its compaction attempt: the summariser fails, nothing compacts.
         ScriptedTurn::ProviderError("summariser unavailable".into()),
-        // Turn 2: over the threshold again; this compaction runs.
-        final_text_turn(usage(600, 5, 0)),
+        // Turn 2: over the threshold again; this compaction runs. All it
+        // keeps verbatim is turn 1's tool call and its error, so the task
+        // and the rest take two summariser passes to fit the threshold.
+        final_text_turn(usage(9_500, 5, 0)),
+        summary_turn(usage(100, 10, 0)),
         summary_turn(usage(100, 10, 0)),
     ]);
     let tmp = tempfile::tempdir().unwrap();
     let transcript = tmp.path().join("run.jsonl");
     let mut opts = build_opts(Box::new(provider), &tmp, transcript.clone());
     opts.prompt.initial_messages = dense_seed();
-    opts.limits = ModelLimits::unknown().with_input(1000).with_percent(50);
+    opts.limits = ModelLimits::unknown().with_input(10_000).with_percent(90);
     run_agent(opts).await.expect("run completes");
 
     let seqs: Vec<u32> = JsonlReader::iter(&transcript)

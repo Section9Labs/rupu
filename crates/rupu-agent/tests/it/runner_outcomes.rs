@@ -1215,6 +1215,7 @@ async fn run_with_hops_and(
     opts.recovery = rupu_agent::RecoveryOpts {
         chain,
         hop_builder: hops.map(|h| Arc::new(h) as Arc<dyn rupu_agent::HopBuilder>),
+        ..Default::default()
     };
     let result = run_agent(opts).await;
     let events = read_events(&transcript);

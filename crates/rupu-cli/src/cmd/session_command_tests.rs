@@ -141,7 +141,7 @@ async fn cooperative_cancel_compaction_preserves_history_and_worker() {
     let _env = crate::test_support::ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let (global, mut record) = idle_dense_session(&tmp, "ses_cancel_compact");
-    record.context_window_tokens = Some(1000);
+    record.context_window_tokens = Some(8_000);
     record.worker_pid = Some(std::process::id());
     let history = serde_json::to_value(&record.message_history).unwrap();
     write_session(&global, SessionScope::Active, &record).unwrap();

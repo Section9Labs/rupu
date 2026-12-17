@@ -7435,25 +7435,29 @@ async fn compact_recorded(
     )
     .await?;
 
+    let budget =
+        rupu_agent::CompactionBudget::new(compact_threshold, session_compaction_caps(&cfg));
     match rupu_agent::compact_messages(
         &session.message_history,
         provider.as_mut(),
         effective_agent.model.as_deref().unwrap_or(&session.model),
-        compact_threshold,
+        budget,
         last_input_tokens,
     )
     .await
     {
         Ok(Some(outcome)) => {
-            record_offline_compaction_usage(
-                latest_transcript.as_deref(),
-                effective_agent
-                    .provider
-                    .as_deref()
-                    .unwrap_or(&session.provider_name),
-                effective_agent.model.as_deref().unwrap_or(&session.model),
-                &outcome.usage,
-            );
+            for usage in &outcome.usage {
+                record_offline_compaction_usage(
+                    latest_transcript.as_deref(),
+                    effective_agent
+                        .provider
+                        .as_deref()
+                        .unwrap_or(&session.provider_name),
+                    effective_agent.model.as_deref().unwrap_or(&session.model),
+                    usage,
+                );
+            }
             let summarized = outcome.summarized_messages;
             let mut messages = outcome.messages;
             let input = window_override.or(session.effective_context_window());
@@ -7500,9 +7504,10 @@ async fn compact_recorded(
             "nothing to compact: history is too short or already compact".to_string(),
         )),
         Err(e) => {
-            // A rejected summary was still billed: record its spend the same
-            // way a successful compaction's is, then surface the reason.
-            if let rupu_agent::CompactionError::Rejected { usage, .. } = &e {
+            // A rejected or unfinished summary was still billed: record its
+            // spend the same way a successful compaction's is, then surface
+            // the reason.
+            for usage in e.billed_usage() {
                 record_offline_compaction_usage(
                     latest_transcript.as_deref(),
                     effective_agent
@@ -7515,6 +7520,15 @@ async fn compact_recorded(
             }
             anyhow::bail!("compaction failed: {e}");
         }
+    }
+}
+
+/// What bounds a session's compaction summariser requests besides its
+/// compaction threshold: `[compaction]` in the session's layered config.
+fn session_compaction_caps(cfg: &rupu_config::Config) -> rupu_agent::CompactionCaps {
+    rupu_agent::CompactionCaps {
+        summary_input_max_tokens: cfg.compaction.summary_input_cap(),
+        price_tier_boundary: None,
     }
 }
 
@@ -8325,9 +8339,32 @@ async fn run_compact_request(
         // The summary, with the session's loaded skills put back; a re-attach
         // that can't read the skills fails the request like a failed summary,
         // leaving the history as it was.
+        let budget = rupu_agent::CompactionBudget::new(
+            compact_threshold,
+            session_compaction_caps(&cfg),
+        );
+        let mut billed = Vec::new();
         let summary = tokio::select! {
             biased;
-            _ = cancellation.token.cancelled() => {
+            _ = cancellation.token.cancelled() => None,
+            result = Box::pin(rupu_agent::compact_messages_tracked(
+                &session.message_history, provider.as_mut(), &session.model,
+                budget, last_input_tokens, &mut billed,
+            )) => Some(result),
+        };
+        // Every summariser pass made is billed, whether the compaction is
+        // kept, rejected or cancelled: record each in this pseudo-run's own
+        // transcript (as a `purpose: compaction` usage, never a turn).
+        for usage in &billed {
+            writer.write(&compaction_usage_event(
+                &session.provider_name,
+                &session.model,
+                usage,
+            ))?;
+        }
+        let summary = match summary {
+            Some(summary) => summary,
+            None => {
                 writer.write(&TranscriptEvent::RunComplete {
                     run_id: request.run_id.clone(), status: RunStatus::Aborted,
                     total_tokens: 0, duration_ms: (Utc::now() - started_at).num_milliseconds().max(0) as u64,
@@ -8338,20 +8375,9 @@ async fn run_compact_request(
                     &started_at, RunStatus::Aborted, Some("turn cancelled by operator".into()))?;
                 return Ok(());
             }
-            result = rupu_agent::compact_messages(
-                &session.message_history, provider.as_mut(), &session.model,
-                compact_threshold, last_input_tokens,
-            ) => result,
         };
         let compacted = match summary {
             Ok(Some(outcome)) => {
-                // The summariser call is billed: record it in this pseudo-run's
-                // own transcript (as a `purpose: compaction` usage, never a turn).
-                writer.write(&compaction_usage_event(
-                    &session.provider_name,
-                    &session.model,
-                    &outcome.usage,
-                ))?;
                 let summarized = outcome.summarized_messages;
                 let mut messages = outcome.messages;
                 let input = session.effective_context_window();
@@ -8361,18 +8387,8 @@ async fn run_compact_request(
                 }
             }
             Ok(None) => Ok(None),
-            Err(e) => {
-                // A rejected summary was billed: record it in this pseudo-run's
-                // transcript like a successful compaction's usage.
-                if let rupu_agent::CompactionError::Rejected { usage, .. } = &e {
-                    writer.write(&compaction_usage_event(
-                        &session.provider_name,
-                        &session.model,
-                        usage,
-                    ))?;
-                }
-                Err(e.to_string())
-            }
+            // Its billed passes were recorded above.
+            Err(e) => Err(e.to_string()),
         };
         match compacted {
             Ok(Some((summarized, messages, reattach))) => {
@@ -14388,7 +14404,7 @@ mod tests {
         with_mock_home(
             &global,
             SUMMARY_SCRIPT,
-            compact(&record.session_id, Some(1000), None),
+            compact(&record.session_id, Some(8_000), None),
         )
         .await
         .unwrap();
@@ -14402,8 +14418,11 @@ mod tests {
         assert_eq!(after.model_limits.unwrap().output.tokens, Some(900));
     }
 
-    /// An idle session under `<tmp>/global` with a dense history that
-    /// reliably exceeds a tiny compaction window (the recipe of
+    /// An idle session under `<tmp>/global` with a dense history (~6k
+    /// tokens). Compaction tests summarise it under an 8,000-token window:
+    /// small enough for one capped summariser pass, which a 1,000-token
+    /// window can't give (the summariser's own prompt and the task alone
+    /// exceed it). The recipe is that of
     /// `compact_clears_history_source_transcript_and_next_turn_seeds_inline`).
     pub(super) fn idle_dense_session(
         tmp: &tempfile::TempDir,
@@ -14575,7 +14594,7 @@ mod tests {
         with_mock_home(
             &global,
             SUMMARY_SCRIPT,
-            compact(&record.session_id, Some(1000), None),
+            compact(&record.session_id, Some(8_000), None),
         )
         .await
         .expect("compact completes");
@@ -14635,7 +14654,7 @@ mod tests {
         let err = with_mock_home(
             &global,
             REFUSED_SUMMARY_SCRIPT,
-            compact(&record.session_id, Some(1000), None),
+            compact(&record.session_id, Some(8_000), None),
         )
         .await
         .expect_err("a refused summary fails the compaction");
@@ -14746,7 +14765,7 @@ mod tests {
         with_mock_home(
             &global,
             SUMMARY_SCRIPT,
-            compact(&record.session_id, Some(1000), Some("cmp_given".into())),
+            compact(&record.session_id, Some(8_000), Some("cmp_given".into())),
         )
         .await
         .expect("compact completes");
@@ -14763,7 +14782,7 @@ mod tests {
         let _guard = crate::test_support::ENV_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().expect("tmpdir");
         let (global, mut record) = idle_dense_session(&tmp, "ses_compact_reject2");
-        record.context_window_tokens = Some(1000);
+        record.context_window_tokens = Some(8_000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
             project_notes: None,
@@ -14813,7 +14832,7 @@ mod tests {
         let _guard = crate::test_support::ENV_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().expect("tmpdir");
         let (global, mut record) = idle_dense_session(&tmp, "ses_compact_spend02");
-        record.context_window_tokens = Some(1000);
+        record.context_window_tokens = Some(8_000);
         write_session(&global, SessionScope::Active, &record).expect("write session");
         let request = SessionTurnRequest {
             project_notes: None,
@@ -15275,8 +15294,8 @@ mod tests {
             .join("transcripts");
         std::fs::create_dir_all(&record.transcripts_dir).expect("create transcripts dir");
 
-        // Dense history that reliably exceeds a tiny compaction window —
-        // same recipe as
+        // Dense history (~6k tokens) that compacts under an 8,000-token
+        // window in one capped summariser pass — same recipe as
         // `rupu_agent::runner::tests::compact_messages_returns_outcome_with_mock_provider`.
         let dense_chunk = "x".repeat(1000);
         let mut history = vec![Message::user(&format!("task: {dense_chunk}"))];
@@ -15308,7 +15327,7 @@ mod tests {
             r#"[{ "AssistantText": { "text": "Summary of prior work.", "stop": "end_turn", "input_tokens": 500, "output_tokens": 10 } }]"#,
         );
 
-        let compact_result = compact(&record.session_id, Some(1000), None).await;
+        let compact_result = compact(&record.session_id, Some(8_000), None).await;
         compact_result.expect("compact completes");
 
         let (after_compact, _) =

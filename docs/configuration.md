@@ -343,6 +343,17 @@ A run's message space (see [messaging.md](messaging.md)).
 
 ---
 
+## `[compaction]`
+
+How context compaction sizes the requests that summarise older turns (see
+[agent-format.md](agent-format.md#contextwindowtokens-and-compactatpercent)).
+
+| Key                        | Type    | Default | Notes |
+|----------------------------|---------|---------|-------|
+| `summary_input_max_tokens` | integer | unset   | Most input tokens one summariser request may carry. The effective cap is the lower of this and the run's compaction threshold. A history too large for one request is summarised in passes (at most 8), oldest turns first, each pass carrying the summary so far; a single message larger than the cap is shortened in the summariser request only. Unset or `0` ⇒ the compaction threshold alone. Applies to in-run compaction (proactive and after a context-overflow rejection), `rupu session compact` and a session's compact turn |
+
+---
+
 ## `[policy]`
 
 | Key    | Type            | Default | Notes |
