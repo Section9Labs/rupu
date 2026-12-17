@@ -1208,7 +1208,7 @@ mod tests {
             .collect()
     }
 
-    /// A tool call billed at `input` tokens; over the fixture's 500-token
+    /// A tool call billed at `input` tokens; over the fixture's 4,000-token
     /// threshold it compacts the conversation before the next request.
     fn tool_turn(id: &str, name: &str, input: serde_json::Value, tokens: u32) -> ScriptedTurn {
         ScriptedTurn::AssistantBlocksWithUsage {
@@ -1255,10 +1255,15 @@ mod tests {
             "---\nname: pdf\ndescription: PDF things.\n---\nPDF STEPS\n",
         )
         .unwrap();
+        // Round 2's first call carries a large argument, then the reply after
+        // it crosses the threshold: that call and its result are the recent
+        // slice compaction keeps, so the older rounds fit one capped
+        // summariser pass (an 8,000-token window compacting at 50%; a
+        // 1,000-token one can't hold the summariser's own prompt).
         let mut cfg = lead_cfg(dir.path(), 5);
         cfg.agent = lead_agent("skills: [pdf]\n");
         cfg.limits = rupu_providers::model_limits::ModelLimits::unknown()
-            .with_input(1000)
+            .with_input(8_000)
             .with_percent(50);
         let summary = ScriptedTurn::AssistantText {
             text: "SUMMARY".into(),
@@ -1278,7 +1283,13 @@ mod tests {
             ],
             vec![text_turn("Round one done.")],
             vec![
-                tool_turn("c2", "read_file", serde_json::json!({ "path": "x" }), 900),
+                tool_turn(
+                    "c2",
+                    "read_file",
+                    serde_json::json!({ "path": "x", "context": "n".repeat(3_000) }),
+                    10,
+                ),
+                tool_turn("c3", "read_file", serde_json::json!({ "path": "x" }), 4_200),
                 summary,
                 text_turn("Round two done."),
             ],
