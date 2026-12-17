@@ -123,12 +123,27 @@ pub enum Action {
         #[arg(long, value_enum)]
         view: Option<LiveViewMode>,
     },
-    /// Stop an active session worker.
+    /// Stop a session: cancel its running and queued turns.
+    ///
+    /// Stopping is cancellation: it ends the session's worker and the turn it
+    /// is running (recorded aborted), drops every queued turn and leaves the
+    /// session's message space. A stopped session refuses `rupu session send`
+    /// until `rupu session attach` reactivates it. To free an idle session's
+    /// worker without cancelling anything, use `rupu session hibernate`.
     Stop {
         /// Session id (`ses_<ULID>`), a unique prefix, or a codename.
         #[arg(add = ArgValueCompleter::new(active_session_ids))]
         session_id: String,
     },
+    /// Release an idle session's worker now, cancelling nothing.
+    ///
+    /// The worker process exits; the session stays idle, keeps its queue and
+    /// its place in its message space, and its next `send` starts a fresh
+    /// worker. Refused (exit 1) while a turn runs, turns are queued or
+    /// claimed, or for a session in `ask` permission mode (its next worker
+    /// needs a fresh approval handoff). Idle workers also hibernate on their
+    /// own after `[session].worker_idle_timeout_secs` (default 30 minutes).
+    Hibernate(HibernateArgs),
     /// Compact a session's stored conversation (summarize older turns now).
     Compact {
         /// Session id (`ses_<ULID>`), a unique prefix, or a codename.
@@ -1084,6 +1099,7 @@ pub async fn handle(
         Action::Send(args) => send(args).await,
         Action::Attach { session_id, view } => attach(&session_id, view).await,
         Action::Stop { session_id } => stop(&session_id).await,
+        Action::Hibernate(args) => hibernate(args),
         Action::Compact {
             session_id,
             window,
@@ -1120,6 +1136,7 @@ pub fn ensure_output_format(action: &Action, format: OutputFormat) -> anyhow::Re
         Action::Send(_) => ("session send", report::TABLE_ONLY),
         Action::Attach { .. } => ("session attach", report::TABLE_ONLY),
         Action::Stop { .. } => ("session stop", report::TABLE_ONLY),
+        Action::Hibernate(_) => ("session hibernate", report::TABLE_ONLY),
         Action::Compact { .. } => ("session compact", report::TABLE_ONLY),
         Action::RunWorker(_) => ("session _worker", report::TABLE_ONLY),
         Action::RunTurn(_) => ("session _run-turn", report::TABLE_ONLY),
@@ -2180,6 +2197,9 @@ fn enqueue_turn_request_frozen(
         &session.transcripts_dir,
     )?;
     let managed_owner = admission.as_ref().map(|owner| owner.stamp().clone());
+    // Held until the request is in the queue: a worker retiring meanwhile
+    // either sees it or is gone before we pick a worker.
+    let _worker_lease = acquire_worker_lease(global, scope, &session.session_id)?;
     let worker_pid = ensure_session_worker(global, &mut session, scope)?;
 
     let transcript_path = session.transcripts_dir.join(format!("{run_id}.jsonl"));
@@ -2265,6 +2285,9 @@ fn enqueue_compact_request(global: &Path, session_id: &str) -> anyhow::Result<St
         &session.transcripts_dir,
     )?;
     let managed_owner = admission.as_ref().map(|owner| owner.stamp().clone());
+    // Held until the request is in the queue: a worker retiring meanwhile
+    // either sees it or is gone before we pick a worker.
+    let _worker_lease = acquire_worker_lease(global, scope, &session.session_id)?;
     let worker_pid = ensure_session_worker(global, &mut session, scope)?;
 
     let transcript_path = session.transcripts_dir.join(format!("{run_id}.jsonl"));
@@ -2365,31 +2388,157 @@ fn worker_is_stale(binary_mtime: Option<i64>, worker_stamp: Option<i64>) -> bool
     }
 }
 
+/// The session's [`SessionWorkerLease`]: who may pick, start or retire its
+/// worker (see the lease's doc).
+fn acquire_worker_lease(
+    global: &Path,
+    scope: SessionScope,
+    session_id: &str,
+) -> anyhow::Result<SessionWorkerLease> {
+    SessionWorkerLease::acquire(&session_dir(global, scope, session_id))
+        .with_context(|| format!("lock the worker of session {session_id}"))
+}
+
+/// Copies the worker fields of the record as it is on disk now into
+/// `session` (a snapshot read before the worker lease was taken).
+fn refresh_worker_fields(
+    global: &Path,
+    scope: SessionScope,
+    session: &mut SessionRecord,
+) -> anyhow::Result<()> {
+    let path = session_record_path(global, scope, &session.session_id);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let current = parse_session_record(&bytes)?;
+    session.worker_pid = current.worker_pid;
+    session.worker_binary_mtime = current.worker_binary_mtime;
+    if session.status != SessionStatus::Running {
+        session.active_pid = current.active_pid;
+    }
+    Ok(())
+}
+
+/// Why the session's worker is busy with a turn — so it must not be
+/// replaced or released — or `None` when it is between turns: the session
+/// isn't running, has no active run and its queue holds no claimed
+/// (`.processing`) request.
+fn worker_busy_reason(
+    global: &Path,
+    scope: SessionScope,
+    session: &SessionRecord,
+) -> anyhow::Result<Option<&'static str>> {
+    if session.status == SessionStatus::Running {
+        return Ok(Some("a turn is running"));
+    }
+    if session.active_run_id.is_some() {
+        return Ok(Some("a turn is active"));
+    }
+    let queue = queue_contents(&session_turn_queue_dir(global, scope, &session.session_id))?;
+    if queue.claimed {
+        return Ok(Some("a claimed turn is being processed"));
+    }
+    Ok(None)
+}
+
+/// What a session's turn queue holds: requests not yet claimed (`.json`, or
+/// a `.cancelled` tombstone a worker still has to project) and claimed ones
+/// (`.processing`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct QueueContents {
+    pending: bool,
+    claimed: bool,
+}
+
+fn queue_contents(dir: &Path) -> anyhow::Result<QueueContents> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(QueueContents::default())
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut contents = QueueContents::default();
+    for entry in entries {
+        let path = entry?.path();
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("json" | "cancelled") => contents.pending = true,
+            Some("processing") => contents.claimed = true,
+            _ => {}
+        }
+    }
+    Ok(contents)
+}
+
+/// What [`ensure_session_worker`] does with the session's recorded worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerChoice {
+    /// Hand the turn to this live worker.
+    Reuse(u32),
+    /// This live worker runs an older binary and is between turns: stop it
+    /// and start one on the current binary.
+    Replace(u32),
+    /// No live worker: start one.
+    Spawn,
+}
+
+fn choose_worker(
+    global: &Path,
+    scope: SessionScope,
+    session: &SessionRecord,
+    binary_mtime: Option<i64>,
+) -> anyhow::Result<WorkerChoice> {
+    // A recorded worker pid equal to our own is never a real worker — see
+    // `terminate_pid`. Reject it here too, so we neither reuse ourselves as
+    // the worker nor fall through into trying to terminate ourselves.
+    let Some(pid) = session
+        .worker_pid
+        .filter(|pid| *pid != std::process::id() && pid_is_running(*pid))
+    else {
+        return Ok(WorkerChoice::Spawn);
+    };
+    if !worker_is_stale(binary_mtime, session.worker_binary_mtime) {
+        return Ok(WorkerChoice::Reuse(pid));
+    }
+    // The `rupu` binary was updated since this worker spawned. Replace it
+    // only between turns: killing it mid-turn loses that turn's work and
+    // orphans its claim. A busy worker keeps serving; it retires itself once
+    // idle (`run_worker`), and the next send starts a fresh one.
+    if let Some(busy) = worker_busy_reason(global, scope, session)? {
+        tracing::info!(
+            pid,
+            session_id = %session.session_id,
+            reason = busy,
+            "refresh deferred: worker busy"
+        );
+        return Ok(WorkerChoice::Reuse(pid));
+    }
+    Ok(WorkerChoice::Replace(pid))
+}
+
 fn ensure_session_worker(
     global: &Path,
     session: &mut SessionRecord,
     scope: SessionScope,
 ) -> anyhow::Result<u32> {
-    // A recorded worker pid equal to our own is never a real worker — see
-    // `terminate_pid`. Reject it here too, so we neither reuse ourselves as
-    // the worker nor fall through into trying to terminate ourselves.
-    if let Some(pid) = session
-        .worker_pid
-        .filter(|pid| *pid != std::process::id() && pid_is_running(*pid))
-    {
-        if !worker_is_stale(current_binary_mtime(), session.worker_binary_mtime) {
-            return Ok(pid);
+    // The caller holds the worker lease, so the recorded worker can't retire
+    // under us from here on — but it may have retired since the caller read
+    // the record: take the worker fields as they stand now.
+    refresh_worker_fields(global, scope, session)?;
+    match choose_worker(global, scope, session, current_binary_mtime())? {
+        WorkerChoice::Reuse(pid) => return Ok(pid),
+        WorkerChoice::Replace(pid) => {
+            tracing::info!(
+                pid,
+                session_id = %session.session_id,
+                "session worker is running an older binary; restarting onto the current build"
+            );
+            eprintln!("↻ restarting session worker onto the updated rupu binary");
+            let _ = terminate_pid(pid);
         }
-        // The `rupu` binary was updated since this worker spawned — restart it
-        // so the new build's code takes effect (compaction fixes, etc.) without
-        // a manual `session stop`.
-        tracing::info!(
-            pid,
-            session_id = %session.session_id,
-            "session worker is running an older binary; restarting onto the current build"
-        );
-        eprintln!("↻ restarting session worker onto the updated rupu binary");
-        let _ = terminate_pid(pid);
+        WorkerChoice::Spawn => {}
     }
     session.worker_pid = None;
     if session.status != SessionStatus::Running {
@@ -7250,6 +7399,115 @@ async fn prune(args: PruneArgs, global_format: Option<OutputFormat>) -> anyhow::
     report::emit_collection(global_format, &output)
 }
 
+#[derive(ClapArgs, Debug, Clone)]
+pub struct HibernateArgs {
+    /// Session id (`ses_<ULID>`), a unique prefix, or a codename.
+    #[arg(
+        add = ArgValueCompleter::new(active_session_ids),
+        required_unless_present = "idle",
+        conflicts_with = "idle"
+    )]
+    pub session_id: Option<String>,
+    /// Release the worker of every active session that is idle; sessions
+    /// that are busy, in `ask` mode or have no worker are skipped.
+    #[arg(long)]
+    pub idle: bool,
+}
+
+fn hibernate(args: HibernateArgs) -> anyhow::Result<()> {
+    let global = paths::global_dir()?;
+    let Some(session_id) = args.session_id else {
+        let mut released = 0usize;
+        let mut skipped = 0usize;
+        for id in session_ids_in_scope(&global, SessionScope::Active)? {
+            match hibernate_session_in_place(&global, &id) {
+                Ok(Hibernated::Released(pid)) => {
+                    released += 1;
+                    println!("hibernated session {id} (worker pid {pid})");
+                }
+                Ok(Hibernated::NoWorker) => skipped += 1,
+                Err(error) => {
+                    skipped += 1;
+                    tracing::debug!(session_id = %id, error = %error, "not hibernated");
+                }
+            }
+        }
+        println!("hibernated {released} session(s); {skipped} skipped");
+        return Ok(());
+    };
+    match hibernate_session_in_place(&global, &session_id)? {
+        Hibernated::Released(pid) => {
+            println!("hibernated session {session_id}: released worker pid {pid}")
+        }
+        Hibernated::NoWorker => {
+            println!("session {session_id} has no running worker; nothing to release")
+        }
+    }
+    Ok(())
+}
+
+/// What `rupu session hibernate` did to one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hibernated {
+    /// The worker with this pid was released and asked to exit.
+    Released(u32),
+    /// The session had no running worker.
+    NoWorker,
+}
+
+/// Why a session's worker may not be released now, or `None`.
+fn hibernate_refusal(
+    global: &Path,
+    scope: SessionScope,
+    session: &SessionRecord,
+) -> anyhow::Result<Option<&'static str>> {
+    if session.permission_mode == "ask" {
+        return Ok(Some(
+            "it runs in ask mode, and its next worker would need a fresh approval handoff",
+        ));
+    }
+    if let Some(busy) = worker_busy_reason(global, scope, session)? {
+        return Ok(Some(busy));
+    }
+    if queue_contents(&session_turn_queue_dir(global, scope, &session.session_id))?.pending {
+        return Ok(Some("turns are queued"));
+    }
+    Ok(None)
+}
+
+/// Releases an idle session's worker (`rupu session hibernate`, the CP's
+/// `POST /api/sessions/:id/hibernate`): under the worker lease, it clears
+/// `worker_pid` / `active_pid` and asks the worker to exit. Status, queue and
+/// message-space membership are untouched; the next send starts a worker.
+/// Refusals read `cannot hibernate session <id>: <why>`.
+fn hibernate_session_in_place(global: &Path, session_id: &str) -> anyhow::Result<Hibernated> {
+    let (session, scope) = read_session(global, session_id)?;
+    ensure_active_scope(scope, "session hibernate")?;
+    ensure_not_compacting(global, scope, &session.session_id)?;
+    let id = session.session_id;
+    let _lease = acquire_worker_lease(global, scope, &id)?;
+    // Read again under the lease: no sender can pick this worker meanwhile.
+    let (mut session, _) = read_session(global, &id)?;
+    if reconcile_stale_session(&mut session) {
+        write_session(global, scope, &session)?;
+    }
+    if let Some(why) = hibernate_refusal(global, scope, &session)? {
+        anyhow::bail!("cannot hibernate session {id}: {why}");
+    }
+    let Some(pid) = session
+        .worker_pid
+        .filter(|pid| *pid != std::process::id() && pid_is_running(*pid))
+    else {
+        return Ok(Hibernated::NoWorker);
+    };
+    // Released first: a worker that outlives the signal sees the session is
+    // no longer its own and leaves on its next poll.
+    release_worker_fields(&mut session, pid);
+    write_session(global, scope, &session)?;
+    let _ = terminate_pid(pid);
+    Ok(Hibernated::Released(pid))
+}
+
 async fn stop(session_id: &str) -> anyhow::Result<()> {
     stop_session_in_place(&paths::global_dir()?, session_id)?;
     println!("stopped session {session_id}");
@@ -7501,8 +7759,17 @@ async fn compact_recorded(
     )
     .await?;
 
-    let budget =
-        rupu_agent::CompactionBudget::new(compact_threshold, session_compaction_caps(&cfg));
+    let budget = rupu_agent::CompactionBudget::new(
+        compact_threshold,
+        session_compaction_caps(
+            &cfg,
+            effective_agent
+                .provider
+                .as_deref()
+                .unwrap_or(&session.provider_name),
+            effective_agent.model.as_deref().unwrap_or(&session.model),
+        ),
+    );
     match rupu_agent::compact_messages(
         &session.message_history,
         provider.as_mut(),
@@ -7590,11 +7857,18 @@ async fn compact_recorded(
 }
 
 /// What bounds a session's compaction summariser requests besides its
-/// compaction threshold: `[compaction]` in the session's layered config.
-fn session_compaction_caps(cfg: &rupu_config::Config) -> rupu_agent::CompactionCaps {
+/// compaction threshold: `[compaction]` in the session's layered config, and
+/// the long-context price boundary of the model the summary runs on, when the
+/// built-in price table knows one (a request past it is billed at the long
+/// rates as a whole).
+fn session_compaction_caps(
+    cfg: &rupu_config::Config,
+    provider: &str,
+    model: &str,
+) -> rupu_agent::CompactionCaps {
     rupu_agent::CompactionCaps {
         summary_input_max_tokens: cfg.compaction.summary_input_cap(),
-        price_tier_boundary: None,
+        price_tier_boundary: rupu_config::pricing::long_context_boundary(provider, model),
     }
 }
 
@@ -7802,6 +8076,305 @@ fn cancel_active_turn_in_place(global: &Path, session_id: &str) -> anyhow::Resul
     Ok(Some(run_id))
 }
 
+/// How often a worker polls right after work, and once it has been idle for
+/// [`WORKER_IDLE_AFTER`]: a send is picked up within the idle interval.
+const WORKER_POLL_BUSY: std::time::Duration = std::time::Duration::from_millis(50);
+const WORKER_POLL_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+const WORKER_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+/// However quiet the files look, a worker re-reads its record and its queue
+/// at least this often (pids it reconciles can die without a write).
+const WORKER_FORCED_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn worker_poll_interval(idle_for: std::time::Duration) -> std::time::Duration {
+    if idle_for < WORKER_IDLE_AFTER {
+        WORKER_POLL_BUSY
+    } else {
+        WORKER_POLL_IDLE
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<rupu_runtime::file_cache::FileStamp> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| rupu_runtime::file_cache::FileStamp::of(&meta))
+}
+
+/// What an idle worker knows of its session between polls: the record and
+/// the queue are `stat`ed every poll and only re-read when their stamp
+/// moved (a request added, claimed or cancelled renames inside the queue
+/// directory, which moves its stamp). `session.json` holds the whole
+/// conversation, so re-parsing it 20 times a second per idle worker is
+/// what made a fleet of idle sessions burn CPU.
+struct WorkerWatch {
+    record_path: PathBuf,
+    queue_dir: PathBuf,
+    /// A stamp younger than this may hide a write in the same timestamp
+    /// tick, so it is not trusted (see `rupu_runtime::file_cache`).
+    settle: std::time::Duration,
+    record: Option<WatchedRecord>,
+    refreshed_at: std::time::Instant,
+    /// The queue as of its last scan: its stamp then, and whether it held a
+    /// request not yet claimed. `None` ⇒ scan.
+    queue: Option<(Option<rupu_runtime::file_cache::FileStamp>, bool)>,
+    queue_scanned_at: std::time::Instant,
+    /// Times the record was parsed (a test hook).
+    parses: u64,
+}
+
+struct WatchedRecord {
+    stamp: Option<rupu_runtime::file_cache::FileStamp>,
+    session: SessionRecord,
+    scope: SessionScope,
+}
+
+impl WorkerWatch {
+    fn new(global: &Path, session_id: &str, settle: std::time::Duration) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            record_path: session_record_path(global, SessionScope::Active, session_id),
+            queue_dir: session_turn_queue_dir(global, SessionScope::Active, session_id),
+            settle,
+            record: None,
+            refreshed_at: now,
+            queue: None,
+            queue_scanned_at: now,
+            parses: 0,
+        }
+    }
+
+    fn settled(&self, stamp: &rupu_runtime::file_cache::FileStamp) -> bool {
+        stamp.settled(std::time::SystemTime::now(), self.settle)
+    }
+
+    /// Brings the record up to date, re-reading (and reconciling) it only
+    /// when `session.json` changed. `false` when the record is gone.
+    fn refresh(&mut self, global: &Path, session_id: &str) -> anyhow::Result<bool> {
+        let stamp = file_stamp(&self.record_path);
+        if let (Some(stamp), Some(cached)) = (stamp, &self.record) {
+            if cached.stamp == Some(stamp)
+                && self.settled(&stamp)
+                && self.refreshed_at.elapsed() < WORKER_FORCED_REFRESH
+            {
+                return Ok(true);
+            }
+        }
+        // The stamp was taken before the read: a write landing in between
+        // leaves a stamp that no longer matches, so the next poll re-reads.
+        let (mut session, scope) = match read_session(global, session_id) {
+            Ok(value) => value,
+            Err(_) => {
+                self.record = None;
+                return Ok(false);
+            }
+        };
+        self.parses += 1;
+        ensure_active_scope(scope, "session _worker")?;
+        if reconcile_stale_session(&mut session) {
+            write_session(global, scope, &session)?;
+        }
+        self.record = Some(WatchedRecord {
+            stamp,
+            session,
+            scope,
+        });
+        self.refreshed_at = std::time::Instant::now();
+        Ok(true)
+    }
+
+    /// The record as of the last [`Self::refresh`] that returned `true`.
+    fn current(&self) -> (&SessionRecord, SessionScope) {
+        let record = self.record.as_ref().expect("refreshed session record");
+        (&record.session, record.scope)
+    }
+
+    /// The record, owned; the next poll re-reads it.
+    fn take(&mut self) -> SessionRecord {
+        self.record
+            .take()
+            .expect("refreshed session record")
+            .session
+    }
+
+    /// Forget both: after a turn, or a worker taking itself back.
+    fn invalidate(&mut self) {
+        self.record = None;
+        self.queue = None;
+    }
+
+    /// `Some(stamp)` when the queue must be scanned — it changed, held a
+    /// request last time (one fenced by managed admission can become
+    /// claimable without any write), its stamp is too young to trust, or it
+    /// is due — with the stamp to hand [`Self::queue_scanned`].
+    fn queue_needs_scan(&self) -> Option<Option<rupu_runtime::file_cache::FileStamp>> {
+        let stamp = file_stamp(&self.queue_dir);
+        let quiet = match self.queue {
+            Some((seen, pending)) => {
+                !pending
+                    && seen == stamp
+                    && stamp.is_none_or(|stamp| self.settled(&stamp))
+                    && self.queue_scanned_at.elapsed() < WORKER_FORCED_REFRESH
+            }
+            None => false,
+        };
+        (!quiet).then_some(stamp)
+    }
+
+    /// Records a scan that claimed nothing, `stamp` taken before it.
+    fn queue_scanned(
+        &mut self,
+        stamp: Option<rupu_runtime::file_cache::FileStamp>,
+    ) -> anyhow::Result<()> {
+        let pending = queue_contents(&self.queue_dir)?.pending;
+        self.queue = Some((stamp, pending));
+        self.queue_scanned_at = std::time::Instant::now();
+        Ok(())
+    }
+
+    /// Whether the last scan left a request unclaimed.
+    fn queue_pending(&self) -> bool {
+        self.queue.is_none_or(|(_, pending)| pending)
+    }
+}
+
+/// The binary a worker runs: its path and mtime, both read at start.
+struct WorkerBinary {
+    path: Option<PathBuf>,
+    started: Option<std::time::SystemTime>,
+}
+
+impl WorkerBinary {
+    fn at_start() -> Self {
+        let path = std::env::current_exe().ok();
+        let started = path
+            .as_deref()
+            .and_then(|path| fs::metadata(path).ok()?.modified().ok());
+        Self { path, started }
+    }
+
+    /// Whether the file this worker was started from has been replaced (an
+    /// update): its mtime is no longer the one read at start. A file that
+    /// can't be read now (mid-replace) is not taken as replaced.
+    fn replaced(&self) -> bool {
+        let (Some(path), Some(started)) = (&self.path, self.started) else {
+            return false;
+        };
+        fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|now| now != started)
+    }
+}
+
+/// Why an idle worker leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetireReason {
+    /// The binary it runs was replaced: the next send starts the new one.
+    NewerBinary,
+    /// Idle past `[session].worker_idle_timeout_secs` (hibernation).
+    IdleTimeout,
+}
+
+impl RetireReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            RetireReason::NewerBinary => "newer binary",
+            RetireReason::IdleTimeout => "idle timeout",
+        }
+    }
+}
+
+/// Whether a worker that is between turns (nothing running, active or
+/// queued — the caller's to check) should leave now. An `ask` session never
+/// hibernates: its next worker needs a fresh approval handoff, which an
+/// unattended send can't give.
+fn retire_reason(
+    session: &SessionRecord,
+    binary_replaced: impl FnOnce() -> bool,
+    idle_for: std::time::Duration,
+    idle_timeout: Option<std::time::Duration>,
+) -> Option<RetireReason> {
+    if session.status == SessionStatus::Running || session.active_run_id.is_some() {
+        return None;
+    }
+    if binary_replaced() {
+        return Some(RetireReason::NewerBinary);
+    }
+    let hibernates = session.permission_mode != "ask";
+    (hibernates && idle_timeout.is_some_and(|timeout| idle_for >= timeout))
+        .then_some(RetireReason::IdleTimeout)
+}
+
+/// How [`retire_worker`] ended.
+enum RetireOutcome {
+    /// Not now: a sender holds the worker lease, or the session is busy.
+    Deferred,
+    /// A request landed as it let go: the worker took the session back.
+    Retaken,
+    /// Released: the worker exits holding this lease.
+    Retired(SessionWorkerLease),
+}
+
+/// Clears the worker fields that name `worker_pid`.
+fn release_worker_fields(session: &mut SessionRecord, worker_pid: u32) {
+    if session.worker_pid == Some(worker_pid) {
+        session.worker_pid = None;
+    }
+    if session.active_pid == Some(worker_pid) {
+        session.active_pid = None;
+    }
+    session.updated_at = Utc::now();
+}
+
+/// The one way an idle worker leaves (a newer binary, hibernation): under
+/// the worker lease — never waited for, a sender holding it is about to
+/// queue a turn — and only while the session is still between turns, it
+/// clears `worker_pid` (only if still its own) and `active_pid`, then looks
+/// at the queue once more: a request that landed meanwhile (`released`
+/// runs at that point, a test hook) makes it take the session back and
+/// serve it. Status, queue and message-space membership are never touched,
+/// so the session stays reachable and its next send starts a worker.
+fn retire_worker(
+    global: &Path,
+    scope: SessionScope,
+    session_id: &str,
+    worker_pid: u32,
+    released: impl FnOnce(),
+) -> anyhow::Result<RetireOutcome> {
+    let Some(lease) = SessionWorkerLease::try_acquire(&session_dir(global, scope, session_id))?
+    else {
+        return Ok(RetireOutcome::Deferred);
+    };
+    let (mut session, current) = read_session(global, session_id)?;
+    if current != scope || session.worker_pid != Some(worker_pid) {
+        // No longer this worker's session to release.
+        return Ok(RetireOutcome::Retired(lease));
+    }
+    let queue_dir = session_turn_queue_dir(global, scope, session_id);
+    if session.status == SessionStatus::Running
+        || session.active_run_id.is_some()
+        || queue_contents(&queue_dir)?.pending
+    {
+        return Ok(RetireOutcome::Deferred);
+    }
+    release_worker_fields(&mut session, worker_pid);
+    write_session(global, scope, &session)?;
+    released();
+    if queue_contents(&queue_dir)?.pending {
+        let (mut session, _) = read_session(global, session_id)?;
+        match session.worker_pid {
+            None => {
+                session.worker_pid = Some(worker_pid);
+                session.updated_at = Utc::now();
+                write_session(global, scope, &session)?;
+                return Ok(RetireOutcome::Retaken);
+            }
+            Some(pid) if pid == worker_pid => return Ok(RetireOutcome::Retaken),
+            // Another worker took the session: it serves the request.
+            Some(_) => {}
+        }
+    }
+    Ok(RetireOutcome::Retired(lease))
+}
+
 async fn run_worker(args: RunWorkerArgs) -> anyhow::Result<()> {
     // Detach approval authority from inherited stdin before configuration,
     // logging, or any code that can spawn another process.
@@ -7836,15 +8409,21 @@ async fn run_worker(args: RunWorkerArgs) -> anyhow::Result<()> {
         crate::session_approval_channel::bind_worker(&args.session_id).await?;
     }
 
+    // Stamped now: on Linux `/proc/self/exe` reads `… (deleted)` once an
+    // update replaces the file, so the path must be taken before that.
+    let binary = WorkerBinary::at_start();
+    let idle_timeout = worker_cfg.session.worker_idle_timeout();
+    let mut watch = WorkerWatch::new(&global, &args.session_id, rupu_runtime::file_cache::SETTLE);
+    let mut last_work = std::time::Instant::now();
+    // Held from a retirement until this process exits, so no sender can
+    // hand a turn to a worker on its way out (see `SessionWorkerLease`).
+    let mut _retired: Option<SessionWorkerLease> = None;
+
     loop {
-        let (mut session, scope) = match read_session(&global, &args.session_id) {
-            Ok(value) => value,
-            Err(_) => break,
-        };
-        ensure_active_scope(scope, "session _worker")?;
-        if reconcile_stale_session(&mut session) {
-            write_session(&global, scope, &session)?;
+        if !watch.refresh(&global, &args.session_id)? {
+            break;
         }
+        let (session, scope) = watch.current();
         if session.worker_pid != Some(worker_pid) {
             break;
         }
@@ -7856,15 +8435,55 @@ async fn run_worker(args: RunWorkerArgs) -> anyhow::Result<()> {
             // a new worker. Never requeue the already-claimed request.
             break;
         }
-
-        if let Some((claimed, claimed_path)) =
-            claim_next_session_turn_request(&global, scope, &args.session_id)?
-        {
-            work_claimed_turn(&global, scope, session, worker_pid, claimed, &claimed_path).await?;
-            continue;
+        let busy = session.status == SessionStatus::Running || session.active_run_id.is_some();
+        if busy {
+            last_work = std::time::Instant::now();
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        if let Some(stamp) = watch.queue_needs_scan() {
+            if let Some((claimed, claimed_path)) =
+                claim_next_session_turn_request(&global, scope, &args.session_id)?
+            {
+                let session = watch.take();
+                work_claimed_turn(&global, scope, session, worker_pid, claimed, &claimed_path)
+                    .await?;
+                watch.invalidate();
+                last_work = std::time::Instant::now();
+                continue;
+            }
+            watch.queue_scanned(stamp)?;
+        }
+
+        let (session, scope) = watch.current();
+        if !busy && !watch.queue_pending() {
+            let reason = retire_reason(
+                session,
+                || binary.replaced(),
+                last_work.elapsed(),
+                idle_timeout,
+            );
+            if let Some(reason) = reason {
+                match retire_worker(&global, scope, &args.session_id, worker_pid, || {})? {
+                    RetireOutcome::Deferred => {}
+                    RetireOutcome::Retaken => {
+                        watch.invalidate();
+                        last_work = std::time::Instant::now();
+                        continue;
+                    }
+                    RetireOutcome::Retired(lease) => {
+                        tracing::info!(
+                            session_id = %args.session_id,
+                            reason = reason.as_str(),
+                            "session worker retiring; the next send starts a fresh one"
+                        );
+                        _retired = Some(lease);
+                        break;
+                    }
+                }
+            }
+        }
+
+        std::thread::sleep(worker_poll_interval(last_work.elapsed()));
     }
 
     if let Ok((mut session, scope)) = read_session(&global, &args.session_id) {
@@ -8407,7 +9026,7 @@ async fn run_compact_request(
         // leaving the history as it was.
         let budget = rupu_agent::CompactionBudget::new(
             compact_threshold,
-            session_compaction_caps(&cfg),
+            session_compaction_caps(&cfg, &session.provider_name, &session.model),
         );
         let mut billed = Vec::new();
         let summary = tokio::select! {
@@ -10499,6 +11118,7 @@ fn move_if_exists(from: &Path, to: &Path) -> anyhow::Result<()> {
 // live here — see `terminate_pid`'s doc comment, and
 // `terminate_pid_refuses_to_signal_this_process` for the regression test).
 use rupu_orchestrator::runs::{pid_is_running, terminate_pid};
+use rupu_runtime::session_worker_lease::SessionWorkerLease;
 
 #[cfg(test)]
 #[path = "session_notes_tests.rs"]
@@ -11770,6 +12390,412 @@ mod tests {
         // can't read the current binary's mtime -> keep (don't churn)
         assert!(!worker_is_stale(None, Some(100)));
         assert!(!worker_is_stale(None, None));
+    }
+
+    /// A stand-in worker: a live process that is not this one.
+    fn stand_in_worker() -> std::process::Child {
+        Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stand-in worker")
+    }
+
+    /// A session between turns whose worker is `worker_pid`, spawned by a
+    /// binary older than any on disk (so it is stale).
+    fn idle_session_with_worker(worker_pid: u32) -> SessionRecord {
+        SessionRecord {
+            status: SessionStatus::Idle,
+            active_run_id: None,
+            active_transcript_path: None,
+            active_pid: None,
+            worker_pid: Some(worker_pid),
+            worker_binary_mtime: Some(0),
+            ..test_session_record()
+        }
+    }
+
+    fn queue_request(global: &Path, session: &SessionRecord, request_id: &str) {
+        enqueue_session_turn_request(
+            global,
+            SessionScope::Active,
+            &session.session_id,
+            SessionTurnRequest {
+                project_notes: None,
+                managed_ownership_recorded: false,
+                managed_owner: None,
+                version: SessionTurnRequest::VERSION,
+                request_id: request_id.into(),
+                run_id: format!("run_{request_id}"),
+                prompt: "next".into(),
+                transcript_path: session.transcripts_dir.join("run_next.jsonl"),
+                enqueued_at: Utc::now(),
+                compact: false,
+                operator_skills: Vec::new(),
+            },
+        )
+        .expect("enqueue request");
+    }
+
+    #[test]
+    fn a_busy_stale_worker_is_reused_not_signalled() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let mut worker = stand_in_worker();
+        let pid = worker.id();
+        let mut session = SessionRecord {
+            status: SessionStatus::Running,
+            active_run_id: Some("run_live123".into()),
+            active_pid: Some(pid),
+            ..idle_session_with_worker(pid)
+        };
+        write_session(global.path(), SessionScope::Active, &session).expect("write session");
+
+        let chosen = ensure_session_worker(global.path(), &mut session, SessionScope::Active)
+            .expect("ensure worker");
+
+        assert_eq!(chosen, pid, "the busy worker keeps the session");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            worker.try_wait().expect("poll worker").is_none(),
+            "a busy worker is never signalled"
+        );
+        let _ = worker.kill();
+        let _ = worker.wait();
+    }
+
+    #[test]
+    fn a_stale_worker_with_a_claimed_turn_is_not_replaced() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let mut worker = stand_in_worker();
+        let pid = worker.id();
+        let mut session = idle_session_with_worker(pid);
+        write_session(global.path(), SessionScope::Active, &session).expect("write session");
+        let queue =
+            session_turn_queue_dir(global.path(), SessionScope::Active, &session.session_id);
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(queue.join("01KTEST.processing"), b"{}").unwrap();
+
+        assert_eq!(
+            choose_worker(global.path(), SessionScope::Active, &session, Some(100)).unwrap(),
+            WorkerChoice::Reuse(pid)
+        );
+        let chosen = ensure_session_worker(global.path(), &mut session, SessionScope::Active)
+            .expect("ensure worker");
+        assert_eq!(chosen, pid);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(worker.try_wait().expect("poll worker").is_none());
+        let _ = worker.kill();
+        let _ = worker.wait();
+    }
+
+    #[test]
+    fn a_stale_worker_between_turns_is_replaced() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let mut worker = stand_in_worker();
+        let pid = worker.id();
+        let session = idle_session_with_worker(pid);
+        assert_eq!(
+            choose_worker(global.path(), SessionScope::Active, &session, Some(100)).unwrap(),
+            WorkerChoice::Replace(pid)
+        );
+        // A current worker is reused; a dead one is replaced by a new spawn.
+        let current = SessionRecord {
+            worker_binary_mtime: Some(100),
+            ..session.clone()
+        };
+        assert_eq!(
+            choose_worker(global.path(), SessionScope::Active, &current, Some(100)).unwrap(),
+            WorkerChoice::Reuse(pid)
+        );
+        let _ = worker.kill();
+        let _ = worker.wait();
+        let dead = SessionRecord {
+            worker_pid: Some(u32::MAX),
+            ..session
+        };
+        assert_eq!(
+            choose_worker(global.path(), SessionScope::Active, &dead, Some(100)).unwrap(),
+            WorkerChoice::Spawn
+        );
+    }
+
+    #[test]
+    fn a_worker_retires_only_between_turns() {
+        let minute = std::time::Duration::from_secs(60);
+        let idle = SessionRecord {
+            active_run_id: None,
+            status: SessionStatus::Idle,
+            ..test_session_record()
+        };
+        // A replaced binary retires an idle worker at once.
+        assert_eq!(
+            retire_reason(&idle, || true, std::time::Duration::ZERO, None),
+            Some(RetireReason::NewerBinary)
+        );
+        // Idle past the timeout: hibernates; short of it, or with no timeout: stays.
+        assert_eq!(
+            retire_reason(&idle, || false, minute * 31, Some(minute * 30)),
+            Some(RetireReason::IdleTimeout)
+        );
+        assert_eq!(
+            retire_reason(&idle, || false, minute * 29, Some(minute * 30)),
+            None
+        );
+        assert_eq!(retire_reason(&idle, || false, minute * 600, None), None);
+        // An ask session never hibernates, though a newer binary still retires it.
+        let ask = SessionRecord {
+            permission_mode: "ask".into(),
+            ..idle.clone()
+        };
+        assert_eq!(
+            retire_reason(&ask, || false, minute * 31, Some(minute * 30)),
+            None
+        );
+        assert_eq!(
+            retire_reason(&ask, || true, minute, Some(minute * 30)),
+            Some(RetireReason::NewerBinary)
+        );
+        // A running or active turn keeps it, whatever the binary says.
+        let running = SessionRecord {
+            status: SessionStatus::Running,
+            ..idle.clone()
+        };
+        assert_eq!(
+            retire_reason(&running, || true, minute * 31, Some(minute)),
+            None
+        );
+        let active = SessionRecord {
+            active_run_id: Some("run_x".into()),
+            ..idle
+        };
+        assert_eq!(
+            retire_reason(&active, || true, minute * 31, Some(minute)),
+            None
+        );
+    }
+
+    #[test]
+    fn retiring_releases_the_worker_and_touches_nothing_else() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let me = std::process::id();
+        let session = SessionRecord {
+            active_pid: Some(me),
+            ..idle_session_with_worker(me)
+        };
+        write_session(global.path(), SessionScope::Active, &session).expect("write session");
+
+        let outcome = retire_worker(
+            global.path(),
+            SessionScope::Active,
+            &session.session_id,
+            me,
+            || {},
+        )
+        .expect("retire");
+        assert!(matches!(outcome, RetireOutcome::Retired(_)));
+        // Held until the worker exits: a sender waits for it.
+        let dir = session_dir(global.path(), SessionScope::Active, &session.session_id);
+        assert!(SessionWorkerLease::try_acquire(&dir).unwrap().is_none());
+        drop(outcome);
+
+        let (after, _) = read_session(global.path(), &session.session_id).unwrap();
+        assert_eq!(after.worker_pid, None);
+        assert_eq!(after.active_pid, None);
+        assert_eq!(after.status, SessionStatus::Idle, "status is untouched");
+    }
+
+    #[test]
+    fn a_request_landing_as_the_worker_lets_go_makes_it_stay() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let me = std::process::id();
+        let session = idle_session_with_worker(me);
+        write_session(global.path(), SessionScope::Active, &session).expect("write session");
+
+        let outcome = retire_worker(
+            global.path(),
+            SessionScope::Active,
+            &session.session_id,
+            me,
+            || queue_request(global.path(), &session, "01KRACE"),
+        )
+        .expect("retire");
+        assert!(matches!(outcome, RetireOutcome::Retaken));
+        let (after, _) = read_session(global.path(), &session.session_id).unwrap();
+        assert_eq!(
+            after.worker_pid,
+            Some(me),
+            "the worker took the session back"
+        );
+        assert!(session_has_pending_turn_requests(
+            global.path(),
+            SessionScope::Active,
+            &session.session_id
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn a_worker_defers_retiring_while_a_sender_holds_the_lease_or_turns_are_queued() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let me = std::process::id();
+        let session = idle_session_with_worker(me);
+        write_session(global.path(), SessionScope::Active, &session).expect("write session");
+        let dir = session_dir(global.path(), SessionScope::Active, &session.session_id);
+
+        let sender = SessionWorkerLease::acquire(&dir).unwrap();
+        let outcome = retire_worker(
+            global.path(),
+            SessionScope::Active,
+            &session.session_id,
+            me,
+            || {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, RetireOutcome::Deferred));
+        drop(sender);
+
+        queue_request(global.path(), &session, "01KQUEUED");
+        let outcome = retire_worker(
+            global.path(),
+            SessionScope::Active,
+            &session.session_id,
+            me,
+            || {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, RetireOutcome::Deferred));
+        let (after, _) = read_session(global.path(), &session.session_id).unwrap();
+        assert_eq!(after.worker_pid, Some(me));
+    }
+
+    #[test]
+    fn a_quiet_idle_worker_does_not_reparse_its_record_or_rescan_its_queue() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let me = std::process::id();
+        let session = idle_session_with_worker(me);
+        write_session(global.path(), SessionScope::Active, &session).expect("write session");
+        let mut watch = WorkerWatch::new(
+            global.path(),
+            &session.session_id,
+            std::time::Duration::ZERO,
+        );
+
+        for _ in 0..5 {
+            assert!(watch.refresh(global.path(), &session.session_id).unwrap());
+        }
+        assert_eq!(watch.parses, 1, "an unchanged record is parsed once");
+
+        let stamp = watch.queue_needs_scan().expect("the first poll scans");
+        watch.queue_scanned(stamp).unwrap();
+        assert!(!watch.queue_pending());
+        assert!(
+            watch.queue_needs_scan().is_none(),
+            "a quiet queue is not rescanned"
+        );
+
+        // A write to the record is read on the next poll.
+        let renamed = SessionRecord {
+            description: Some("renamed".into()),
+            ..session.clone()
+        };
+        write_session(global.path(), SessionScope::Active, &renamed).unwrap();
+        assert!(watch.refresh(global.path(), &session.session_id).unwrap());
+        assert_eq!(watch.parses, 2);
+        assert_eq!(watch.current().0.description.as_deref(), Some("renamed"));
+
+        // A queued request moves the queue's stamp: the next poll scans.
+        queue_request(global.path(), &session, "01KWAKE");
+        let stamp = watch.queue_needs_scan().expect("a new request is seen");
+        watch.queue_scanned(stamp).unwrap();
+        assert!(watch.queue_pending());
+        assert!(
+            watch.queue_needs_scan().is_some(),
+            "a queue holding a request is scanned every poll"
+        );
+    }
+
+    #[test]
+    fn worker_polls_back_off_once_idle() {
+        assert_eq!(
+            worker_poll_interval(std::time::Duration::ZERO),
+            WORKER_POLL_BUSY
+        );
+        assert_eq!(
+            worker_poll_interval(WORKER_IDLE_AFTER),
+            WORKER_POLL_IDLE,
+            "after ~2s idle a worker polls once a second"
+        );
+    }
+
+    #[test]
+    fn hibernate_releases_an_idle_worker_and_refuses_a_busy_session() {
+        let global = tempfile::tempdir().expect("tmpdir");
+        let mut worker = stand_in_worker();
+        let pid = worker.id();
+        let session = SessionRecord {
+            worker_binary_mtime: current_binary_mtime(),
+            ..idle_session_with_worker(pid)
+        };
+        let id = session.session_id.clone();
+
+        // Busy: a running turn, a queued one, a claimed one; ask mode.
+        for (busy, why) in [
+            (
+                SessionRecord {
+                    status: SessionStatus::Running,
+                    active_run_id: Some("run_live".into()),
+                    ..session.clone()
+                },
+                "a turn is running",
+            ),
+            (
+                SessionRecord {
+                    permission_mode: "ask".into(),
+                    ..session.clone()
+                },
+                "ask mode",
+            ),
+        ] {
+            write_session(global.path(), SessionScope::Active, &busy).unwrap();
+            let err = hibernate_session_in_place(global.path(), &id).unwrap_err();
+            assert!(
+                err.to_string().contains("cannot hibernate session"),
+                "{err}"
+            );
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        write_session(global.path(), SessionScope::Active, &session).unwrap();
+        let queue = session_turn_queue_dir(global.path(), SessionScope::Active, &id);
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(queue.join("01KCLAIM.processing"), b"{}").unwrap();
+        let err = hibernate_session_in_place(global.path(), &id).unwrap_err();
+        assert!(err.to_string().contains("claimed turn"), "{err}");
+        fs::remove_file(queue.join("01KCLAIM.processing")).unwrap();
+        queue_request(global.path(), &session, "01KQUEUED");
+        let err = hibernate_session_in_place(global.path(), &id).unwrap_err();
+        assert!(err.to_string().contains("turns are queued"), "{err}");
+        assert!(
+            worker.try_wait().unwrap().is_none(),
+            "a refusal signals nothing"
+        );
+        clear_session_turn_queue(global.path(), SessionScope::Active, &id).unwrap();
+
+        // Idle: released and signalled; status and membership untouched.
+        assert_eq!(
+            hibernate_session_in_place(global.path(), &id).unwrap(),
+            Hibernated::Released(pid)
+        );
+        let status = worker.wait().expect("worker exits");
+        assert!(!status.success(), "the worker was terminated");
+        let (after, _) = read_session(global.path(), &id).unwrap();
+        assert_eq!(after.worker_pid, None);
+        assert_eq!(after.status, SessionStatus::Idle);
+        assert_eq!(
+            hibernate_session_in_place(global.path(), &id).unwrap(),
+            Hibernated::NoWorker
+        );
     }
 
     #[test]

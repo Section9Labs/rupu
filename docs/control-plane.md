@@ -339,8 +339,12 @@ prune` / `rupu transcript prune`; archiving itself prunes nothing.
 `/sessions/:id` is a chat view over a persistent agent session. Type a prompt
 and the turn streams back token by token, with tool calls and thinking in
 position. Start a session from an agent's page. Sending queues the turn for the
-session's worker, which is a long-lived daemon: upgrading `rupu` doesn't change
-a running session until it is stopped (`rupu session stop`).
+session's worker, which is a long-lived daemon. After an upgrade, an idle worker
+is replaced on the next send and a busy one retires itself once its turns are
+done, so no turn is lost; idle workers also hibernate after
+`[session].worker_idle_timeout_secs` (`POST /api/sessions/:id/hibernate` does it
+now, cancelling nothing). Stopping a session (`rupu session stop`) cancels its
+turns.
 
 ---
 

@@ -1214,12 +1214,17 @@ impl RunAssembler {
                 origin_provider: provider_name.clone(),
             },
         );
-        // `[compaction]` bounds the run's summariser requests. The model's
-        // long-context price boundary, when the price table knows one, is
-        // `price_tier_boundary`; none is known here.
+        // `[compaction]` bounds the run's summariser requests, and so does
+        // the model's long-context price boundary when the built-in price
+        // table knows one: a request past it is billed at the long rates as
+        // a whole. It is the run's starting model's boundary; a fallback hop
+        // keeps it (the cap only ever makes summary requests smaller).
         recovery.compaction = rupu_agent::CompactionCaps {
             summary_input_max_tokens: cfg.compaction.summary_input_cap(),
-            price_tier_boundary: None,
+            price_tier_boundary: rupu_config::pricing::long_context_boundary(
+                &provider_name,
+                &model,
+            ),
         };
 
         // Who launched this run: an in-process parent, or one across a

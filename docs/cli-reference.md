@@ -135,6 +135,7 @@ These apply to every command.
   - [`rupu session send`](#rupu-session-send)
   - [`rupu session attach`](#rupu-session-attach)
   - [`rupu session stop`](#rupu-session-stop)
+  - [`rupu session hibernate`](#rupu-session-hibernate)
   - [`rupu session compact`](#rupu-session-compact)
 - [`rupu issues`](#rupu-issues)
   - [`rupu issues list`](#rupu-issues-list)
@@ -1891,7 +1892,8 @@ rupu session [OPTIONS] <COMMAND>
 | [`prune`](#rupu-session-prune) | Delete archived sessions older than a cutoff |
 | [`send`](#rupu-session-send) | Send a follow-up prompt to an existing session |
 | [`attach`](#rupu-session-attach) | Attach to the current or last run in a session |
-| [`stop`](#rupu-session-stop) | Stop an active session worker |
+| [`stop`](#rupu-session-stop) | Stop a session: cancel its running and queued turns |
+| [`hibernate`](#rupu-session-hibernate) | Release an idle session's worker now, cancelling nothing |
 | [`compact`](#rupu-session-compact) | Compact a session's stored conversation (summarize older turns now) |
 
 <a id="rupu-session-start"></a>
@@ -2069,7 +2071,7 @@ rupu session attach [OPTIONS] <SESSION_ID>
 <a id="rupu-session-stop"></a>
 ### `rupu session stop`
 
-Stop an active session worker
+Stop a session: cancel its running and queued turns. Stopping is cancellation: it ends the session's worker and the turn it is running (recorded aborted), drops every queued turn and leaves the session's message space. A stopped session refuses `rupu session send` until `rupu session attach` reactivates it. To free an idle session's worker without cancelling anything, use `rupu session hibernate`.
 
 ```
 rupu session stop [OPTIONS] <SESSION_ID>
@@ -2078,6 +2080,23 @@ rupu session stop [OPTIONS] <SESSION_ID>
 | Argument | Description |
 |---|---|
 | `<SESSION_ID>` | Session id (`ses_<ULID>`), a unique prefix, or a codename |
+
+<a id="rupu-session-hibernate"></a>
+### `rupu session hibernate`
+
+Release an idle session's worker now, cancelling nothing. The worker process exits; the session stays idle, keeps its queue and its place in its message space, and its next `send` starts a fresh worker. Refused (exit 1) while a turn runs, turns are queued or claimed, or for a session in `ask` permission mode (its next worker needs a fresh approval handoff). Idle workers also hibernate on their own after `[session].worker_idle_timeout_secs` (default 30 minutes).
+
+```
+rupu session hibernate [OPTIONS] [SESSION_ID]
+```
+
+| Argument | Description |
+|---|---|
+| `[SESSION_ID]` | Session id (`ses_<ULID>`), a unique prefix, or a codename |
+
+| Option | Description |
+|---|---|
+| `--idle` | Release the worker of every active session that is idle; sessions that are busy, in `ask` mode or have no worker are skipped |
 
 <a id="rupu-session-compact"></a>
 ### `rupu session compact`

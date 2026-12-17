@@ -41,6 +41,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/restore", post(restore_session))
         .route("/api/sessions/:id/stop", post(stop_session))
+        .route("/api/sessions/:id/hibernate", post(hibernate_session))
         .route("/api/sessions/:id/compact", post(compact_session))
 }
 
@@ -1548,6 +1549,24 @@ pub(crate) async fn stop_session(
     active_session(&s, &id, "session stop")?;
     refuse_while_compacting(&s, &id).await?;
     mutate_session(&s, &id, crate::session_mutator::SessionAction::Stop).await
+}
+
+/// `POST /api/sessions/:id/hibernate`: `rupu session hibernate <id>` —
+/// releases an idle session's worker process now, cancelling nothing: the
+/// session stays idle, keeps its queue and message-space membership, and its
+/// next send starts a fresh worker. `{ok, id}`; 409 while a turn runs, turns
+/// are queued or claimed, for an `ask`-mode session, or an archived one.
+pub(crate) async fn hibernate_session(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<SessionHostQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    crate::api::runs::validate_id(&id)?;
+    crate::api::fleet::require_local(q.host.as_deref(), "hibernating a session")?;
+    crate::api::config::require_writable_to(&s, "hibernating a session")?;
+    active_session(&s, &id, "session hibernate")?;
+    refuse_while_compacting(&s, &id).await?;
+    mutate_session(&s, &id, crate::session_mutator::SessionAction::Hibernate).await
 }
 
 #[derive(Deserialize, Default, schemars::JsonSchema)]

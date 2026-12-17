@@ -1827,6 +1827,15 @@
       "source_line": 121
     },
     {
+      "operator_name": "sessions.hibernate",
+      "method": "POST",
+      "route": "/api/sessions/:id/hibernate",
+      "classification": "operator_only_not_delegated",
+      "runtime_binding": null,
+      "source": "crates/rupu-cp/src/mcp/ops/sessions.rs",
+      "source_line": 129
+    },
+    {
       "operator_name": "sessions.compact",
       "method": "POST",
       "route": "/api/sessions/:id/compact",
