@@ -122,10 +122,18 @@ pub(super) fn ops() -> Vec<OpSpec> {
             "sessions.stop",
             Method::POST,
             "/api/sessions/:id/stop",
-            "Stop a session: end its worker and any running turn, and mark it stopped.\n\n`id` is the session id (local sessions only: a remote `host` is `HTTP 501`). Returns `{ok, id}` once the record says stopped; `HTTP 404` for an unknown session, `HTTP 409` for an archived one. A later `sessions.send` reactivates it.",
+            "Stop a session: cancel its running and queued turns, end its worker, leave its message space and mark it stopped.\n\n`id` is the session id (local sessions only: a remote `host` is `HTTP 501`). Returns `{ok, id}` once the record says stopped; `HTTP 404` for an unknown session, `HTTP 409` for an archived one. A stopped session refuses `sessions.send` (`HTTP 409`) until `rupu session attach` reactivates it. To free an idle session's worker without cancelling anything, use `sessions.hibernate`.",
         )
         .query::<sessions::SessionHostQuery>()
         .destructive(),
+        op(
+            "sessions.hibernate",
+            Method::POST,
+            "/api/sessions/:id/hibernate",
+            "Release an idle session's worker process now, cancelling nothing.\n\n`id` is the session id (local sessions only: a remote `host` is `HTTP 501`). The session stays idle, keeps its queue and its place in its message space, and its next `sessions.send` starts a fresh worker. Returns `{ok, id}` (also when it had no worker running); `HTTP 409` while a turn runs, turns are queued or claimed, for a session in `ask` permission mode, or an archived one; `HTTP 404` for an unknown session. Idle workers also hibernate on their own after `[session].worker_idle_timeout_secs` (default 30 minutes).",
+        )
+        .query::<sessions::SessionHostQuery>()
+        .idempotent(),
         op(
             "sessions.compact",
             Method::POST,
