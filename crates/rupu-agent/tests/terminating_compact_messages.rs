@@ -7,7 +7,7 @@
 //! Its own test binary: the flag is process-wide and never cleared.
 
 use async_trait::async_trait;
-use rupu_agent::compact_messages;
+use rupu_agent::{compact_messages, CompactionBudget};
 use rupu_providers::credential_writes;
 use rupu_providers::types::{ContentBlock, LlmRequest, LlmResponse, Message, Role};
 use rupu_providers::{LlmProvider, ProviderError, StreamEvent};
@@ -67,7 +67,15 @@ async fn a_terminating_process_starts_no_summariser_call_in_compact_messages() {
     credential_writes::request_termination();
 
     let mut provider = NeverProvider;
-    let err = match compact_messages(&history(), &mut provider, "mock-1", 1_000, 900).await {
+    let err = match compact_messages(
+        &history(),
+        &mut provider,
+        "mock-1",
+        CompactionBudget::new(1_000, Default::default()),
+        900,
+    )
+    .await
+    {
         Err(e) => e,
         Ok(None) => panic!("no summariser call: the process is terminating; got Ok(None)"),
         Ok(Some(outcome)) => panic!(

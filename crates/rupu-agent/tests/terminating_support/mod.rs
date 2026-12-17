@@ -99,6 +99,7 @@ pub async fn run_terminating(
                     hop_builder: Some(Arc::new(CountingHops {
                         builds: builds.clone(),
                     })),
+                    ..Default::default()
                 },
                 permission: rupu_tools::PermissionPolicy::bypass(),
                 grant: Default::default(),

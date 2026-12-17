@@ -8,6 +8,7 @@
 //! merge rules.
 
 pub mod autoflow_config;
+pub mod compaction_config;
 pub mod config;
 pub mod coverage_config;
 
@@ -40,6 +41,7 @@ pub mod triggers_config;
 pub mod update_config;
 
 pub use autoflow_config::{AutoflowCheckout, AutoflowConfig};
+pub use compaction_config::CompactionConfig;
 pub use config::{BashConfig, Config, UiConfig, UiCpConfig, UiPaletteConfig, UiSyntaxConfig};
 pub use coverage_config::CoverageConfig;
 pub use findings_config::FindingsConfig;

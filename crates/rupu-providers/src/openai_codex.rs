@@ -626,6 +626,16 @@ impl OpenAiCodexClient {
             body["access_programs"] = serde_json::json!({ "cyber": program.as_wire() });
         }
 
+        // `request.disable_prompt_cache` (set on the compaction summariser
+        // call) is deliberately not honoured here. OpenAI documents no switch
+        // that turns prompt caching off; `prompt_cache_options: {"mode":
+        // "explicit"}` with no breakpoints should write no cache on the
+        // platform API (API-key route, `api_url` not under
+        // `/backend-api/codex/`), but it has not been confirmed against the
+        // live API, and the ChatGPT-OAuth Codex backend may reject fields it
+        // does not know. Until it is confirmed on the API-key route, the
+        // summariser call may pay OpenAI's cache-write rate.
+
         body
     }
 

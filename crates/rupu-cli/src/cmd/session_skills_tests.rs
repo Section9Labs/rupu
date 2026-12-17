@@ -254,15 +254,29 @@ async fn loaded_skills_persist_across_turns_and_reattach() {
         }]
     );
 
-    after_first.model_limits = Some(ModelLimits::fixed(1000, 100).with_percent(50));
+    // Turn 2 reads a large file, then the reply after it crosses the
+    // threshold: the read pair is the recent slice compaction keeps, so the
+    // older turns fit one capped summariser pass (an 8,000-token window
+    // compacting at 50%; a 1,000-token one can't hold the summariser's own
+    // prompt).
+    fs::write(
+        after_first.workspace_path.join("notes.txt"),
+        format!("invented notes {}\n", "n".repeat(4_000)),
+    )
+    .unwrap();
+    after_first.model_limits = Some(ModelLimits::fixed(8_000, 100).with_percent(50));
     write_session(&global, SessionScope::Active, &after_first).unwrap();
-    let script = json!([
-        { "AssistantBlocksWithUsage": {
-            "content": [{ "type": "tool_use", "id": "c2", "name": "read_file",
+    let read = |id: &str, input_tokens: u64| {
+        json!({ "AssistantBlocksWithUsage": {
+            "content": [{ "type": "tool_use", "id": id, "name": "read_file",
                           "input": { "path": "notes.txt" } }],
             "stop": "tool_use",
-            "usage": { "input_tokens": 900, "output_tokens": 5 }
-        } },
+            "usage": { "input_tokens": input_tokens, "output_tokens": 5 }
+        } })
+    };
+    let script = json!([
+        read("c2", 10),
+        read("c3", 4_200),
         { "AssistantText": { "text": "Summary of prior work.", "stop": "end_turn" } },
         { "AssistantText": { "text": "done", "stop": "end_turn" } }
     ])
@@ -1309,7 +1323,8 @@ fn dense_history(len: usize) -> Vec<Message> {
 }
 
 /// A session over `code-review` and `pdf` whose conversation loaded both,
-/// with a history long enough to compact under a 1,000-token window.
+/// with a history long enough to compact under an 8,000-token window (one
+/// capped summariser pass).
 async fn compactable_session(
     tmp: &tempfile::TempDir,
     session_id: &str,
@@ -1334,7 +1349,7 @@ async fn compactable_session(
     };
     record.loaded_skills = vec![loaded(&pdf), loaded(&review)];
     record.message_history = dense_history(5);
-    record.context_window_tokens = Some(1000);
+    record.context_window_tokens = Some(8_000);
     fs::create_dir_all(&record.transcripts_dir).unwrap();
     write_session(&global, SessionScope::Active, &record).unwrap();
     (global, record, pdf)

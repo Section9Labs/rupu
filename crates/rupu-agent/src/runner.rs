@@ -340,14 +340,90 @@ pub(crate) fn partition_for_compaction(
     Some((middle_start, recent_start))
 }
 
-/// Rebuild the compacted message list from task text, a summary, and the recent messages.
+/// Opens the summary block of a compacted history's first message (after
+/// the task text, before any re-attached skills). The task-text extraction
+/// skips a block that starts with it, so the next compaction replaces the
+/// summary rather than stacking a new one on it: the new summary already
+/// covers the old one, which is part of what it summarised.
+pub const SUMMARY_MARKER: &str = "<prior-work-summary>";
+
+/// How a summary was attached before [`SUMMARY_MARKER`]: appended to the
+/// task text in the same block. A first block that holds it is cut there.
+const LEGACY_SUMMARY_HEADING: &str = "\n\n## Summary of prior work\n";
+
+/// The summary block of a compacted first message.
+fn summary_block(summary: &str) -> String {
+    format!(
+        "{SUMMARY_MARKER}\n## Summary of prior work\n{summary}\n</{}",
+        &SUMMARY_MARKER[1..]
+    )
+}
+
+/// Whether `text` is a block [`summary_block`] made: opened by
+/// [`SUMMARY_MARKER`] and closed by its end tag. Recognised at any index —
+/// with no task text it is the first block.
+fn is_summary_block(text: &str) -> bool {
+    text.starts_with(SUMMARY_MARKER)
+        && text
+            .strip_suffix('>')
+            .and_then(|t| t.strip_suffix(&SUMMARY_MARKER[1..SUMMARY_MARKER.len() - 1]))
+            .is_some_and(|t| t.ends_with("</"))
+}
+
+/// The task text of a (possibly already compacted) first message: its text
+/// blocks, joined, without an earlier summary or a re-attached skills block
+/// (the next re-attach puts the skills back, once; spec 2026-10-12 §6). The
+/// first block is the task whatever it starts with, unless it is a summary
+/// block; a legacy summary appended to it ([`LEGACY_SUMMARY_HEADING`]) is
+/// cut off.
+pub(crate) fn task_text_of(first: &Message) -> String {
+    first
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .enumerate()
+        .filter_map(|(i, text)| {
+            if is_summary_block(text) {
+                None
+            } else if i == 0 {
+                Some(match text.find(LEGACY_SUMMARY_HEADING) {
+                    Some(at) => &text[..at],
+                    None => text,
+                })
+            } else if text.starts_with(REATTACH_MARKER) {
+                None
+            } else {
+                Some(text)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Rebuild the compacted message list from task text, a summary, and the
+/// recent messages. The summary is its own block, opened by
+/// [`SUMMARY_MARKER`].
 pub(crate) fn rebuild_compacted(
     task_text: &str,
     summary: &str,
     recent: Vec<Message>,
 ) -> Vec<Message> {
-    let combined = format!("{task_text}\n\n## Summary of prior work\n{summary}");
-    let mut result = vec![Message::user(&combined)];
+    let mut content = Vec::with_capacity(2);
+    if !task_text.is_empty() {
+        content.push(ContentBlock::Text {
+            text: task_text.to_string(),
+        });
+    }
+    content.push(ContentBlock::Text {
+        text: summary_block(summary),
+    });
+    let mut result = vec![Message {
+        role: Role::User,
+        content,
+    }];
     result.extend(recent);
     result
 }
@@ -355,6 +431,10 @@ pub(crate) fn rebuild_compacted(
 /// Output cap of the compaction summariser call — and so the most the summary
 /// adds to the compacted history.
 const SUMMARY_MAX_TOKENS: u32 = 8192;
+
+/// Most summariser calls one compaction makes. A history that needs more at
+/// its summary input cap is not compacted (a recoverable error).
+pub const MAX_SUMMARY_PASSES: usize = 8;
 
 /// System prompt of the compaction summariser call.
 const SUMMARY_SYSTEM: &str = "You condense agent conversations into notes the agent \
@@ -369,94 +449,282 @@ state, including any request still being worked on; and any open threads or plan
 steps. Omit chit-chat and redundant tool output. This summary replaces the omitted turns, \
 so it must be self-contained.";
 
+/// Opens the user turn that carries the running summary into a later pass
+/// of a compaction summarised in several passes.
+const CHECKPOINT_PREFIX: &str = "Checkpoint of the conversation so far:\n";
+
+/// Added to [`SUMMARY_INSTRUCTION`] in a pass that carries a checkpoint.
+const CHECKPOINT_INSTRUCTION: &str = " The checkpoint above summarises the turns before \
+the ones shown: fold it in, so your summary covers the checkpoint and the turns after it.";
+
+/// Marks where a message too large for a summariser request was cut — in
+/// that request only; the history itself is never edited.
+pub const SUMMARY_TRUNCATION_MARKER: &str = "[… truncated for summary …]";
+
+/// What bounds a run's compaction summariser requests besides the
+/// compaction threshold. Resolved into a [`CompactionBudget`] each time
+/// compaction runs, against the threshold of the model the run is on then.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionCaps {
+    /// `[compaction].summary_input_max_tokens`.
+    pub summary_input_max_tokens: Option<u64>,
+    /// Input size past which the model's price per token goes up (a
+    /// long-context tier), when the caller knows it: a summariser request
+    /// is kept under it.
+    pub price_tier_boundary: Option<u64>,
+}
+
+/// How large a compaction may make its summariser requests, and what the
+/// compacted history must fit under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionBudget {
+    /// The input-token count compaction keeps the history under —
+    /// [`ModelLimits::compact_threshold`](rupu_providers::model_limits::ModelLimits::compact_threshold).
+    pub threshold: u64,
+    /// Most input tokens one summariser request may carry (estimated).
+    pub summary_input_cap: u64,
+}
+
+impl CompactionBudget {
+    /// The budget at `threshold`: the summary input cap is the lowest of
+    /// the threshold and the caps set (a zero cap is read as unset).
+    pub fn new(threshold: u64, caps: CompactionCaps) -> Self {
+        let summary_input_cap = [
+            Some(threshold),
+            caps.summary_input_max_tokens,
+            caps.price_tier_boundary,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|n| *n > 0)
+        .min()
+        .unwrap_or(threshold);
+        Self {
+            threshold,
+            summary_input_cap,
+        }
+    }
+}
+
 /// Result of compacting a conversation: the new (shorter) message list and how
 /// many middle messages were replaced by the summary.
 pub struct CompactionOutcome {
     pub messages: Vec<Message>,
     pub summarized_messages: usize,
-    /// Token usage of the summariser call itself (billed, but not part of
-    /// the turn-scoped run totals).
-    pub usage: rupu_providers::Usage,
+    /// Token usage of each summariser call, in order (billed, but not part
+    /// of the turn-scoped run totals). One entry per pass.
+    pub usage: Vec<rupu_providers::Usage>,
 }
 
-/// Why [`compact_messages`] did not produce a compacted history.
+/// Why [`compact_messages`] did not produce a compacted history. Every
+/// variant leaves the history as it was; [`Self::billed_usage`] is what the
+/// caller still records.
 #[derive(Debug, Error)]
 pub enum CompactionError {
-    /// The summariser call itself failed (or was never started); nothing
+    /// The first summariser call failed (or was never started); nothing
     /// was billed that the caller can see.
     #[error("{0}")]
     Provider(#[from] rupu_providers::ProviderError),
     /// The summariser answered but the answer is unusable (refused,
-    /// truncated or empty). The call was billed, so its usage comes back
-    /// with the rejection and the caller records it like a success's.
+    /// truncated or empty). The call was billed, so its usage (and that of
+    /// any pass before it) comes back with the rejection.
     #[error("compaction summary rejected: {reason}")]
     Rejected {
         reason: String,
-        usage: rupu_providers::Usage,
+        usage: Vec<rupu_providers::Usage>,
+    },
+    /// A later pass of a summary made in several failed at the provider
+    /// after earlier passes were billed.
+    #[error("compaction summary pass {pass} failed: {source}")]
+    PassFailed {
+        pass: usize,
+        source: rupu_providers::ProviderError,
+        usage: Vec<rupu_providers::Usage>,
+    },
+    /// No compacted history that fits the budget could be made: the task
+    /// alone is too large, the history needs more than
+    /// [`MAX_SUMMARY_PASSES`] passes, or the result would not land under
+    /// the threshold.
+    #[error("compaction not possible: {reason}")]
+    Unfit {
+        reason: String,
+        usage: Vec<rupu_providers::Usage>,
     },
 }
 
-/// Compact a conversation by summarising the middle messages. Returns
-/// `Ok(Some(outcome))` when compaction was performed, `Ok(None)` when the
-/// history is too short or there is nothing to summarise.
-///
-/// `compact_threshold` is the input-token count compaction keeps the history
-/// under — [`ModelLimits::compact_threshold`](rupu_providers::model_limits::ModelLimits::compact_threshold),
-/// the same value that triggers proactive compaction (spec 2026-09-30 §6.4,
-/// headroom rule included). The compacted conversation — the task message,
-/// the summary (up to [`SUMMARY_MAX_TOKENS`]) and the recent messages kept
-/// verbatim — is sized to about half of it: the recent budget is half the
-/// threshold NET of the task and the summary, so it lands under the
-/// threshold instead of re-triggering compaction on the next turn. The last
-/// two messages are always kept, so a task too large for any budget
-/// degrades to keeping those two rather than to a no-op.
-///
-/// `last_input_tokens` is the provider's real input token count from the most
-/// recent turn. It is used to calibrate a char→token ratio so the recent-message
-/// budget is expressed in raw chars that correspond to the correct token count,
-/// rather than relying on a fixed chars/4 estimate that undercounts code/JSON-heavy
-/// conversations by ~2x.
-pub async fn compact_messages(
-    messages: &[Message],
-    provider: &mut dyn LlmProvider,
-    model: &str,
-    compact_threshold: u64,
-    last_input_tokens: u32,
-) -> Result<Option<CompactionOutcome>, CompactionError> {
-    // Calibrate: derive tokens-per-char from what the provider actually charged.
-    let total_chars: usize = messages.iter().map(message_chars).sum();
-    let tokens_per_char = (last_input_tokens as f64 / total_chars.max(1) as f64).max(0.25_f64);
+impl CompactionError {
+    /// The summariser calls this failed compaction was billed for.
+    pub fn billed_usage(&self) -> &[rupu_providers::Usage] {
+        match self {
+            Self::Provider(_) => &[],
+            Self::Rejected { usage, .. }
+            | Self::PassFailed { usage, .. }
+            | Self::Unfit { usage, .. } => usage,
+        }
+    }
+}
 
-    // The task message and the summary survive outside the recent slice:
-    // the budget is net of both.
-    let fixed_tokens = messages.first().map_or(0, message_chars) as f64 * tokens_per_char
-        + f64::from(SUMMARY_MAX_TOKENS);
-    let target_recent_tokens = ((compact_threshold / 2) as f64 - fixed_tokens).max(0.0);
-    let recent_budget_chars = (target_recent_tokens / tokens_per_char) as usize;
+/// The task message a summariser request starts with: the history's first
+/// message without a re-attached skills block (skill instructions are not
+/// work to summarise, and the re-attach puts them back). An earlier summary
+/// stays: it is part of what is being summarised.
+fn summary_task_message(first: &Message) -> Message {
+    let mut text_seen = false;
+    let content = first
+        .content
+        .iter()
+        .filter(|b| match b {
+            ContentBlock::Text { text } => {
+                let first_text = !text_seen;
+                text_seen = true;
+                first_text || !text.starts_with(REATTACH_MARKER)
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    Message {
+        role: first.role.clone(),
+        content,
+    }
+}
 
-    let (middle_start, recent_start) = match partition_for_compaction(messages, recent_budget_chars)
-    {
-        Some(p) => p,
-        None => return Ok(None),
-    };
+/// The middle `messages[start..end]` cut into the units a summary pass may
+/// not split: an assistant message that calls tools stays with the user
+/// message that answers them.
+fn tool_pair_groups(messages: &[Message], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut i = start;
+    while i < end {
+        let calls_tools = messages[i].role == Role::Assistant
+            && messages[i]
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        let answered = i + 1 < end
+            && messages[i + 1].role == Role::User
+            && messages[i + 1]
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        let next = if calls_tools && answered {
+            i + 2
+        } else {
+            i + 1
+        };
+        groups.push((i, next));
+        i = next;
+    }
+    groups
+}
 
-    // The request ends with the instruction as its own user turn. Left in the
-    // system prompt only, the history's last turn is what the model answers:
-    // a pending user request gets acted on (a reply with no text, or one
-    // like "Sure!") instead of summarised, and a trailing assistant message
-    // is a prefill, which current models refuse with a 400.
-    let mut summary_messages = messages[..recent_start].to_vec();
-    push_user_turn(&mut summary_messages, SUMMARY_INSTRUCTION);
-    let summary_req = LlmRequest {
+/// `s` cut to about `keep` bytes (on a char boundary), marked.
+fn shorten_for_summary(s: &str, keep: usize) -> String {
+    if keep >= s.len() {
+        return s.to_string();
+    }
+    let mut cut = keep;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n{SUMMARY_TRUNCATION_MARKER}", &s[..cut])
+}
+
+/// `m` shortened to about `max_chars` for a summariser request. Text, tool
+/// results and tool inputs are cut proportionally, each marked with
+/// [`SUMMARY_TRUNCATION_MARKER`]; reasoning blocks are kept whole (they are
+/// signed). Falls back to the marker alone when even that is too large.
+fn truncate_for_summary(m: &Message, max_chars: usize) -> Message {
+    let total = message_chars(m);
+    if total <= max_chars {
+        return m.clone();
+    }
+    let fixed: usize = m
+        .content
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Reasoning { raw, .. } => raw.to_string().len(),
+            ContentBlock::ToolUse { name, .. } => name.len(),
+            _ => 0,
+        })
+        .sum();
+    let shortenable = total.saturating_sub(fixed).max(1);
+    let markers = m.content.len() * (SUMMARY_TRUNCATION_MARKER.len() + 1);
+    // Tool inputs re-encode as a JSON string: leave room for the escaping.
+    let mut ratio = (max_chars.saturating_sub(fixed + markers) as f64 * 0.9) / shortenable as f64;
+    for _ in 0..4 {
+        let content: Vec<ContentBlock> = m
+            .content
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text { text } => ContentBlock::Text {
+                    text: shorten_for_summary(text, (text.len() as f64 * ratio) as usize),
+                },
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => ContentBlock::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: shorten_for_summary(content, (content.len() as f64 * ratio) as usize),
+                    is_error: *is_error,
+                },
+                ContentBlock::ToolUse { id, name, input } => {
+                    let encoded = input.to_string();
+                    let keep = (encoded.len() as f64 * ratio) as usize;
+                    ContentBlock::ToolUse {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: if keep >= encoded.len() {
+                            input.clone()
+                        } else {
+                            serde_json::json!({
+                                "truncated_for_summary": shorten_for_summary(&encoded, keep)
+                            })
+                        },
+                    }
+                }
+                other => other.clone(),
+            })
+            .collect();
+        let shortened = Message {
+            role: m.role.clone(),
+            content,
+        };
+        if message_chars(&shortened) <= max_chars {
+            return shortened;
+        }
+        ratio *= 0.5;
+    }
+    Message {
+        role: m.role.clone(),
+        content: vec![ContentBlock::Text {
+            text: SUMMARY_TRUNCATION_MARKER.to_string(),
+        }],
+    }
+}
+
+/// Append `m` to a request's history, merging it into a trailing message
+/// of the same role so roles keep alternating.
+fn push_merged(messages: &mut Vec<Message>, m: Message) {
+    match messages.last_mut() {
+        Some(last) if last.role == m.role => last.content.extend(m.content),
+        _ => messages.push(m),
+    }
+}
+
+/// A compaction summariser request over `messages`.
+fn summary_request(model: &str, messages: Vec<Message>) -> LlmRequest {
+    LlmRequest {
         model: model.to_string(),
         system: Some(SUMMARY_SYSTEM.to_string()),
-        messages: summary_messages,
+        messages,
         max_tokens: Some(SUMMARY_MAX_TOKENS),
         tools: vec![],
         cell_id: None,
         trace_id: None,
-        // The history carried in this request (messages[..recent_start]) may
-        // contain `ContentBlock::Reasoning` blocks echoed back onto the wire
+        // The history carried in this request may contain
+        // `ContentBlock::Reasoning` blocks echoed back onto the wire
         // as `thinking` blocks (see `restore_reasoning_blocks` in
         // rupu-providers/src/anthropic.rs). Anthropic requires a `thinking`
         // config to be present whenever thinking blocks appear in assistant
@@ -476,80 +744,293 @@ pub async fn compact_messages(
         // One-off request: its system prompt differs from the agent's and it
         // carries no tools, so its prefix matches no cached turn and no later
         // request will ever read what it would write. Caching it would only
-        // pay the 1.25× cache-write premium (spec 2026-09-29 §9).
+        // pay the cache-write premium (spec 2026-09-29 §9).
         disable_prompt_cache: true,
         thinking_display: None,
         // The summariser never needs a Daybreak cyber program (and shouldn't
         // pay its premium rate); the turn requests carry it, not this one.
         openai_cyber_access: None,
-    };
-
-    // The summariser is an LLM call: none once SIGTERM has arrived. Checked
-    // here, in the library, so every caller is covered — the agent loop
-    // (which also refuses earlier, closing its transcript as aborted),
-    // `rupu session compact` and the session worker's compaction turn.
-    if rupu_providers::credential_writes::terminating() {
-        return Err(rupu_providers::ProviderError::Terminating.into());
     }
-    let summary_resp = provider.send(&summary_req).await?;
+}
 
-    // Extract summary text from the response.
-    let summary: String = summary_resp
-        .content
-        .iter()
-        .filter_map(|b| {
-            if let ContentBlock::Text { text } = b {
-                Some(text.as_str())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+/// The estimated input tokens of a summariser request over `messages`.
+fn summary_request_tokens(messages: &[Message], tokens_per_char: f64) -> u64 {
+    let chars = SUMMARY_SYSTEM.len() + messages.iter().map(message_chars).sum::<usize>();
+    (chars as f64 * tokens_per_char).ceil() as u64
+}
 
-    // A refused, truncated or empty summary must never replace the history it
-    // was meant to condense: the caller treats this `Err` as a failed
-    // compaction and keeps the original messages. An empty reply is reported
-    // as an empty summary, the title that says what was lost.
-    let rejection = match crate::outcome::classify_response(&summary_resp) {
-        Some(o) if o.severity() == Severity::Error && o.class != OutcomeClass::EmptyReply => {
-            Some(o.title)
-        }
-        _ if summary.trim().is_empty() => Some("empty summary".to_string()),
-        _ => None,
+/// Compact a conversation by summarising the middle messages. Returns
+/// `Ok(Some(outcome))` when compaction was performed, `Ok(None)` when the
+/// history is too short or there is nothing to summarise.
+///
+/// `budget.threshold` is the input-token count compaction keeps the history
+/// under — [`ModelLimits::compact_threshold`](rupu_providers::model_limits::ModelLimits::compact_threshold),
+/// the same value that triggers proactive compaction (spec 2026-09-30 §6.4,
+/// headroom rule included). The compacted conversation — the task message,
+/// the summary (up to [`SUMMARY_MAX_TOKENS`]) and the recent messages kept
+/// verbatim — is sized to about half of it: the recent budget is half the
+/// threshold NET of the task and the summary, so it lands under the
+/// threshold instead of re-triggering compaction on the next turn. The last
+/// two messages are always kept. A compacted history that could not land
+/// under the threshold (a task too large for it) is not made: that is
+/// [`CompactionError::Unfit`], found before any call when it can be.
+///
+/// `budget.summary_input_cap` bounds every summariser request. When the
+/// task and the middle do not fit one request, the middle is summarised in
+/// passes, oldest first, each carrying the task, the summary so far (as a
+/// checkpoint) and the next slice of turns (never splitting a tool call
+/// from its result); the last pass's summary is the summary. A single
+/// message too large for a request is shortened in that request only. At
+/// most [`MAX_SUMMARY_PASSES`] passes are made. Any failed pass keeps the
+/// original history; every billed pass's usage comes back, on success in
+/// [`CompactionOutcome::usage`], on failure in
+/// [`CompactionError::billed_usage`].
+///
+/// `last_input_tokens` is the provider's real input token count from the most
+/// recent turn. It is used to calibrate a char→token ratio so every size is
+/// expressed in raw chars that correspond to the correct token count,
+/// rather than relying on a fixed chars/4 estimate that undercounts
+/// code/JSON-heavy conversations by ~2x.
+pub async fn compact_messages(
+    messages: &[Message],
+    provider: &mut dyn LlmProvider,
+    model: &str,
+    budget: CompactionBudget,
+    last_input_tokens: u32,
+) -> Result<Option<CompactionOutcome>, CompactionError> {
+    let mut billed = Vec::new();
+    compact_messages_tracked(
+        messages,
+        provider,
+        model,
+        budget,
+        last_input_tokens,
+        &mut billed,
+    )
+    .await
+}
+
+/// [`compact_messages`], pushing each billed pass's usage onto `billed` as
+/// it lands: a caller that drops the future (a pause, a cancelled turn)
+/// still knows what the passes already made were billed.
+pub async fn compact_messages_tracked(
+    messages: &[Message],
+    provider: &mut dyn LlmProvider,
+    model: &str,
+    budget: CompactionBudget,
+    last_input_tokens: u32,
+    billed: &mut Vec<rupu_providers::Usage>,
+) -> Result<Option<CompactionOutcome>, CompactionError> {
+    let CompactionBudget {
+        threshold,
+        summary_input_cap: cap,
+    } = budget;
+    // Calibrate: derive tokens-per-char from what the provider actually charged.
+    let total_chars: usize = messages.iter().map(message_chars).sum();
+    let tokens_per_char = (last_input_tokens as f64 / total_chars.max(1) as f64).max(0.25_f64);
+    let tokens = |chars: usize| (chars as f64 * tokens_per_char).ceil() as u64;
+    let chars_for = |tokens: u64| (tokens as f64 / tokens_per_char) as usize;
+
+    // The task message and the summary survive outside the recent slice:
+    // the budget is net of both.
+    let fixed_tokens = messages.first().map_or(0, message_chars) as f64 * tokens_per_char
+        + f64::from(SUMMARY_MAX_TOKENS);
+    let target_recent_tokens = ((threshold / 2) as f64 - fixed_tokens).max(0.0);
+    let recent_budget_chars = (target_recent_tokens / tokens_per_char) as usize;
+
+    let (middle_start, recent_start) = match partition_for_compaction(messages, recent_budget_chars)
+    {
+        Some(p) => p,
+        None => return Ok(None),
     };
-    if let Some(title) = rejection {
-        return Err(CompactionError::Rejected {
-            reason: title,
-            usage: summary_resp.usage.clone(),
+
+    let task_text = task_text_of(&messages[0]);
+    let recent: Vec<Message> = messages[recent_start..].to_vec();
+    let recent_chars: usize = recent.iter().map(message_chars).sum();
+    // Known before any call: the task and the recent messages alone do
+    // not fit under the threshold, so no summary can make the history fit.
+    let kept = tokens(task_text.len() + recent_chars);
+    if kept >= threshold {
+        return Err(CompactionError::Unfit {
+            reason: format!(
+                "the task and the last messages kept take ~{kept} tokens, not under the \
+                 {threshold}-token threshold"
+            ),
+            usage: Vec::new(),
         });
     }
 
-    // Extract task text from messages[0]. A block of re-attached skills is
-    // not task text: the next re-attach puts the skills back, once (spec
-    // 2026-10-12 §6). It always follows the task text, so the first text
-    // block is kept whatever it starts with.
-    let task_text: String = messages[0]
-        .content
-        .iter()
-        .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .enumerate()
-        .filter(|(i, text)| *i == 0 || !text.starts_with(REATTACH_MARKER))
-        .map(|(_, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n");
+    // The task opens every pass; past a quarter of the cap it is shortened
+    // there (only there), so the turns being summarised keep room.
+    let task_msg = truncate_for_summary(&summary_task_message(&messages[0]), chars_for(cap / 4));
+    let groups = tool_pair_groups(messages, middle_start, recent_start);
+    let group_chars =
+        |(a, b): (usize, usize)| -> usize { messages[a..b].iter().map(message_chars).sum() };
 
-    let summarized_messages = recent_start - middle_start;
-    let recent: Vec<Message> = messages[recent_start..].to_vec();
+    // At least this many passes, however short the checkpoints: more than
+    // allowed fails before anything is billed.
+    let first_fixed = summary_request_tokens(std::slice::from_ref(&task_msg), tokens_per_char)
+        + tokens(SUMMARY_INSTRUCTION.len());
+    let first_room = cap.saturating_sub(first_fixed);
+    let middle_tokens = tokens(groups.iter().map(|g| group_chars(*g)).sum());
+    if first_room == 0 || middle_tokens.div_ceil(first_room) > MAX_SUMMARY_PASSES as u64 {
+        return Err(CompactionError::Unfit {
+            reason: format!(
+                "summarising ~{middle_tokens} tokens of history needs more than \
+                 {MAX_SUMMARY_PASSES} passes at a {cap}-token summary input cap"
+            ),
+            usage: Vec::new(),
+        });
+    }
+
+    let mut checkpoint: Option<String> = None;
+    let mut next = 0usize;
+    while next < groups.len() {
+        let pass = billed.len() + 1;
+        if pass > MAX_SUMMARY_PASSES {
+            return Err(CompactionError::Unfit {
+                reason: format!(
+                    "the history needs more than {MAX_SUMMARY_PASSES} summary passes at a \
+                     {cap}-token summary input cap"
+                ),
+                usage: billed.clone(),
+            });
+        }
+        // The request ends with the instruction as its own user turn. Left in
+        // the system prompt only, the history's last turn is what the model
+        // answers: a pending user request gets acted on (a reply with no
+        // text, or one like "Sure!") instead of summarised, and a trailing
+        // assistant message is a prefill, which current models refuse with
+        // a 400. A checkpoint is a user turn too, merged into the task's.
+        let instruction = match &checkpoint {
+            Some(_) => format!("{SUMMARY_INSTRUCTION}{CHECKPOINT_INSTRUCTION}"),
+            None => SUMMARY_INSTRUCTION.to_string(),
+        };
+        let mut request = vec![task_msg.clone()];
+        if let Some(cp) = &checkpoint {
+            push_user_turn(&mut request, &format!("{CHECKPOINT_PREFIX}{cp}"));
+        }
+        let fixed = summary_request_tokens(&request, tokens_per_char) + tokens(instruction.len());
+        let room = cap.saturating_sub(fixed);
+        let first = next;
+        let mut taken = 0usize;
+        while next < groups.len() && tokens(taken + group_chars(groups[next])) <= room {
+            taken += group_chars(groups[next]);
+            next += 1;
+        }
+        if next == first {
+            // The next unit alone is larger than the room left: send it
+            // shortened, in this request only.
+            let room_chars = chars_for(room);
+            if room_chars < 4 * SUMMARY_TRUNCATION_MARKER.len() {
+                return Err(CompactionError::Unfit {
+                    reason: format!(
+                        "a {cap}-token summary input cap leaves no room for the conversation \
+                         beside the task and the summary so far"
+                    ),
+                    usage: billed.clone(),
+                });
+            }
+            let (a, b) = groups[next];
+            let unit_chars = group_chars(groups[next]).max(1);
+            for m in &messages[a..b] {
+                let share = (room_chars as f64 * message_chars(m) as f64 / unit_chars as f64)
+                    .floor() as usize;
+                push_merged(&mut request, truncate_for_summary(m, share));
+            }
+            next += 1;
+        } else {
+            let (a, _) = groups[first];
+            let (_, b) = groups[next - 1];
+            for m in &messages[a..b] {
+                push_merged(&mut request, m.clone());
+            }
+        }
+        push_user_turn(&mut request, &instruction);
+        let req = summary_request(model, request);
+
+        // The summariser is an LLM call: none once SIGTERM has arrived.
+        // Checked here, in the library, so every caller is covered — the
+        // agent loop (which also refuses earlier, closing its transcript as
+        // aborted), `rupu session compact` and the session worker's
+        // compaction turn.
+        let sent = if rupu_providers::credential_writes::terminating() {
+            Err(rupu_providers::ProviderError::Terminating)
+        } else {
+            provider.send(&req).await
+        };
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(e) if billed.is_empty() => return Err(e.into()),
+            Err(source) => {
+                return Err(CompactionError::PassFailed {
+                    pass,
+                    source,
+                    usage: billed.clone(),
+                })
+            }
+        };
+        billed.push(resp.usage.clone());
+
+        // Extract summary text from the response.
+        let text: String = resp
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // A refused, truncated or empty summary must never replace the
+        // history it was meant to condense: the caller treats this `Err` as
+        // a failed compaction and keeps the original messages. An empty
+        // reply is reported as an empty summary, the title that says what
+        // was lost.
+        let rejection = match crate::outcome::classify_response(&resp) {
+            Some(o) if o.severity() == Severity::Error && o.class != OutcomeClass::EmptyReply => {
+                Some(o.title)
+            }
+            _ if text.trim().is_empty() => Some("empty summary".to_string()),
+            _ => None,
+        };
+        if let Some(title) = rejection {
+            let reason = if pass > 1 {
+                format!("{title} (summary pass {pass})")
+            } else {
+                title
+            };
+            return Err(CompactionError::Rejected {
+                reason,
+                usage: billed.clone(),
+            });
+        }
+        checkpoint = Some(text);
+    }
+    let Some(summary) = checkpoint else {
+        return Ok(None);
+    };
+
     let rebuilt = rebuild_compacted(&task_text, &summary, recent);
+    // The summary is at most SUMMARY_MAX_TOKENS (a longer one is truncated,
+    // so rejected); the estimate never charges it more.
+    let summary_tokens = tokens(summary.len()).min(u64::from(SUMMARY_MAX_TOKENS));
+    let rebuilt_tokens = tokens(task_text.len() + recent_chars) + summary_tokens;
+    if rebuilt_tokens >= threshold {
+        return Err(CompactionError::Unfit {
+            reason: format!(
+                "the compacted history would take ~{rebuilt_tokens} tokens, not under the \
+                 {threshold}-token threshold"
+            ),
+            usage: billed.clone(),
+        });
+    }
 
     Ok(Some(CompactionOutcome {
         messages: rebuilt,
-        summarized_messages,
-        usage: summary_resp.usage.clone(),
+        summarized_messages: recent_start - middle_start,
+        usage: billed.clone(),
     }))
 }
 
@@ -605,16 +1086,27 @@ async fn compact_context(
         "(no backup path)".to_string()
     };
 
+    let budget = CompactionBudget::new(threshold, opts.recovery.compaction);
+    let mut billed = Vec::new();
     let proposed = tokio::select! {
         biased;
-        _ = wait_pause(&cancel) => return false,
-        result = compact_messages(messages, opts.provider.as_mut(), &opts.model,
-            threshold, last_input_tokens) => result,
+        _ = wait_pause(&cancel) => None,
+        // Boxed: the pass loop's state would otherwise sit inline in every
+        // agent-loop future (deep enough to overflow a 2 MiB test thread).
+        result = Box::pin(compact_messages_tracked(messages, opts.provider.as_mut(), &opts.model,
+            budget, last_input_tokens, &mut billed)) => Some(result),
+    };
+    // Every billed pass is recorded once, whatever became of the compaction
+    // (a pause drops the passes still to come, not the spend of those made).
+    for usage in &billed {
+        record_compaction_usage(opts, writer, usage);
+    }
+    let Some(proposed) = proposed else {
+        return false;
     };
     match proposed {
         Ok(Some(outcome)) => {
             let middle_len = outcome.summarized_messages;
-            record_compaction_usage(opts, writer, &outcome.usage);
             *messages = outcome.messages;
             let reattached = reattach_skills(messages, opts).await;
             let post = serde_json::to_value(&*messages).unwrap_or_else(|e| {
@@ -646,14 +1138,17 @@ async fn compact_context(
             true
         }
         Ok(None) => false,
-        Err(CompactionError::Rejected { reason, usage }) => {
-            // Billed like any other call even though its answer was thrown
-            // away: the spend must still reach the transcript and the hook.
-            record_compaction_usage(opts, writer, &usage);
+        // A rejected or unfit summary was billed like any other call (its
+        // usage was recorded above) even though its answer was thrown away.
+        Err(CompactionError::Rejected { reason, .. }) => {
             tracing::warn!(
                 reason = %reason,
                 "compaction summary rejected — skipping compaction"
             );
+            false
+        }
+        Err(e @ CompactionError::Unfit { .. }) => {
+            tracing::warn!(error = %e, "compaction skipped — keeping the history");
             false
         }
         Err(e) => {
@@ -5885,6 +6380,15 @@ mod compaction_tests {
         }
     }
 
+    /// A budget whose summariser requests are bounded by nothing: the
+    /// tests whose subject is not the summary input cap.
+    fn uncapped(threshold: u64) -> CompactionBudget {
+        CompactionBudget {
+            threshold,
+            summary_input_cap: u64::MAX,
+        }
+    }
+
     fn tool_result_msg() -> Message {
         Message {
             role: Role::User,
@@ -6095,17 +6599,18 @@ mod compaction_tests {
         let result = rebuild_compacted("do the task", "summary here", recent.clone());
         assert!(!result.is_empty());
         assert_eq!(result[0].role, Role::User, "first message must be user");
-        let first_text = match &result[0].content[0] {
-            ContentBlock::Text { text } => text.clone(),
-            _ => panic!("expected text block"),
-        };
+        let texts: Vec<&str> = result[0]
+            .content
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text { text } => text.as_str(),
+                _ => panic!("expected text blocks"),
+            })
+            .collect();
+        assert_eq!(texts[0], "do the task", "the task text is its own block");
         assert!(
-            first_text.contains("do the task"),
-            "task text must be in first message"
-        );
-        assert!(
-            first_text.contains("summary here"),
-            "summary must be in first message"
+            texts[1].starts_with(SUMMARY_MARKER) && texts[1].contains("summary here"),
+            "the summary is its own marked block: {texts:?}"
         );
         // Recent messages are preserved after the task/summary message.
         assert_eq!(result.len(), 1 + recent.len());
@@ -6320,17 +6825,19 @@ mod compaction_tests {
             input_tokens: 500,
             output_tokens: 10,
         }]);
-        let outcome = compact_messages(&msgs, &mut provider, "mock-1", 800, 900)
+        let outcome = compact_messages(&msgs, &mut provider, "mock-1", uncapped(800), 900)
             .await
             .expect("no provider error")
             .expect("should compact");
-        let ContentBlock::Text { text } = &outcome.messages[0].content[0] else {
-            panic!("expected a text block");
-        };
-        assert_eq!(
-            text,
-            &format!("{task}\n\n## Summary of prior work\nSUMMARY")
-        );
+        let texts: Vec<&str> = outcome.messages[0]
+            .content
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text { text } => text.as_str(),
+                _ => panic!("expected text blocks"),
+            })
+            .collect();
+        assert_eq!(texts, [task.as_str(), summary_block("SUMMARY").as_str()]);
     }
 
     #[tokio::test]
@@ -6361,22 +6868,23 @@ mod compaction_tests {
             &msgs,
             &mut provider,
             "mock-1",
-            800,
+            uncapped(800),
             900, // simulate near-threshold input tokens
         )
         .await;
 
         let outcome = result.expect("no provider error").expect("should compact");
         // The summariser call's own usage is surfaced for billing/ledger.
-        assert_eq!(outcome.usage.input_tokens, 500);
-        assert_eq!(outcome.usage.output_tokens, 10);
+        assert_eq!(outcome.usage.len(), 1, "one pass");
+        assert_eq!(outcome.usage[0].input_tokens, 500);
+        assert_eq!(outcome.usage[0].output_tokens, 10);
         assert_eq!(
             outcome.messages[0].role,
             Role::User,
             "first message must be user"
         );
-        // The combined task+summary message must contain the summary text.
-        let first_text = match &outcome.messages[0].content[0] {
+        // The first message carries the summary, in its own block.
+        let first_text = match &outcome.messages[0].content[1] {
             ContentBlock::Text { text } => text.clone(),
             _ => panic!("expected text block"),
         };
@@ -6410,7 +6918,7 @@ mod compaction_tests {
             stop: Stop::synthetic(reason, "mock"),
             usage: Usage::default(),
         }]);
-        compact_messages(&msgs, &mut provider, "mock-1", 800, 900).await
+        compact_messages(&msgs, &mut provider, "mock-1", uncapped(800), 900).await
     }
 
     fn summary_text(text: &str) -> Vec<ContentBlock> {
@@ -6587,13 +7095,13 @@ mod compaction_tests {
             &msgs,
             &mut AnswersTheLastTurn,
             "claude-sonnet-4-6",
-            6400,
+            uncapped(6400),
             300,
         )
         .await
         .expect("a summary, not a rejection")
         .expect("should compact");
-        let ContentBlock::Text { text } = &outcome.messages[0].content[0] else {
+        let ContentBlock::Text { text } = &outcome.messages[0].content[1] else {
             panic!("expected a text block");
         };
         assert!(
@@ -6618,7 +7126,7 @@ mod compaction_tests {
             &msgs,
             &mut AnswersTheLastTurn,
             "claude-sonnet-4-6",
-            6400,
+            uncapped(6400),
             300,
         )
         .await
@@ -6657,7 +7165,7 @@ mod compaction_tests {
             output_tokens: 10,
         }]);
 
-        let result = compact_messages(&msgs, &mut provider, "mock-1", 800, 900).await;
+        let result = compact_messages(&msgs, &mut provider, "mock-1", uncapped(800), 900).await;
         result.expect("no provider error").expect("should compact");
 
         let captured = provider.captured_requests();
@@ -6693,7 +7201,7 @@ mod compaction_tests {
             output_tokens: 8,
         }]);
 
-        compact_messages(&msgs, &mut provider, "mock-1", 800, 900)
+        compact_messages(&msgs, &mut provider, "mock-1", uncapped(800), 900)
             .await
             .expect("no provider error")
             .expect("should compact");
@@ -6737,7 +7245,7 @@ mod compaction_tests {
             output_tokens: 2,
         }]);
         // 80,000 billed tokens over 80,000 chars: one token per char.
-        let outcome = compact_messages(&msgs, &mut provider, "mock-1", 50_000, 80_000)
+        let outcome = compact_messages(&msgs, &mut provider, "mock-1", uncapped(50_000), 80_000)
             .await
             .expect("no provider error")
             .expect("compacts");
@@ -6754,19 +7262,36 @@ mod compaction_tests {
     /// degrades to keeping the minimum two messages — it still compacts.
     #[tokio::test]
     async fn a_task_larger_than_half_the_history_still_compacts() {
-        let msgs = sized_history(60_000, 4); // 80,000 chars
+        let msgs = sized_history(30_000, 4); // 50,000 chars
         let mut provider = MockProvider::new(vec![ScriptedTurn::AssistantText {
             text: "Summary.".into(),
             stop: StopReason::EndTurn,
             input_tokens: 10,
             output_tokens: 2,
         }]);
-        let outcome = compact_messages(&msgs, &mut provider, "mock-1", 50_000, 80_000)
+        let outcome = compact_messages(&msgs, &mut provider, "mock-1", uncapped(50_000), 50_000)
             .await
             .expect("no provider error")
             .expect("a large task must not turn compaction into a no-op");
         assert_eq!(outcome.summarized_messages, 2);
         assert_eq!(outcome.messages.len(), 3, "task+summary, then the last two");
+    }
+
+    /// A task that, with the two messages always kept, is already over the
+    /// threshold can never compact under it: refused before any summariser
+    /// call is billed, instead of installing a history that compacts again
+    /// on the next turn.
+    #[tokio::test]
+    async fn a_task_over_the_threshold_is_refused_before_any_call() {
+        let msgs = sized_history(60_000, 4); // 80,000 chars
+        let mut provider = CapturingMockProvider::new(vec![]);
+        let err = compact_messages(&msgs, &mut provider, "mock-1", uncapped(50_000), 80_000)
+            .await
+            .err()
+            .expect("the compacted history could not fit");
+        assert!(matches!(err, CompactionError::Unfit { .. }), "got: {err}");
+        assert!(err.billed_usage().is_empty());
+        assert!(provider.captured_requests().is_empty(), "nothing was sent");
     }
 
     #[tokio::test]
@@ -6778,12 +7303,446 @@ mod compaction_tests {
 
         let mut provider = MockProvider::new(vec![]);
 
-        let result = compact_messages(&msgs, &mut provider, "mock-1", 800_000, 100).await;
+        let result = compact_messages(&msgs, &mut provider, "mock-1", uncapped(800_000), 100).await;
 
         assert!(
             result.expect("no error").is_none(),
             "2-message history should return None"
         );
+    }
+
+    /// `n` scripted summaries, `summary 1` … `summary n`.
+    fn summaries(n: usize) -> Vec<ScriptedTurn> {
+        (1..=n)
+            .map(|i| ScriptedTurn::AssistantText {
+                text: format!("summary {i}"),
+                stop: StopReason::EndTurn,
+                input_tokens: 1_000 * i as u32,
+                output_tokens: 10,
+            })
+            .collect()
+    }
+
+    /// A request's estimated input tokens at one token per char — what the
+    /// tests below bill (their `last_input_tokens` is the history's chars).
+    fn request_tokens(req: &LlmRequest) -> u64 {
+        summary_request_tokens(&req.messages, 1.0)
+    }
+
+    fn history_tokens(msgs: &[Message]) -> u64 {
+        msgs.iter().map(message_chars).sum::<usize>() as u64
+    }
+
+    fn first_texts(m: &Message) -> Vec<String> {
+        m.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The regression: a 361K-token history, compaction triggered at 150K
+    /// with a 250K summary input cap. The summariser request used to carry
+    /// the task and the whole middle (~296K). Now every request stays under
+    /// the cap, the middle is summarised in passes, and the compacted
+    /// history lands under the threshold.
+    #[tokio::test]
+    async fn the_summary_input_is_capped_and_summarised_in_passes() {
+        let msgs = sized_history(1_000, 72); // 361,000 chars
+        let mut provider = CapturingMockProvider::new(summaries(8));
+        let budget = CompactionBudget {
+            threshold: 150_000,
+            summary_input_cap: 250_000,
+        };
+        let outcome = compact_messages(&msgs, &mut provider, "mock-1", budget, 361_000)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        let sent = provider.captured_requests();
+        assert!(sent.len() >= 2, "summarised in passes, got {}", sent.len());
+        for (i, req) in sent.iter().enumerate() {
+            assert!(
+                request_tokens(req) <= 250_000,
+                "pass {} carried ~{} tokens",
+                i + 1,
+                request_tokens(req)
+            );
+        }
+        assert_eq!(outcome.usage.len(), sent.len(), "every pass is billed");
+        assert!(history_tokens(&outcome.messages) < 150_000);
+        // The last pass carried the previous one's summary as its checkpoint,
+        // and its own summary is the one installed.
+        let checkpoint = first_texts(&sent[1].messages[0]).join("\n");
+        assert!(checkpoint.contains(&format!("{CHECKPOINT_PREFIX}summary 1")));
+        let first = first_texts(&outcome.messages[0]);
+        assert!(first[1].contains(&format!("summary {}", sent.len())));
+    }
+
+    /// A request the cap holds exactly is sent in one pass; one token less
+    /// and it takes two.
+    #[tokio::test]
+    async fn a_request_exactly_at_the_cap_is_sent_in_one_pass() {
+        // 51,000 chars. Probe what the single request carries.
+        let msgs = sized_history(1_000, 10);
+        let mut probe = CapturingMockProvider::new(summaries(1));
+        let uncapped_budget = uncapped(100_000);
+        compact_messages(&msgs, &mut probe, "mock-1", uncapped_budget, 51_000)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        let single = request_tokens(&probe.captured_requests()[0]);
+
+        let mut at_cap = CapturingMockProvider::new(summaries(1));
+        let budget = CompactionBudget {
+            threshold: 100_000,
+            summary_input_cap: single,
+        };
+        compact_messages(&msgs, &mut at_cap, "mock-1", budget, 51_000)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        assert_eq!(at_cap.captured_requests().len(), 1);
+
+        let mut under = CapturingMockProvider::new(summaries(2));
+        let budget = CompactionBudget {
+            threshold: 100_000,
+            summary_input_cap: single - 1,
+        };
+        compact_messages(&msgs, &mut under, "mock-1", budget, 51_000)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        let sent = under.captured_requests();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|r| request_tokens(r) < single));
+    }
+
+    /// After a context-overflow rejection the history is over the input
+    /// limit itself. The summariser request used to carry nearly all of it,
+    /// so it overflowed too and the run failed; with the cap at the
+    /// threshold every request fits the window, and the history compacts.
+    #[tokio::test]
+    async fn a_history_over_the_input_limit_compacts() {
+        let input_limit = 200_000;
+        let limits = rupu_providers::model_limits::ModelLimits::unknown()
+            .with_input(input_limit)
+            .with_percent(75);
+        let threshold = limits.compact_threshold().expect("a threshold");
+        let msgs = sized_history(1_000, 72); // 361,000 chars, over the limit
+        let mut provider = CapturingMockProvider::new(summaries(8));
+        let budget = CompactionBudget::new(threshold, CompactionCaps::default());
+        assert_eq!(budget.summary_input_cap, threshold);
+        let outcome = compact_messages(&msgs, &mut provider, "mock-1", budget, 361_000)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        let sent = provider.captured_requests();
+        assert!(sent.len() >= 2);
+        assert!(sent
+            .iter()
+            .all(|r| request_tokens(r) <= threshold && request_tokens(r) < input_limit as u64));
+        assert!(history_tokens(&outcome.messages) < threshold);
+    }
+
+    #[test]
+    fn the_budget_cap_is_the_lowest_of_the_threshold_and_the_caps() {
+        let caps = |max, tier| CompactionCaps {
+            summary_input_max_tokens: max,
+            price_tier_boundary: tier,
+        };
+        assert_eq!(
+            CompactionBudget::new(150_000, caps(None, None)).summary_input_cap,
+            150_000
+        );
+        assert_eq!(
+            CompactionBudget::new(150_000, caps(Some(100_000), None)).summary_input_cap,
+            100_000
+        );
+        assert_eq!(
+            CompactionBudget::new(150_000, caps(Some(300_000), Some(128_000))).summary_input_cap,
+            128_000
+        );
+        assert_eq!(
+            CompactionBudget::new(150_000, caps(Some(0), None)).summary_input_cap,
+            150_000,
+            "a zero cap is unset"
+        );
+    }
+
+    /// The summary is its own block in the first message: a second
+    /// compaction replaces it (its summary covers the first one, which it
+    /// was given) instead of stacking a new summary on the old one.
+    #[tokio::test]
+    async fn consecutive_compactions_keep_one_summary_in_the_first_message() {
+        let task = "t".repeat(1_000);
+        let mut msgs = sized_history(1_000, 20);
+        let mut provider = MockProvider::new(summaries(2));
+        let budget = uncapped(40_000);
+        let chars = history_tokens(&msgs) as u32;
+        let first = compact_messages(&msgs, &mut provider, "mock-1", budget, chars)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        msgs = first.messages;
+        assert_eq!(
+            first_texts(&msgs[0]),
+            [task.clone(), summary_block("summary 1")]
+        );
+        for i in 0..20 {
+            let role = if msgs.last().map(|m| m.role.clone()) == Some(Role::User) {
+                Role::Assistant
+            } else {
+                Role::User
+            };
+            msgs.push(text_msg(role, &format!("{i} {}", "y".repeat(5_000))));
+        }
+        let chars = history_tokens(&msgs) as u32;
+        let second = compact_messages(&msgs, &mut provider, "mock-1", budget, chars)
+            .await
+            .expect("no error")
+            .expect("compacts again");
+        assert_eq!(
+            first_texts(&second.messages[0]),
+            [task, summary_block("summary 2")],
+            "one summary, the latest"
+        );
+    }
+
+    /// A history compacted before the summary had its own block carries it
+    /// in the task block, after the old heading: only the task is kept.
+    #[tokio::test]
+    async fn a_legacy_summary_in_the_task_block_is_dropped() {
+        let mut msgs = sized_history(0, 20);
+        msgs[0] = text_msg(
+            Role::User,
+            "the task\n\n## Summary of prior work\nOLD SUMMARY",
+        );
+        let mut provider = CapturingMockProvider::new(summaries(1));
+        let chars = history_tokens(&msgs) as u32;
+        let outcome = compact_messages(&msgs, &mut provider, "mock-1", uncapped(40_000), chars)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        assert_eq!(
+            first_texts(&outcome.messages[0]),
+            ["the task".to_string(), summary_block("summary 1")]
+        );
+        // The old summary was given to the summariser, so the new one covers it.
+        let sent = provider.captured_requests();
+        assert!(first_texts(&sent[0].messages[0])[0].contains("OLD SUMMARY"));
+    }
+
+    /// With no task text the summary is the first block; the next
+    /// compaction still replaces it rather than keeping it as task text.
+    #[test]
+    fn a_summary_first_block_is_not_task_text() {
+        let rebuilt = rebuild_compacted("", "old", vec![]);
+        assert_eq!(first_texts(&rebuilt[0]), [summary_block("old")]);
+        assert_eq!(task_text_of(&rebuilt[0]), "");
+        let mut first = text_msg(Role::User, "<prior-work-summary> is how my notes start");
+        first.content.push(ContentBlock::Text {
+            text: summary_block("s"),
+        });
+        assert_eq!(
+            task_text_of(&first),
+            "<prior-work-summary> is how my notes start",
+            "an operator prompt that only starts like the marker is task text"
+        );
+    }
+
+    /// `n` tool round trips of `size` chars each, after a task.
+    fn tool_history(n: usize, size: usize) -> Vec<Message> {
+        let mut msgs = vec![text_msg(Role::User, "investigate")];
+        for i in 0..n {
+            msgs.push(tool_call(&format!("c{i}"), &"q".repeat(size / 2)));
+            msgs.push(tool_output(&format!("c{i}"), &"r".repeat(size / 2)));
+        }
+        msgs.push(text_msg(Role::Assistant, "done"));
+        msgs
+    }
+
+    /// Every tool call a request carries has its result right after it, and
+    /// every result its call right before it — whatever the pass.
+    fn assert_tool_pairs_whole(req: &LlmRequest) {
+        for (i, m) in req.messages.iter().enumerate() {
+            for b in &m.content {
+                if let ContentBlock::ToolUse { id, .. } = b {
+                    let next = req.messages.get(i + 1).expect("a result after a call");
+                    assert!(
+                        next.content.iter().any(|b| matches!(
+                            b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id
+                        )),
+                        "call {id} without its result"
+                    );
+                }
+                if let ContentBlock::ToolResult { tool_use_id, .. } = b {
+                    let prev = &req.messages[i.checked_sub(1).expect("a call before a result")];
+                    assert!(
+                        prev.content.iter().any(|b| matches!(
+                            b, ContentBlock::ToolUse { id, .. } if id == tool_use_id
+                        )),
+                        "result {tool_use_id} without its call"
+                    );
+                }
+            }
+        }
+        // Roles alternate, starting with the task's user turn and ending
+        // with the instruction's.
+        assert_eq!(req.messages[0].role, Role::User);
+        assert_eq!(req.messages.last().unwrap().role, Role::User);
+        for w in req.messages.windows(2) {
+            assert_ne!(w[0].role, w[1].role, "roles alternate");
+        }
+    }
+
+    #[tokio::test]
+    async fn passes_never_split_a_tool_call_from_its_result() {
+        let msgs = tool_history(30, 6_000);
+        let mut provider = CapturingMockProvider::new(summaries(8));
+        let budget = CompactionBudget {
+            threshold: 100_000,
+            summary_input_cap: 40_000,
+        };
+        let chars = history_tokens(&msgs) as u32;
+        compact_messages(&msgs, &mut provider, "mock-1", budget, chars)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        let sent = provider.captured_requests();
+        assert!(sent.len() >= 2, "passes: {}", sent.len());
+        for req in &sent {
+            assert!(request_tokens(req) <= 40_000);
+            assert_tool_pairs_whole(req);
+        }
+    }
+
+    /// A pass that fails after an earlier one was billed keeps the history
+    /// and hands back the billed pass's usage.
+    #[tokio::test]
+    async fn a_failed_middle_pass_keeps_the_history_and_reports_what_was_billed() {
+        let msgs = sized_history(1_000, 72);
+        let budget = CompactionBudget::new(150_000, CompactionCaps::default());
+
+        let mut turns = summaries(1);
+        turns.push(ScriptedTurn::ProviderError("overloaded".into()));
+        let mut provider = MockProvider::new(turns);
+        let err = compact_messages(&msgs, &mut provider, "mock-1", budget, 361_000)
+            .await
+            .err()
+            .expect("the second pass failed");
+        assert!(
+            matches!(err, CompactionError::PassFailed { pass: 2, .. }),
+            "got: {err}"
+        );
+        assert_eq!(err.billed_usage().len(), 1);
+        assert_eq!(err.billed_usage()[0].input_tokens, 1_000);
+
+        let mut turns = summaries(1);
+        turns.push(ScriptedTurn::Reply {
+            content: summary_text("I cannot help"),
+            stop: Stop::synthetic(StopReason::Refusal, "mock"),
+            usage: Usage {
+                input_tokens: 77,
+                ..Usage::default()
+            },
+        });
+        let mut provider = MockProvider::new(turns);
+        let err = compact_messages(&msgs, &mut provider, "mock-1", budget, 361_000)
+            .await
+            .err()
+            .expect("the second pass was refused");
+        assert!(err.to_string().contains("summary pass 2"), "got: {err}");
+        let billed: Vec<u32> = err.billed_usage().iter().map(|u| u.input_tokens).collect();
+        assert_eq!(billed, [1_000, 77], "both passes were billed");
+    }
+
+    /// The agent loop records every billed pass of a compaction that failed
+    /// part-way, one usage event each, and keeps the history.
+    #[tokio::test]
+    async fn compact_context_records_every_billed_pass_of_a_failed_compaction() {
+        let tmp_dir = tempfile::tempdir().expect("tmpdir");
+        let transcript_path = tmp_dir.path().join("run_passes.jsonl");
+        let mut turns = summaries(2);
+        turns.push(ScriptedTurn::ProviderError("overloaded".into()));
+        let mut opts = Run::new(compaction_test_opts(
+            MockProvider::new(turns),
+            tmp_dir.path(),
+            &transcript_path,
+        ));
+        // 1,000,000 × 75%; `[compaction]` caps the summary input at 100K.
+        opts.recovery.compaction.summary_input_max_tokens = Some(100_000);
+        let mut messages = sized_history(1_000, 140); // 701,000 chars
+        let before = serde_json::to_value(&messages).unwrap();
+        let mut writer = JsonlWriter::create(&transcript_path).expect("writer");
+        let compacted = compact_context(
+            &mut messages,
+            &mut opts,
+            "run_passes",
+            1,
+            &mut writer,
+            701_000,
+        )
+        .await;
+        writer.flush().expect("flush");
+        assert!(!compacted);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+        let billed: Vec<u32> = rupu_transcript::JsonlReader::iter(&transcript_path)
+            .expect("reader")
+            .filter_map(Result::ok)
+            .filter_map(|e| match e {
+                Event::Usage {
+                    input_tokens,
+                    purpose,
+                    ..
+                } if purpose.as_deref() == Some("compaction") => Some(input_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(billed, [1_000, 2_000], "one usage event per billed pass");
+    }
+
+    /// A single message larger than the room a request has is shortened in
+    /// that request only, marked; the history keeps it whole.
+    #[tokio::test]
+    async fn a_message_larger_than_the_cap_is_truncated_in_the_request_only() {
+        let mut msgs = sized_history(1_000, 12);
+        msgs[1] = text_msg(Role::Assistant, &"h".repeat(60_000));
+        let mut provider = CapturingMockProvider::new(summaries(8));
+        let budget = CompactionBudget {
+            threshold: 100_000,
+            summary_input_cap: 20_000,
+        };
+        let chars = history_tokens(&msgs) as u32;
+        let outcome = compact_messages(&msgs, &mut provider, "mock-1", budget, chars)
+            .await
+            .expect("no error")
+            .expect("compacts");
+        let sent = provider.captured_requests();
+        assert!(sent.iter().all(|r| request_tokens(r) <= 20_000));
+        let first_pass = serde_json::to_string(&sent[0].messages).unwrap();
+        assert!(first_pass.contains(SUMMARY_TRUNCATION_MARKER));
+        assert_eq!(message_chars(&msgs[1]), 60_000, "the history is not edited");
+        assert!(outcome.summarized_messages > 0);
+    }
+
+    /// A history that would need more passes than allowed is refused before
+    /// any call is billed.
+    #[tokio::test]
+    async fn a_history_needing_too_many_passes_is_refused_before_any_call() {
+        let msgs = sized_history(1_000, 72);
+        let mut provider = CapturingMockProvider::new(summaries(8));
+        let budget = CompactionBudget {
+            threshold: 150_000,
+            summary_input_cap: 20_000,
+        };
+        let err = compact_messages(&msgs, &mut provider, "mock-1", budget, 361_000)
+            .await
+            .err()
+            .expect("too many passes");
+        assert!(matches!(err, CompactionError::Unfit { .. }), "got: {err}");
+        assert!(provider.captured_requests().is_empty());
     }
 }
 

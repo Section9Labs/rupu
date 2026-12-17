@@ -133,5 +133,6 @@ pub fn recovery_opts(
             server_side_fallback: recovery.server_side_fallback,
             agent_overrides,
         })),
+        compaction: Default::default(),
     }
 }

@@ -159,6 +159,10 @@ pub trait HopBuilder: Send + Sync {
 pub struct RecoveryOpts {
     pub chain: Vec<FallbackEntry>,
     pub hop_builder: Option<Arc<dyn HopBuilder>>,
+    /// What bounds the run's compaction summariser requests besides the
+    /// compaction threshold (in-run compaction, proactive or after a
+    /// context-overflow rejection). Default: the threshold alone.
+    pub compaction: crate::runner::CompactionCaps,
 }
 
 /// Per-run recovery bookkeeping.
