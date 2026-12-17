@@ -267,6 +267,8 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         }
     }
@@ -364,6 +366,8 @@ mod tests {
             output_tokens: 50,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         };
         let sonnet = Event::Usage {
@@ -374,6 +378,8 @@ mod tests {
             output_tokens: 10,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         };
         let p = write_transcript(
@@ -417,6 +423,8 @@ mod tests {
             output_tokens: 1,
             cached_tokens: 0,
             cache_write_tokens: write,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         };
         let a = write_transcript(

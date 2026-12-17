@@ -69,6 +69,8 @@ fn write_usage_transcript(
             output_tokens,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         })
         .unwrap();
@@ -360,6 +362,8 @@ fn usage_json_report_carries_cache_write_tokens() {
             output_tokens: 5,
             cached_tokens: 0,
             cache_write_tokens: 30,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         })
         .unwrap();

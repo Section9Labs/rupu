@@ -212,6 +212,8 @@ fn write_mirrored_transcript(path: &Path, run_id: &str) {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         })
         .unwrap();

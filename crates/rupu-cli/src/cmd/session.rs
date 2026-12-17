@@ -7240,6 +7240,8 @@ fn compaction_usage_event(
         output_tokens: usage.output_tokens.saturating_add(usage.reasoning_tokens),
         cached_tokens: usage.cached_tokens,
         cache_write_tokens: usage.cache_write_tokens,
+        cache_write_long_tokens: usage.cache_write_long_tokens,
+        cache_write_unreported: usage.cache_write_unreported,
         purpose: Some(COMPACTION_PURPOSE.to_string()),
     }
 }
@@ -11090,6 +11092,8 @@ mod tests {
                         output_tokens: 20,
                         cached_tokens: 0,
                         cache_write_tokens: 0,
+                        cache_write_long_tokens: 0,
+                        cache_write_unreported: false,
                         purpose: None,
                     })
                     .unwrap(),
@@ -12148,6 +12152,8 @@ mod tests {
                 output_tokens: 7,
                 cached_tokens: 9,
                 cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
                 reasoning_tokens: 0,
             },))
         );
@@ -12183,6 +12189,8 @@ mod tests {
             output_tokens: 5,
             cached_tokens: 2,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         });
 
@@ -12668,6 +12676,8 @@ mod tests {
             output_tokens: 4,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         });
         state.push_transcript_event(&TranscriptEvent::AssistantMessage {
@@ -14051,6 +14061,8 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: purpose.map(str::to_string),
         }
     }
@@ -14495,6 +14507,8 @@ mod tests {
             output_tokens: 10,
             cached_tokens: 200,
             cache_write_tokens: 40,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             reasoning_tokens: 2,
         };
         match compaction_usage_event("anthropic", "claude-x", &usage) {

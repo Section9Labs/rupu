@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex};
 
 pub const LEDGER_VERSION: u32 = 1;
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LedgerKind {
@@ -49,6 +53,18 @@ pub struct LedgerRow {
     /// Absent on rows written before it existed (reads as `0`).
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// The share of `cache_write_tokens` written at the provider's long
+    /// cache lifetime (Anthropic 1 h, OpenAI 12 h). Omitted when `0`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_long_tokens: u64,
+    /// The provider gave no cache-write count for this call (distinct from
+    /// a reported `0`). Omitted when `false`, which is how older rows read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_write_unreported: bool,
+    /// The model the provider served when it differs from `model` (an
+    /// alias). Pricing stays on `model`; reports show both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
     /// A copy of a launched child's row in its root's ledger (W7, L5), for
     /// a budget over the whole launch tree. The child's own ledger holds the
     /// row that counts toward its run; a reader that sums runs skips these.
@@ -193,6 +209,9 @@ impl UsageLedger {
                 output_tokens: u.output_tokens,
                 cached_tokens: u.cached_tokens,
                 cache_write_tokens: u.cache_write_tokens,
+                cache_write_long_tokens: u.cache_write_long_tokens,
+                cache_write_unreported: u.cache_write_unreported,
+                served_model: u.served_model.clone(),
                 rollup: tag.rollup,
             });
         })
@@ -212,6 +231,9 @@ mod tests {
             output_tokens: 3,
             cached_tokens: 1,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
+            served_model: None,
         }
     }
 
@@ -275,10 +297,56 @@ mod tests {
     }
 
     #[test]
+    fn hook_records_long_writes_unreported_writes_and_the_served_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = UsageLedger::open(dir.path().join("usage.jsonl"));
+        let hook = led.hook(
+            LedgerTag::default(),
+            "run_S".into(),
+            None,
+            dir.path().join("run_S.jsonl"),
+            "a".into(),
+            None,
+        );
+        hook(&rupu_agent::UsageTurn {
+            model: "gpt-daybreak-blue-latest".into(),
+            cache_write_tokens: 30,
+            cache_write_long_tokens: 10,
+            served_model: Some("gpt-5.6-sol-2026-11-01".into()),
+            ..turn(100)
+        });
+        hook(&rupu_agent::UsageTurn {
+            cache_write_unreported: true,
+            ..turn(5)
+        });
+        let body = std::fs::read_to_string(led.path()).unwrap();
+        let rows: Vec<LedgerRow> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows[0].model, "gpt-daybreak-blue-latest");
+        assert_eq!(
+            rows[0].served_model.as_deref(),
+            Some("gpt-5.6-sol-2026-11-01")
+        );
+        assert_eq!(rows[0].cache_write_long_tokens, 10);
+        assert!(!rows[0].cache_write_unreported);
+        assert!(rows[1].cache_write_unreported);
+        assert_eq!(rows[1].served_model, None);
+        // Defaults stay off the wire.
+        let first: serde_json::Value = serde_json::from_str(body.lines().nth(1).unwrap()).unwrap();
+        assert!(first.get("served_model").is_none());
+        assert!(first.get("cache_write_long_tokens").is_none());
+    }
+
+    #[test]
     fn old_ledger_row_without_cache_write_tokens_reads_as_zero() {
         let old = r#"{"v":1,"id":"01X","at":"2026-09-29T00:00:00Z","kind":"turn","agent_run_id":"r","transcript":"/t/r.jsonl","agent":"a","provider":"p","model":"m","input_tokens":1,"output_tokens":2,"cached_tokens":0}"#;
         let row: LedgerRow = serde_json::from_str(old).unwrap();
         assert_eq!(row.cache_write_tokens, 0);
+        assert_eq!(row.cache_write_long_tokens, 0);
+        assert!(!row.cache_write_unreported);
+        assert_eq!(row.served_model, None);
     }
 
     #[test]
@@ -349,6 +417,9 @@ mod tests {
             output_tokens: 2,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
+            served_model: None,
             rollup: false,
         };
         let v = serde_json::to_value(&row).unwrap();

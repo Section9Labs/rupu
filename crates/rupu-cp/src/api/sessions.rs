@@ -2138,6 +2138,8 @@ pub(crate) mod tests {
                 output_tokens: 7,
                 cached_tokens: 0,
                 cache_write_tokens: 0,
+                cache_write_long_tokens: 0,
+                cache_write_unreported: false,
                 purpose: None,
             },
         ] {

@@ -451,6 +451,9 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
+            served_model: None,
             rollup: false,
         }
     }

@@ -1450,6 +1450,9 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
+            served_model: None,
             rollup: false,
         };
         serde_json::to_string(&row).unwrap() + "\n"
@@ -1474,6 +1477,8 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: purpose.map(str::to_string),
         })
     }
@@ -1929,6 +1934,8 @@ mod tests {
             output_tokens: 9,
             cached_tokens: 20,
             cache_write_tokens: 7,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         });
         append(&a, &text);

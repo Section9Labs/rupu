@@ -2136,6 +2136,8 @@ mod tests {
             output_tokens: 0,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         };
         let mut buf = Vec::new();

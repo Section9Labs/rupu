@@ -2826,6 +2826,8 @@ mod tests {
             output_tokens: output,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: purpose.map(str::to_string),
         }
     }
@@ -2871,6 +2873,8 @@ mod tests {
             output_tokens: 100_000,
             cached_tokens: 500_000,
             cache_write_tokens: 300_000,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             purpose: None,
         };
         assert!(tally.add(&pricing, "coder", &ev));
