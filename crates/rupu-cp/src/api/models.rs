@@ -136,6 +136,7 @@ mod tests {
                     input_tokens: Some(1000),
                     output_tokens: None,
                     source: "live".into(),
+                    priced: true,
                 }],
             }])
         }
@@ -226,6 +227,7 @@ mod tests {
                     input_tokens: None,
                     output_tokens: None,
                     source: "custom".into(),
+                    priced: true,
                 }],
             })
             .collect();

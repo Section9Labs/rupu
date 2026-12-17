@@ -21,7 +21,16 @@ const COLUMNS: Column<CatalogModel>[] = [
     sortValue: (m) => m.id,
     // The subject column truncates; the tooltip is how a long id stays readable.
     titleValue: (m) => m.id,
-    render: (m) => <span className="font-mono">{m.id}</span>,
+    render: (m) => (
+      <>
+        <span className="font-mono">{m.id}</span>
+        {m.priced === false && (
+          <span className="ml-2" title="No price for this model: its usage shows no cost">
+            <Badge tone="amber">unpriced</Badge>
+          </span>
+        )}
+      </>
+    ),
   },
   { key: 'input', header: 'Input limit', align: 'right', fit: true, sortable: true, sortValue: (m) => m.input_tokens, render: (m) => fmt(m.input_tokens) },
   { key: 'output', header: 'Output cap', align: 'right', fit: true, sortable: true, sortValue: (m) => m.output_tokens, render: (m) => fmt(m.output_tokens) },

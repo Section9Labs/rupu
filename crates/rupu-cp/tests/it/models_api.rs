@@ -31,6 +31,7 @@ impl ModelCatalog for Fake {
                 input_tokens: Some(1000),
                 output_tokens: None,
                 source: "live".into(),
+                priced: true,
             }],
         }])
     }

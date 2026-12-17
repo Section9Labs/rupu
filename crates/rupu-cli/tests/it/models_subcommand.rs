@@ -304,7 +304,7 @@ fn models_list_custom_row_has_no_fetched_at() {
     assert!(row["fetched_at"].is_null(), "{row}");
 }
 
-/// CSV is a stable contract: the header is exactly these six columns, in order.
+/// CSV is a stable contract: the header is exactly these seven columns, in order.
 #[test]
 fn models_list_csv_header_is_exactly_the_documented_columns() {
     let dir = tempfile::tempdir().unwrap();
@@ -318,7 +318,7 @@ fn models_list_csv_header_is_exactly_the_documented_columns() {
     let text = String::from_utf8(out).unwrap();
     assert_eq!(
         text.lines().next(),
-        Some("provider,model,source,context,output,fetched_at"),
+        Some("provider,model,source,context,output,fetched_at,priced"),
         "{text}"
     );
 }
