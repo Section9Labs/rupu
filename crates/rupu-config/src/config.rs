@@ -86,6 +86,8 @@ pub struct Config {
     pub messaging: crate::runtime_config::MessagingConfig,
     #[serde(default)]
     pub compaction: crate::compaction_config::CompactionConfig,
+    #[serde(default)]
+    pub session: crate::runtime_config::SessionConfig,
 }
 
 /// Terminal-output rendering preferences. Consumed by

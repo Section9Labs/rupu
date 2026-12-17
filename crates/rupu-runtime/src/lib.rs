@@ -61,6 +61,7 @@ pub use worker::{WorkerCapabilities, WorkerKind, WorkerRecord};
 pub mod session_cancel;
 pub mod session_pending_cancel;
 pub mod session_persistence;
+pub mod session_worker_lease;
 pub mod session_commands;
 pub mod session_orchestration;
 pub mod session_readiness;

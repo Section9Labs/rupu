@@ -52,9 +52,56 @@ pub struct MessagingConfig {
     pub log_max_mb: Option<u64>,
 }
 
+/// `[session]` section of `config.toml` — the warm worker behind a
+/// session's turns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Seconds a session worker may sit idle (no queued or running turn)
+    /// before it hibernates: it exits and the next send starts a fresh one.
+    /// The session stays `idle`, keeps its queue and stays in its message
+    /// space. `0` ⇒ never. Unset ⇒ [`SessionConfig::DEFAULT_WORKER_IDLE_TIMEOUT_SECS`].
+    /// Sessions in `ask` permission mode never hibernate on their own.
+    pub worker_idle_timeout_secs: Option<u64>,
+}
+
+impl SessionConfig {
+    /// The default `[session].worker_idle_timeout_secs`: 30 minutes.
+    pub const DEFAULT_WORKER_IDLE_TIMEOUT_SECS: u64 = 1800;
+
+    /// How long a worker may idle before it hibernates; `None` ⇒ never.
+    pub fn worker_idle_timeout(&self) -> Option<std::time::Duration> {
+        match self
+            .worker_idle_timeout_secs
+            .unwrap_or(Self::DEFAULT_WORKER_IDLE_TIMEOUT_SECS)
+        {
+            0 => None,
+            secs => Some(std::time::Duration::from_secs(secs)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Config;
+
+    #[test]
+    fn session_section_parses_with_a_thirty_minute_default() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.session.worker_idle_timeout_secs, None);
+        assert_eq!(
+            cfg.session.worker_idle_timeout(),
+            Some(std::time::Duration::from_secs(1800))
+        );
+        let cfg: Config = toml::from_str("[session]\nworker_idle_timeout_secs = 60\n").unwrap();
+        assert_eq!(
+            cfg.session.worker_idle_timeout(),
+            Some(std::time::Duration::from_secs(60))
+        );
+        let cfg: Config = toml::from_str("[session]\nworker_idle_timeout_secs = 0\n").unwrap();
+        assert_eq!(cfg.session.worker_idle_timeout(), None);
+        assert!(toml::from_str::<Config>("[session]\nbogus = 1\n").is_err());
+    }
 
     #[test]
     fn messaging_section_parses() {

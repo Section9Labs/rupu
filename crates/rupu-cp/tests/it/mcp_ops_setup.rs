@@ -193,6 +193,7 @@ async fn setup_tools_are_listed_with_their_required_arguments() {
     let s = spawn_setup(true, true).await;
     let table: &[(&str, &[&str])] = &[
         ("sessions.stop", &["id"]),
+        ("sessions.hibernate", &["id"]),
         ("sessions.compact", &["id"]),
         ("skills.install", &["source"]),
         ("skills.update", &[]),
@@ -214,6 +215,8 @@ async fn setup_tools_are_listed_with_their_required_arguments() {
             .clone()
     };
     assert_eq!(hint("sessions.stop", "destructiveHint"), json!(true));
+    assert_eq!(hint("sessions.hibernate", "destructiveHint"), json!(false));
+    assert_eq!(hint("sessions.hibernate", "idempotentHint"), json!(true));
     assert_eq!(hint("skills.install", "destructiveHint"), json!(true));
     assert_eq!(hint("skills.install", "openWorldHint"), json!(true));
     assert_eq!(hint("skills.update", "openWorldHint"), json!(true));
@@ -289,12 +292,15 @@ async fn setup_writes_record_through_mcp() {
     )
     .await;
     assert_ne!(r["isError"], json!(true), "{r}");
+    let r = call_tool(s.addr, "sessions.hibernate", json!({"id": LIVE})).await;
+    assert_ne!(r["isError"], json!(true), "{r}");
     let calls = s.mutator.0.lock().unwrap().clone();
     assert_eq!(calls[0], format!("stop {LIVE}"));
     assert!(
         calls[1].starts_with(&format!("compact {LIVE} Some(4096) ")),
         "{calls:?}"
     );
+    assert_eq!(calls[2], format!("hibernate {LIVE}"));
 }
 
 #[tokio::test]

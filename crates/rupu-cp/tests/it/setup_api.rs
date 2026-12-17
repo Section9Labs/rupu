@@ -1,4 +1,4 @@
-//! Plan 3a Package C over plain HTTP: `POST /api/sessions/:id/{stop,compact}`,
+//! Plan 3a Package C over plain HTTP: `POST /api/sessions/:id/{stop,hibernate,compact}`,
 //! `POST /api/skills/{install,update,validate}`, `GET /api/fleet`, `POST
 //! /api/fleet/install`, `POST /api/projects/init` and `GET
 //! /api/engagement-profiles[/:id]` — the happy paths, each error status,
@@ -49,6 +49,34 @@ async fn stop_stops_a_live_session_and_refuses_the_rest() {
     assert_eq!(st, 501, "{v}");
     assert!(v["error"].as_str().unwrap().contains("local-only"), "{v}");
     // Nothing but the first stop reached the port.
+    assert_eq!(s.mutator.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn hibernate_reaches_the_port_for_a_live_session_and_refuses_the_rest() {
+    let s = spawn_setup(true, true).await;
+    let (st, v) = post(&s, &format!("/api/sessions/{LIVE}/hibernate"), json!({})).await;
+    assert_eq!((st, v), (200, json!({"ok": true, "id": LIVE})));
+    assert_eq!(*s.mutator.0.lock().unwrap(), vec![format!("hibernate {LIVE}")]);
+
+    let missing = "ses_01J9ZQ3K4M5N6P7Q8R9S0T1NON";
+    assert_eq!(
+        post(&s, &format!("/api/sessions/{missing}/hibernate"), json!({}))
+            .await
+            .0,
+        404
+    );
+    let (st, v) = post(&s, &format!("/api/sessions/{SHELVED}/hibernate"), json!({})).await;
+    assert_eq!(st, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("archived"), "{v}");
+    let (st, v) = post(
+        &s,
+        &format!("/api/sessions/{LIVE}/hibernate?host=peer"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 501, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("local-only"), "{v}");
     assert_eq!(s.mutator.0.lock().unwrap().len(), 1);
 }
 
@@ -150,6 +178,7 @@ async fn a_live_compaction_refuses_every_session_write_and_shows_in_the_detail()
             json!({"prompt": "hi"}),
         ),
         (format!("/api/sessions/{LIVE}/stop"), json!({})),
+        (format!("/api/sessions/{LIVE}/hibernate"), json!({})),
         (format!("/api/sessions/{LIVE}/archive"), json!({})),
         (format!("/api/sessions/{LIVE}/compact"), json!({})),
     ] {

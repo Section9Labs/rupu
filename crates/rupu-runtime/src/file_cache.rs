@@ -46,6 +46,16 @@ impl FileStamp {
         }
     }
 
+    /// Whether the file has been unchanged for at least `settle` as of `now`.
+    /// A stamp that is not settled may not show a write landing in the same
+    /// timestamp tick (see the module docs), so a caller comparing stamps
+    /// should re-read rather than trust an unsettled match.
+    pub fn settled(&self, now: SystemTime, settle: Duration) -> bool {
+        self.changed_at()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age >= settle)
+    }
+
     /// When the file last changed: its `ctime` on unix, else its `mtime`.
     fn changed_at(&self) -> Option<SystemTime> {
         match self.ctime {

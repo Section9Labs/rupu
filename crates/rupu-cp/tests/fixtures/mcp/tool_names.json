@@ -192,6 +192,7 @@
   "sessions.compact",
   "sessions.delete",
   "sessions.get",
+  "sessions.hibernate",
   "sessions.list",
   "sessions.restore",
   "sessions.send",

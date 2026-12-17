@@ -1,4 +1,4 @@
-//! Port: archive / restore / delete / stop / compact sessions. rupu-cp
+//! Port: archive / restore / delete / stop / hibernate / compact sessions. rupu-cp
 //! defines it; rupu-cli's `cp serve` provides the subprocess adapter that
 //! shells `rupu session archive|restore|delete|stop <id>` and starts a
 //! detached `rupu session compact <id>`. `None` → the endpoints return 501.
@@ -12,6 +12,9 @@ pub enum SessionAction {
     Delete,
     /// `rupu session stop`: end the session's worker and its running turn.
     Stop,
+    /// `rupu session hibernate`: release an idle session's worker, cancelling
+    /// nothing.
+    Hibernate,
 }
 
 impl SessionAction {
@@ -21,6 +24,7 @@ impl SessionAction {
             SessionAction::Restore => "restore",
             SessionAction::Delete => "delete",
             SessionAction::Stop => "stop",
+            SessionAction::Hibernate => "hibernate",
         }
     }
 }
