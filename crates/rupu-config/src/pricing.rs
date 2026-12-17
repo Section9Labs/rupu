@@ -23,8 +23,19 @@ use crate::{LongContextTier, ModelPricing, PricingConfig};
 /// this (cached included) bills whole at the model's long tier.
 pub const OPENAI_LONG_CONTEXT_ABOVE: u64 = 272_000;
 
+/// Claude Haiku 5.5's long-context boundary: a request whose prompt
+/// (uncached input + cache reads + cache writes) is over this bills whole
+/// at the long tier.
+pub const ANTHROPIC_HAIKU_LONG_CONTEXT_ABOVE: u64 = 100_000;
+
+/// Gemini 3.1 Pro's long-context boundary ("prompts > 200k"). Google does
+/// not say whether 200k means 200,000 or 204,800, nor whether cached
+/// tokens count; rupu takes 200,000 with cached tokens counted, like the
+/// other vendors.
+pub const GEMINI_PRO_LONG_CONTEXT_ABOVE: u64 = 200_000;
+
 /// Built-in USD-per-million-tokens defaults for the major models.
-/// Last reviewed: 2026-09-29, all three sections, against
+/// Last reviewed: 2026-12-17, all three sections, against
 /// <https://developers.openai.com/api/docs/pricing>,
 /// <https://platform.claude.com/docs/en/about-claude/pricing>, and
 /// <https://ai.google.dev/gemini-api/docs/pricing>. Pricing drifts over
@@ -40,23 +51,25 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     // First-party API rates from
     // https://platform.claude.com/docs/en/about-claude/pricing.
     // `cached_input_per_mtok` is the cache-READ (hit) rate.
-    // Cache writes bill at 1.25x input (5-minute TTL — rupu's only TTL);
-    // `input_tokens` is normalized to include reads and writes (see
+    // Cache writes bill at 1.25x input for the 5-minute TTL and 2x input
+    // for the 1-hour TTL (`cache_write_long_per_mtok`, read from the
+    // reply's `cache_creation.ephemeral_1h_input_tokens`); `input_tokens`
+    // is normalized to include reads and writes (see
     // `rupu_providers::anthropic::AnthropicWireUsage`). Long context is
-    // included at standard rates on 4.6+ models, so no surcharge to
-    // model. Batch discounts and the 1.1x `inference_geo: "us"` uplift
-    // are not modeled.
-    // Fable 5.1 / Mythos 5.1 cache hits bill at 0.025x input, Opus 5.5 at
-    // 0.05x (all other models: 0.1x).
+    // included at standard rates on 4.6+ models, except Haiku 5.5 (its
+    // `long_context` tier below). Batch discounts, Fast mode and the 1.1x
+    // `inference_geo: "us"` uplift are not modeled.
+    // Cache hits bill at 0.025x input on Fable/Mythos 5.2 and 5.1, 0.05x on
+    // Opus 5.5 and Sonnet 5.5, and 0.1x on every other model.
     (
         "anthropic",
         "claude-opus-5-5",
         ModelPricing {
             input_per_mtok: 4.0,
             output_per_mtok: 20.0,
-            cached_input_per_mtok: Some(0.20),
+            cached_input_per_mtok: Some(0.2),
             cache_write_per_mtok: Some(5.0),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(8.0),
             long_context: None,
         },
     ),
@@ -66,9 +79,34 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 2.0,
             output_per_mtok: 10.0,
-            cached_input_per_mtok: Some(0.20),
+            cached_input_per_mtok: Some(0.1),
             cache_write_per_mtok: Some(2.5),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(4.0),
+            long_context: None,
+        },
+    ),
+    (
+        "anthropic",
+        "claude-fable-5-2",
+        ModelPricing {
+            input_per_mtok: 8.0,
+            output_per_mtok: 40.0,
+            cached_input_per_mtok: Some(0.2),
+            cache_write_per_mtok: Some(10.0),
+            cache_write_long_per_mtok: Some(16.0),
+            long_context: None,
+        },
+    ),
+    // Limited availability (Cyber Verification Program).
+    (
+        "anthropic",
+        "claude-mythos-5-2",
+        ModelPricing {
+            input_per_mtok: 8.0,
+            output_per_mtok: 40.0,
+            cached_input_per_mtok: Some(0.2),
+            cache_write_per_mtok: Some(10.0),
+            cache_write_long_per_mtok: Some(16.0),
             long_context: None,
         },
     ),
@@ -80,7 +118,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(0.25),
             cache_write_per_mtok: Some(12.5),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(20.0),
             long_context: None,
         },
     ),
@@ -92,7 +130,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(0.25),
             cache_write_per_mtok: Some(12.5),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(20.0),
             long_context: None,
         },
     ),
@@ -104,7 +142,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(1.0),
             cache_write_per_mtok: Some(12.5),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(20.0),
             long_context: None,
         },
     ),
@@ -116,7 +154,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             output_per_mtok: 50.0,
             cached_input_per_mtok: Some(1.0),
             cache_write_per_mtok: Some(12.5),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(20.0),
             long_context: None,
         },
     ),
@@ -126,9 +164,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 5.0,
             output_per_mtok: 25.0,
-            cached_input_per_mtok: Some(0.50),
+            cached_input_per_mtok: Some(0.5),
             cache_write_per_mtok: Some(6.25),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(10.0),
             long_context: None,
         },
     ),
@@ -138,9 +176,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 5.0,
             output_per_mtok: 25.0,
-            cached_input_per_mtok: Some(0.50),
+            cached_input_per_mtok: Some(0.5),
             cache_write_per_mtok: Some(6.25),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(10.0),
             long_context: None,
         },
     ),
@@ -150,9 +188,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 5.0,
             output_per_mtok: 25.0,
-            cached_input_per_mtok: Some(0.50),
+            cached_input_per_mtok: Some(0.5),
             cache_write_per_mtok: Some(6.25),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(10.0),
             long_context: None,
         },
     ),
@@ -162,34 +200,37 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 5.0,
             output_per_mtok: 25.0,
-            cached_input_per_mtok: Some(0.50),
+            cached_input_per_mtok: Some(0.5),
             cache_write_per_mtok: Some(6.25),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(10.0),
             long_context: None,
         },
     ),
+    // Deprecated 2026-11-23; retires 2027-01-22.
     (
         "anthropic",
         "claude-opus-4-5",
         ModelPricing {
             input_per_mtok: 5.0,
             output_per_mtok: 25.0,
-            cached_input_per_mtok: Some(0.50),
+            cached_input_per_mtok: Some(0.5),
             cache_write_per_mtok: Some(6.25),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(10.0),
             long_context: None,
         },
     ),
-    // Retired on the first-party API; still priced for historical runs.
+    // Retired on the first-party API (Opus 4.1 on 2026-08-05, Opus 4 on
+    // 2026-06-15); the pricing page still lists their rates, kept for
+    // historical runs.
     (
         "anthropic",
         "claude-opus-4-1",
         ModelPricing {
             input_per_mtok: 15.0,
             output_per_mtok: 75.0,
-            cached_input_per_mtok: Some(1.50),
+            cached_input_per_mtok: Some(1.5),
             cache_write_per_mtok: Some(18.75),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(30.0),
             long_context: None,
         },
     ),
@@ -199,9 +240,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 15.0,
             output_per_mtok: 75.0,
-            cached_input_per_mtok: Some(1.50),
+            cached_input_per_mtok: Some(1.5),
             cache_write_per_mtok: Some(18.75),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(30.0),
             long_context: None,
         },
     ),
@@ -211,9 +252,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 2.0,
             output_per_mtok: 10.0,
-            cached_input_per_mtok: Some(0.20),
+            cached_input_per_mtok: Some(0.2),
             cache_write_per_mtok: Some(2.5),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(4.0),
             long_context: None,
         },
     ),
@@ -223,21 +264,23 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
-            cached_input_per_mtok: Some(0.30),
+            cached_input_per_mtok: Some(0.3),
             cache_write_per_mtok: Some(3.75),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(6.0),
             long_context: None,
         },
     ),
+    // Retired on the first-party API (Sonnet 4.5 on 2026-11-30, Sonnet 4 on
+    // 2026-06-15); rates still listed, kept for historical runs.
     (
         "anthropic",
         "claude-sonnet-4-5",
         ModelPricing {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
-            cached_input_per_mtok: Some(0.30),
+            cached_input_per_mtok: Some(0.3),
             cache_write_per_mtok: Some(3.75),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(6.0),
             long_context: None,
         },
     ),
@@ -247,10 +290,32 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
-            cached_input_per_mtok: Some(0.30),
+            cached_input_per_mtok: Some(0.3),
             cache_write_per_mtok: Some(3.75),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(6.0),
             long_context: None,
+        },
+    ),
+    // Haiku 5.5 is the one tiered Claude model: a request whose prompt
+    // (uncached input + cache reads + cache writes) is over 100,000 tokens
+    // bills every category, output included, at the long rates.
+    (
+        "anthropic",
+        "claude-haiku-5-5",
+        ModelPricing {
+            input_per_mtok: 0.1,
+            output_per_mtok: 0.5,
+            cached_input_per_mtok: Some(0.01),
+            cache_write_per_mtok: Some(0.125),
+            cache_write_long_per_mtok: Some(0.2),
+            long_context: Some(LongContextTier {
+                above_input_tokens: ANTHROPIC_HAIKU_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 0.5,
+                output_per_mtok: 2.5,
+                cached_input_per_mtok: Some(0.05),
+                cache_write_per_mtok: Some(0.625),
+                cache_write_long_per_mtok: Some(1.0),
+            }),
         },
     ),
     (
@@ -259,23 +324,25 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 1.0,
             output_per_mtok: 5.0,
-            cached_input_per_mtok: Some(0.10),
+            cached_input_per_mtok: Some(0.1),
             cache_write_per_mtok: Some(1.25),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(2.0),
             long_context: None,
         },
     ),
+    // Retired 2026-02-19 and gone from the pricing page; its last
+    // published rate is kept for historical runs.
     // Haiku 3.5 keeps the older `claude-3-5-haiku-<YYYYMMDD>` id shape;
     // the compact date strips off before lookup.
     (
         "anthropic",
         "claude-3-5-haiku",
         ModelPricing {
-            input_per_mtok: 0.80,
+            input_per_mtok: 0.8,
             output_per_mtok: 4.0,
             cached_input_per_mtok: Some(0.08),
             cache_write_per_mtok: Some(1.0),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(1.6),
             long_context: None,
         },
     ),
@@ -293,9 +360,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 15.0,
             output_per_mtok: 75.0,
-            cached_input_per_mtok: Some(1.50),
+            cached_input_per_mtok: Some(1.5),
             cache_write_per_mtok: Some(18.75),
-            cache_write_long_per_mtok: None,
+            cache_write_long_per_mtok: Some(30.0),
             long_context: None,
         },
     ),
@@ -313,6 +380,101 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     // discounts and the Fast-mode uplift are not modeled.
     (
         "openai-codex",
+        "gpt-6.3-astra",
+        ModelPricing {
+            input_per_mtok: 8.0,
+            output_per_mtok: 40.0,
+            cached_input_per_mtok: Some(0.4),
+            cache_write_per_mtok: Some(10.0),
+            cache_write_long_per_mtok: Some(20.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 16.0,
+                output_per_mtok: 60.0,
+                cached_input_per_mtok: Some(0.8),
+                cache_write_per_mtok: Some(20.0),
+                cache_write_long_per_mtok: Some(40.0),
+            }),
+        },
+    ),
+    (
+        "openai-codex",
+        "gpt-6.2-astra",
+        ModelPricing {
+            input_per_mtok: 8.0,
+            output_per_mtok: 40.0,
+            cached_input_per_mtok: Some(0.4),
+            cache_write_per_mtok: Some(10.0),
+            cache_write_long_per_mtok: Some(20.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 16.0,
+                output_per_mtok: 60.0,
+                cached_input_per_mtok: Some(0.8),
+                cache_write_per_mtok: Some(20.0),
+                cache_write_long_per_mtok: Some(40.0),
+            }),
+        },
+    ),
+    (
+        "openai-codex",
+        "gpt-6.2-sol",
+        ModelPricing {
+            input_per_mtok: 2.0,
+            output_per_mtok: 10.0,
+            cached_input_per_mtok: Some(0.1),
+            cache_write_per_mtok: Some(2.5),
+            cache_write_long_per_mtok: Some(5.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 4.0,
+                output_per_mtok: 15.0,
+                cached_input_per_mtok: Some(0.2),
+                cache_write_per_mtok: Some(5.0),
+                cache_write_long_per_mtok: Some(10.0),
+            }),
+        },
+    ),
+    (
+        "openai-codex",
+        "gpt-6.1-sol",
+        ModelPricing {
+            input_per_mtok: 2.0,
+            output_per_mtok: 10.0,
+            cached_input_per_mtok: Some(0.1),
+            cache_write_per_mtok: Some(2.5),
+            cache_write_long_per_mtok: Some(5.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 4.0,
+                output_per_mtok: 15.0,
+                cached_input_per_mtok: Some(0.2),
+                cache_write_per_mtok: Some(5.0),
+                cache_write_long_per_mtok: Some(10.0),
+            }),
+        },
+    ),
+    (
+        "openai-codex",
+        "gpt-6.1-terra",
+        ModelPricing {
+            input_per_mtok: 1.0,
+            output_per_mtok: 5.0,
+            cached_input_per_mtok: Some(0.05),
+            cache_write_per_mtok: Some(1.25),
+            cache_write_long_per_mtok: Some(2.5),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 2.0,
+                output_per_mtok: 7.5,
+                cached_input_per_mtok: Some(0.1),
+                cache_write_per_mtok: Some(2.5),
+                cache_write_long_per_mtok: Some(5.0),
+            }),
+        },
+    ),
+    (
+        "openai-codex",
         "gpt-6-astra",
         ModelPricing {
             input_per_mtok: 10.0,
@@ -327,6 +489,44 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
                 cached_input_per_mtok: Some(2.0),
                 cache_write_per_mtok: Some(25.0),
                 cache_write_long_per_mtok: Some(50.0),
+            }),
+        },
+    ),
+    (
+        "openai-codex",
+        "gpt-6-sol",
+        ModelPricing {
+            input_per_mtok: 2.0,
+            output_per_mtok: 10.0,
+            cached_input_per_mtok: Some(0.2),
+            cache_write_per_mtok: Some(2.5),
+            cache_write_long_per_mtok: Some(5.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 4.0,
+                output_per_mtok: 15.0,
+                cached_input_per_mtok: Some(0.4),
+                cache_write_per_mtok: Some(5.0),
+                cache_write_long_per_mtok: Some(10.0),
+            }),
+        },
+    ),
+    (
+        "openai-codex",
+        "gpt-6-luna",
+        ModelPricing {
+            input_per_mtok: 0.1,
+            output_per_mtok: 0.5,
+            cached_input_per_mtok: Some(0.01),
+            cache_write_per_mtok: Some(0.125),
+            cache_write_long_per_mtok: Some(0.25),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 0.2,
+                output_per_mtok: 0.75,
+                cached_input_per_mtok: Some(0.02),
+                cache_write_per_mtok: Some(0.25),
+                cache_write_long_per_mtok: Some(0.5),
             }),
         },
     ),
@@ -389,6 +589,26 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     ),
     // Daybreak cyber model: its max input is 272,000 tokens, so its
     // long-context tier is unreachable and is not modeled.
+    // Daybreak Red, with model approval.
+    (
+        "openai-codex",
+        "gpt-6-cyber",
+        ModelPricing {
+            input_per_mtok: 20.0,
+            output_per_mtok: 100.0,
+            cached_input_per_mtok: Some(2.0),
+            cache_write_per_mtok: Some(25.0),
+            cache_write_long_per_mtok: Some(50.0),
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 40.0,
+                output_per_mtok: 150.0,
+                cached_input_per_mtok: Some(4.0),
+                cache_write_per_mtok: Some(50.0),
+                cache_write_long_per_mtok: Some(100.0),
+            }),
+        },
+    ),
     (
         "openai-codex",
         "gpt-5.6-cyber",
@@ -401,7 +621,22 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
-    // Daybreak aliases: `blue` currently points at gpt-5.6-sol and `red` at
+    // Deprecated; retires 2027-02-01 (existing access only). No cache-write
+    // or long-context rate is published.
+    (
+        "openai-codex",
+        "gpt-5.5-cyber-preview",
+        ModelPricing {
+            input_per_mtok: 12.5,
+            output_per_mtok: 75.0,
+            cached_input_per_mtok: Some(1.25),
+            cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
+        },
+    ),
+    // Daybreak aliases (deprecated, no shutdown date): `blue` currently
+    // points at gpt-5.6-sol and `red` at
     // gpt-5.6-cyber. OpenAI re-points these as new Daybreak models ship, so
     // re-check them whenever the table is reviewed.
     (
@@ -441,10 +676,17 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 5.0,
             output_per_mtok: 30.0,
-            cached_input_per_mtok: Some(0.50),
+            cached_input_per_mtok: Some(0.5),
             cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
-            long_context: None,
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 10.0,
+                output_per_mtok: 45.0,
+                cached_input_per_mtok: Some(1.0),
+                cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+            }),
         },
     ),
     // Pro-tier models publish no cached-input rate; `None` bills cache hits
@@ -458,21 +700,38 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
-            long_context: None,
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 60.0,
+                output_per_mtok: 270.0,
+                cached_input_per_mtok: None,
+                cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+            }),
         },
     ),
     (
         "openai-codex",
         "gpt-5.4",
         ModelPricing {
-            input_per_mtok: 2.50,
+            input_per_mtok: 2.5,
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.25),
             cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
-            long_context: None,
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 5.0,
+                output_per_mtok: 22.5,
+                cached_input_per_mtok: Some(0.5),
+                cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+            }),
         },
     ),
+    // gpt-5.4-mini/-nano, gpt-5.3-codex and chat-latest take at most 272,000
+    // input tokens, so their long tier is unreachable; gpt-5.2/-pro and gpt-5.1
+    // publish none.
     (
         "openai-codex",
         "gpt-5.4-mini",
@@ -485,6 +744,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // Deprecated; shuts down 2027-04-01.
     (
         "openai-codex",
         "gpt-5.4-nano",
@@ -506,9 +766,17 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             cached_input_per_mtok: None,
             cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
-            long_context: None,
+            long_context: Some(LongContextTier {
+                above_input_tokens: OPENAI_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 60.0,
+                output_per_mtok: 270.0,
+                cached_input_per_mtok: None,
+                cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+            }),
         },
     ),
+    // Deprecated; shuts down 2027-04-01.
     (
         "openai-codex",
         "gpt-5.3-codex",
@@ -545,6 +813,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // Deprecated; shuts down 2027-04-01.
     (
         "openai-codex",
         "gpt-5.1",
@@ -557,6 +826,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // Shut down 2026-12-11 (gpt-5, -mini, -nano, -pro); last published
+    // rates kept for historical runs.
     (
         "openai-codex",
         "gpt-5",
@@ -618,6 +889,20 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // Search-specialized model.
+    (
+        "openai-codex",
+        "gpt-5-search-api",
+        ModelPricing {
+            input_per_mtok: 1.25,
+            output_per_mtok: 10.0,
+            cached_input_per_mtok: Some(0.125),
+            cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
+        },
+    ),
+    // Deprecated; gpt-4.1, -mini, gpt-4o and -mini shut down 2027-01-14.
     (
         "openai-codex",
         "gpt-4.1",
@@ -642,6 +927,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // Shut down 2026-10-23.
     (
         "openai-codex",
         "gpt-4.1-nano",
@@ -670,6 +956,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     // `lookup` tries the exact model string before date-stripping, so this
     // entry wins for that snapshot and every other dated gpt-4o falls back
     // to the `gpt-4o` row above.
+    // Shut down 2026-10-23.
     (
         "openai-codex",
         "gpt-4o-2024-05-13",
@@ -694,6 +981,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // o-series: o1, o1-pro, o3-mini and o4-mini shut down 2026-10-23, o3 and
+    // o3-pro 2026-12-11; last published rates kept for historical runs.
     (
         "openai-codex",
         "o1",
@@ -768,17 +1057,57 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     ),
     // ── Google Gemini ─────────────────────────────────────────────
     // Paid-tier standard rates from
-    // https://ai.google.dev/gemini-api/docs/pricing, text modality,
-    // prompts <= 200k tokens. Pro models double their rates above 200k
-    // input tokens; transcripts don't record the prompt-size tier, so
-    // that surcharge is not modeled (same class as OpenAI's long-context
-    // tier). Output rates already include thinking tokens, matching
-    // rupu's billable-output fold. Batch/Flex/Priority tiers and the
-    // per-hour cache storage charge are not modeled. The
-    // `google-antigravity` provider serves these same models and
-    // resolves against this section.
-    // Gemini 3.6/3.7/3.8 Flash carry an introductory rate through
-    // 2026-12-31; from 2027-01-01 they double to 1.50 / 7.50 / 0.15.
+    // https://ai.google.dev/gemini-api/docs/pricing, text modality. Only
+    // Gemini 3.1 Pro has a prompt-size tier: above 200k it bills 2x input
+    // and cached input and 1.5x output for the whole request
+    // (`long_context` below); every other model has one flat rate.
+    // Output rates already include thinking tokens, matching rupu's
+    // billable-output fold. Gemini 3 and earlier bill no cache write.
+    // Batch/Flex/Priority tiers and the per-hour cache storage charge are
+    // not modeled. The `google-antigravity` provider serves these same
+    // models and resolves against this section.
+    // Gemini 4 caches implicitly only: reads bill at 0.05x input, and writes
+    // are free until 2027-01-12, then 1.25x input (not modeled yet: no
+    // dated prices). No long-context tier is published.
+    (
+        "google-gemini-cli",
+        "gemini-4-carbon",
+        ModelPricing {
+            input_per_mtok: 4.0,
+            output_per_mtok: 20.0,
+            cached_input_per_mtok: Some(0.2),
+            cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
+        },
+    ),
+    (
+        "google-gemini-cli",
+        "gemini-4-neon",
+        ModelPricing {
+            input_per_mtok: 3.0,
+            output_per_mtok: 15.0,
+            cached_input_per_mtok: Some(0.15),
+            cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
+        },
+    ),
+    (
+        "google-gemini-cli",
+        "gemini-4-hydrogen",
+        ModelPricing {
+            input_per_mtok: 1.5,
+            output_per_mtok: 7.5,
+            cached_input_per_mtok: Some(0.075),
+            cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
+        },
+    ),
+    // Gemini 3.6/3.8 Flash carry an introductory rate through 2026-12-31;
+    // from 2027-01-01 they double to 1.50 / 7.50 / 0.15 (not modeled yet:
+    // no dated prices).
     (
         "google-gemini-cli",
         "gemini-3.8-flash",
@@ -791,6 +1120,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // No longer in AI Studio; the endpoint routes to gemini-3.8-flash at a
+    // rate Google does not state. Last published rate kept.
     (
         "google-gemini-cli",
         "gemini-3.7-flash",
@@ -815,6 +1146,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // No longer in AI Studio; the endpoint routes to gemini-3.6-flash at a
+    // rate Google does not state. Last published rate kept.
     (
         "google-gemini-cli",
         "gemini-3.5-flash",
@@ -845,10 +1178,17 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 2.0,
             output_per_mtok: 12.0,
-            cached_input_per_mtok: Some(0.20),
+            cached_input_per_mtok: Some(0.2),
             cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
-            long_context: None,
+            long_context: Some(LongContextTier {
+                above_input_tokens: GEMINI_PRO_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 4.0,
+                output_per_mtok: 18.0,
+                cached_input_per_mtok: Some(0.4),
+                cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+            }),
         },
     ),
     (
@@ -857,12 +1197,20 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         ModelPricing {
             input_per_mtok: 2.0,
             output_per_mtok: 12.0,
-            cached_input_per_mtok: Some(0.20),
+            cached_input_per_mtok: Some(0.2),
             cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
-            long_context: None,
+            long_context: Some(LongContextTier {
+                above_input_tokens: GEMINI_PRO_LONG_CONTEXT_ABOVE,
+                input_per_mtok: 4.0,
+                output_per_mtok: 18.0,
+                cached_input_per_mtok: Some(0.4),
+                cache_write_per_mtok: None,
+                cache_write_long_per_mtok: None,
+            }),
         },
     ),
+    // Shuts down 2027-05-07.
     (
         "google-gemini-cli",
         "gemini-3.1-flash-lite",
@@ -887,6 +1235,10 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             long_context: None,
         },
     ),
+    // Deprecated. From 2026-12-01 gemini-2.5-pro routes to gemini-3.8-flash
+    // and bills at its rates, and gemini-2.5-flash to gemini-3.5-flash-lite
+    // at its rates; their last published rates are kept for the runs before
+    // that (no dated prices yet).
     (
         "google-gemini-cli",
         "gemini-2.5-pro",
@@ -1400,7 +1752,10 @@ mod tests {
                 ("long input", long.map(|l| l.input_per_mtok)),
                 ("long output", long.map(|l| l.output_per_mtok)),
                 ("long cached", long.and_then(|l| l.cached_input_per_mtok)),
-                ("long cache write", long.and_then(|l| l.cache_write_per_mtok)),
+                (
+                    "long cache write",
+                    long.and_then(|l| l.cache_write_per_mtok),
+                ),
                 (
                     "long cache write long",
                     long.and_then(|l| l.cache_write_long_per_mtok),
@@ -1461,7 +1816,7 @@ mod tests {
         let sonnet55 = lookup(&cfg, "anthropic", "claude-sonnet-5-5", "any").unwrap();
         assert_eq!(sonnet55.input_per_mtok, 2.0);
         assert_eq!(sonnet55.output_per_mtok, 10.0);
-        assert_eq!(sonnet55.cached_input_per_mtok, Some(0.20));
+        assert_eq!(sonnet55.cached_input_per_mtok, Some(0.10)); // 0.05x input
         assert_eq!(sonnet55.cache_write_per_mtok, Some(2.5));
 
         let opus41 = lookup(&cfg, "anthropic", "claude-opus-4-1", "any").unwrap();
@@ -1470,10 +1825,10 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_anthropic_entry_bills_cache_writes_at_1_25x_input() {
-        // 5-minute-TTL cache writes bill at 1.25x the input rate — rupu's
-        // only TTL. A new Anthropic entry that forgets the write rate would
-        // silently bill writes at 1x.
+    fn every_builtin_anthropic_entry_bills_cache_writes_at_1_25x_and_2x_input() {
+        // 5-minute-TTL cache writes bill at 1.25x the input rate and 1-hour
+        // ones at 2x. A new Anthropic entry that forgets a write rate would
+        // silently bill those writes low.
         let mut checked = 0;
         for (provider, model, price) in BUILTIN_PRICES {
             if *provider != "anthropic" {
@@ -1485,6 +1840,14 @@ mod tests {
             assert!(
                 (write - 1.25 * price.input_per_mtok).abs() < 1e-9,
                 "anthropic/{model}: write {write} != 1.25 x input {}",
+                price.input_per_mtok
+            );
+            let long = price
+                .cache_write_long_per_mtok
+                .unwrap_or_else(|| panic!("anthropic/{model} has no 1-hour write rate"));
+            assert!(
+                (long - 2.0 * price.input_per_mtok).abs() < 1e-9,
+                "anthropic/{model}: 1-hour write {long} != 2 x input {}",
                 price.input_per_mtok
             );
             checked += 1;
@@ -1521,45 +1884,169 @@ mod tests {
                 ),
             }
         }
-        assert!(openai_with_writes >= 7, "saw {openai_with_writes}");
+        assert!(openai_with_writes >= 15, "saw {openai_with_writes}");
     }
 
     #[test]
     fn openai_long_context_tiers_double_input_and_1_5x_output() {
+        // Every OpenAI long tier is 2x input, cached input and cache writes
+        // and 1.5x output, past 272,000 input tokens.
+        let mut tiered = Vec::new();
+        for (provider, model, p) in BUILTIN_PRICES {
+            if *provider != "openai-codex" {
+                continue;
+            }
+            let Some(l) = p.long_context else { continue };
+            tiered.push(*model);
+            assert_eq!(l.above_input_tokens, 272_000, "{model}");
+            assert!(
+                (l.input_per_mtok - 2.0 * p.input_per_mtok).abs() < 1e-9,
+                "{model}"
+            );
+            assert!(
+                (l.output_per_mtok - 1.5 * p.output_per_mtok).abs() < 1e-9,
+                "{model}"
+            );
+            let doubled = |long: Option<f64>, short: Option<f64>| match (long, short) {
+                (Some(l), Some(s)) => (l - 2.0 * s).abs() < 1e-9,
+                (None, None) => true,
+                _ => false,
+            };
+            assert!(
+                doubled(l.cached_input_per_mtok, p.cached_input_per_mtok),
+                "{model}"
+            );
+            assert!(
+                doubled(l.cache_write_per_mtok, p.cache_write_per_mtok),
+                "{model}"
+            );
+            assert!(
+                doubled(l.cache_write_long_per_mtok, p.cache_write_long_per_mtok),
+                "{model}"
+            );
+        }
         for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6-cyber",
             "gpt-5.6-sol",
             "gpt-5.6-terra",
             "gpt-5.6-luna",
-            "gpt-6-astra",
             "gpt-daybreak-blue-latest",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-5.4",
+            "gpt-5.4-pro",
         ] {
-            let p = builtin_lookup("openai-codex", model).unwrap();
-            let l = p.long_context.unwrap_or_else(|| panic!("{model}: no tier"));
-            assert_eq!(l.above_input_tokens, 272_000, "{model}");
-            assert!((l.input_per_mtok - 2.0 * p.input_per_mtok).abs() < 1e-9);
-            assert!((l.output_per_mtok - 1.5 * p.output_per_mtok).abs() < 1e-9);
-            assert!(
-                (l.cached_input_per_mtok.unwrap() - 2.0 * p.cached_input_per_mtok.unwrap()).abs()
-                    < 1e-9
-            );
-            assert!(
-                (l.cache_write_per_mtok.unwrap() - 2.0 * p.cache_write_per_mtok.unwrap()).abs()
-                    < 1e-9
-            );
-            assert!(
-                (l.cache_write_long_per_mtok.unwrap()
-                    - 2.0 * p.cache_write_long_per_mtok.unwrap())
-                .abs()
-                    < 1e-9
+            assert!(tiered.contains(&model), "{model}: no long tier");
+        }
+        // These take at most 272,000 input tokens (the tier is unreachable)
+        // or publish no tier.
+        for model in [
+            "gpt-5.6-cyber",
+            "gpt-daybreak-red-latest",
+            "gpt-5.5-cyber-preview",
+            "gpt-5.4-mini",
+            "gpt-5.3-codex",
+            "gpt-5.2",
+            "chat-latest",
+        ] {
+            assert!(!tiered.contains(&model), "{model}: unexpected long tier");
+        }
+    }
+
+    #[test]
+    fn haiku_5_5_reprices_a_whole_request_over_100k_tokens() {
+        let haiku = builtin_lookup("anthropic", "claude-haiku-5-5").unwrap();
+        let l = haiku.long_context.unwrap();
+        assert_eq!(l.above_input_tokens, 100_000);
+        assert_eq!(
+            (l.input_per_mtok, l.output_per_mtok),
+            (0.5, 2.5),
+            "every category is repriced, output included"
+        );
+        assert_eq!(l.cached_input_per_mtok, Some(0.05));
+        assert_eq!(l.cache_write_per_mtok, Some(0.625));
+        assert_eq!(l.cache_write_long_per_mtok, Some(1.0));
+        // Cache reads count toward the prompt: 60k uncached + 41k read is
+        // over the boundary.
+        let call = |input, cached| crate::CallTokens {
+            input,
+            output: 1_000,
+            cached,
+            cache_write: 0,
+            cache_write_long: 0,
+        };
+        let at = haiku.cost_usd_call(&call(100_000, 40_000));
+        let above = haiku.cost_usd_call(&call(101_000, 41_000));
+        assert!(
+            (at.usd - (60_000.0 * 0.10 + 40_000.0 * 0.01 + 1_000.0 * 0.50) / 1e6).abs() < 1e-12
+        );
+        assert!(
+            (above.usd - (60_000.0 * 0.50 + 41_000.0 * 0.05 + 1_000.0 * 2.50) / 1e6).abs() < 1e-12
+        );
+        // No other Claude model is tiered.
+        for (provider, model, p) in BUILTIN_PRICES {
+            if *provider == "anthropic" && *model != "claude-haiku-5-5" {
+                assert_eq!(p.long_context, None, "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_3_1_pro_is_the_one_tiered_gemini_model() {
+        for model in [
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-pro-preview-customtools",
+        ] {
+            let l = builtin_lookup("google-gemini-cli", model)
+                .unwrap()
+                .long_context
+                .unwrap_or_else(|| panic!("{model}: no tier"));
+            assert_eq!(l.above_input_tokens, 200_000);
+            assert_eq!((l.input_per_mtok, l.output_per_mtok), (4.0, 18.0));
+            assert_eq!(l.cached_input_per_mtok, Some(0.4));
+            assert_eq!(l.cache_write_per_mtok, None);
+        }
+        for (provider, model, p) in BUILTIN_PRICES {
+            if *provider == "google-gemini-cli" && !model.starts_with("gemini-3.1-pro-preview") {
+                assert_eq!(p.long_context, None, "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rate_sheet_models_are_priced() {
+        let cfg = empty_cfg();
+        for (provider, model, input, cached, output) in [
+            ("anthropic", "claude-fable-5-2", 8.0, Some(0.2), 40.0),
+            ("anthropic", "claude-mythos-5-2", 8.0, Some(0.2), 40.0),
+            ("anthropic", "claude-sonnet-5-5", 2.0, Some(0.1), 10.0),
+            ("openai", "gpt-6.3-astra", 8.0, Some(0.4), 40.0),
+            ("openai", "gpt-6.2-sol", 2.0, Some(0.1), 10.0),
+            ("openai", "gpt-6.1-terra", 1.0, Some(0.05), 5.0),
+            ("openai", "gpt-6-luna", 0.1, Some(0.01), 0.5),
+            ("openai", "gpt-6-cyber", 20.0, Some(2.0), 100.0),
+            ("openai", "gpt-5.5-cyber-preview", 12.5, Some(1.25), 75.0),
+            ("openai", "gpt-5-search-api", 1.25, Some(0.125), 10.0),
+            ("gemini", "gemini-4-carbon", 4.0, Some(0.2), 20.0),
+            ("gemini", "gemini-4-neon", 3.0, Some(0.15), 15.0),
+            ("gemini", "gemini-4-hydrogen", 1.5, Some(0.075), 7.5),
+        ] {
+            let p = lookup(&cfg, provider, model, "any")
+                .unwrap_or_else(|| panic!("{provider}/{model} is unpriced"));
+            assert_eq!(
+                (p.input_per_mtok, p.cached_input_per_mtok, p.output_per_mtok),
+                (input, cached, output),
+                "{provider}/{model}"
             );
         }
-        // gpt-5.6-cyber's max input is 272,000: its long tier is unreachable.
-        assert_eq!(
-            builtin_lookup("openai-codex", "gpt-5.6-cyber")
-                .unwrap()
-                .long_context,
-            None
-        );
     }
 
     #[test]
@@ -1597,7 +2084,10 @@ mod tests {
             long_context_boundary("openai-codex", "gpt-5.6-sol"),
             Some(272_000)
         );
-        assert_eq!(long_context_boundary("openai", "gpt-6-astra"), Some(272_000));
+        assert_eq!(
+            long_context_boundary("openai", "gpt-6-astra"),
+            Some(272_000)
+        );
         // A dated snapshot and a context tag resolve like `lookup`.
         assert_eq!(
             long_context_boundary("openai", "gpt-5.6-terra-2026-10-01"),
@@ -1611,6 +2101,14 @@ mod tests {
         );
         assert_eq!(long_context_boundary("openai", "gpt-5.6-cyber"), None);
         assert_eq!(long_context_boundary("anthropic", "claude-opus-5-5"), None);
+        assert_eq!(
+            long_context_boundary("anthropic", "claude-haiku-5-5"),
+            Some(100_000)
+        );
+        assert_eq!(
+            long_context_boundary("gemini", "gemini-3.1-pro-preview"),
+            Some(200_000)
+        );
         assert_eq!(long_context_boundary("openai", "no-such-model"), None);
     }
 
