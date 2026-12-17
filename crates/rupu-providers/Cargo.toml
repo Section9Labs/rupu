@@ -29,6 +29,7 @@ toml.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rupu-config = { path = "../rupu-config" }
 tempfile.workspace = true
 httpmock.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -638,6 +638,8 @@ pub(crate) fn process_completion_sse(
             output_tokens: acc.output_tokens,
             cached_tokens: acc.cached_tokens,
             cache_write_tokens: 0,
+            cache_write_long_tokens: 0,
+            cache_write_unreported: false,
             reasoning_tokens: 0,
         }));
     }
