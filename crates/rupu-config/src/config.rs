@@ -84,6 +84,8 @@ pub struct Config {
     pub dispatch: crate::runtime_config::DispatchConfig,
     #[serde(default)]
     pub messaging: crate::runtime_config::MessagingConfig,
+    #[serde(default)]
+    pub session: crate::runtime_config::SessionConfig,
 }
 
 /// Terminal-output rendering preferences. Consumed by
