@@ -86,6 +86,11 @@ pub(crate) struct SessionDto {
     target: Option<String>,
     #[serde(default)]
     workspace_id: String,
+    /// The session's permission mode (`session.json`'s `permission_mode`);
+    /// the web hides Hibernate for an `ask` session, which the server refuses.
+    /// Absent when the record has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<String>,
     /// Stored crew/role codename; absent on legacy sessions (derived on read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codename: Option<String>,
@@ -2051,6 +2056,7 @@ pub(crate) mod tests {
             last_error: None,
             target: None,
             workspace_id: "w".into(),
+            permission_mode: None,
             codename: None,
             runs: Vec::new(),
             runtime_observation: None,
@@ -2160,6 +2166,23 @@ pub(crate) mod tests {
         assert!(dto.runs.is_empty());
     }
 
+    /// The detail carries the session's permission mode (the web's Hibernate
+    /// is hidden for `ask`), and omits it when the record has none.
+    #[test]
+    fn permission_mode_is_served_when_recorded() {
+        let dto: SessionDto =
+            serde_json::from_str(r#"{"session_id":"s1","permission_mode":"ask"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(&dto).unwrap()["permission_mode"],
+            "ask"
+        );
+        let dto: SessionDto = serde_json::from_str(r#"{"session_id":"s1"}"#).unwrap();
+        assert!(serde_json::to_value(&dto)
+            .unwrap()
+            .get("permission_mode")
+            .is_none());
+    }
+
     /// A live turn counts from its transcript; a turn whose transcript is
     /// gone still counts its own recorded totals — never silently zero.
     #[test]
@@ -2229,6 +2252,7 @@ pub(crate) mod tests {
             last_error: None,
             target: None,
             workspace_id: "w".into(),
+            permission_mode: None,
             runs: vec![
                 entry("run_gone", &tmp.path().join("archived.jsonl"), 900),
                 entry("run_live", &live, 0),

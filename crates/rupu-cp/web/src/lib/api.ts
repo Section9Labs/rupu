@@ -2042,6 +2042,9 @@ export interface SessionSummary {
   host_id?: string;
   /** The registered workspace the session runs in; empty when it has none. */
   workspace_id?: string;
+  /** The session's permission mode (`readonly` / `ask` / `bypass`, …). Absent
+   *  from an older server. An `ask` session can't be hibernated. */
+  permission_mode?: string;
 }
 
 /**

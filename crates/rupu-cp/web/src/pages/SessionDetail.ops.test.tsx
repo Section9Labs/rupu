@@ -220,3 +220,80 @@ describe('SessionDetail stop', () => {
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument();
   });
 });
+
+describe('SessionDetail hibernate', () => {
+  it('confirms with the difference from Stop, then hibernates and re-reads the session', async () => {
+    stub([IDLE]);
+    const getSession = vi.mocked(api.getSession);
+    const hibernate = vi.spyOn(runsApi, 'hibernateSession').mockResolvedValue({ ok: true, id: 'ses_01JC' });
+    renderPage();
+    const button = await screen.findByRole('button', { name: 'Hibernate' });
+    expect(button).toHaveAttribute('title', expect.stringContaining('next message wakes it'));
+    fireEvent.click(button);
+    const dlg = screen.getByRole('dialog', { name: 'Hibernate this session?' });
+    expect(dlg).toHaveTextContent('The session stays usable: your next message wakes it');
+    expect(dlg).toHaveTextContent('Unlike Stop, nothing is cancelled');
+    expect(hibernate).not.toHaveBeenCalled();
+    const readsBefore = getSession.mock.calls.length;
+    fireEvent.click(within(dlg).getByRole('button', { name: 'Hibernate session' }));
+    await waitFor(() => expect(hibernate).toHaveBeenCalledWith('ses_01JC'));
+    await waitFor(() => expect(getSession.mock.calls.length).toBeGreaterThan(readsBefore));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    // Still idle and usable: the composer stays open.
+    expect(screen.getByLabelText('Message this session')).not.toBeDisabled();
+  });
+
+  it('cancel leaves the session alone', async () => {
+    stub([IDLE]);
+    const hibernate = vi.spyOn(runsApi, 'hibernateSession');
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Hibernate' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Hibernate this session?' })).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(hibernate).not.toHaveBeenCalled();
+  });
+
+  it('shows a 409 inline under the actions', async () => {
+    stub([IDLE]);
+    vi.spyOn(runsApi, 'hibernateSession').mockRejectedValue(
+      new ApiError(409, 'conflict', JSON.stringify({ error: 'cannot hibernate session ses_01JC: turns are queued' })),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Hibernate' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Hibernate this session?' })).getByRole('button', { name: 'Hibernate session' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('cannot hibernate session ses_01JC: turns are queued');
+  });
+
+  it('shows a 501 inline under the actions', async () => {
+    stub([IDLE]);
+    vi.spyOn(runsApi, 'hibernateSession').mockRejectedValue(
+      new ApiError(501, 'not implemented', JSON.stringify({ error: 'session archive/delete requires `rupu cp serve`' })),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Hibernate' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Hibernate this session?' })).getByRole('button', { name: 'Hibernate session' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('requires `rupu cp serve`');
+  });
+
+  it.each<[string, Detail, string]>([
+    ['running a turn', { ...IDLE, status: 'running', active_run_id: 'run_live' }, ''],
+    ['compacting', COMPACTING, ''],
+    ['stopped', { ...IDLE, status: 'stopped' }, ''],
+    ['failed', { ...IDLE, status: 'failed' }, ''],
+    ['in ask mode', { ...IDLE, permission_mode: 'ask' }, ''],
+    ['on a remote host', IDLE, '?host=h1'],
+  ])('is not offered when the session is %s', async (_, detail, search) => {
+    stub([detail]);
+    renderPage(search);
+    // The sibling controls render; Hibernate doesn't.
+    await screen.findByRole('button', { name: 'Stop' });
+    expect(screen.queryByRole('button', { name: 'Hibernate' })).not.toBeInTheDocument();
+  });
+
+  it('is not offered on an archived session', async () => {
+    stub([{ ...IDLE, scope: 'archived' }]);
+    renderPage();
+    await screen.findByRole('button', { name: /restore/i });
+    expect(screen.queryByRole('button', { name: 'Hibernate' })).not.toBeInTheDocument();
+  });
+});

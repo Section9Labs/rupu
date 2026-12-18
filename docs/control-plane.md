@@ -343,8 +343,9 @@ session's worker, which is a long-lived daemon. After an upgrade, an idle worker
 is replaced on the next send and a busy one retires itself once its turns are
 done, so no turn is lost; idle workers also hibernate after
 `[session].worker_idle_timeout_secs` (`POST /api/sessions/:id/hibernate` does it
-now, cancelling nothing). Stopping a session (`rupu session stop`) cancels its
-turns.
+now, cancelling nothing; the session page's **Hibernate** button, shown for a
+local idle session not in `ask` mode, calls it). Stopping a session
+(`rupu session stop`) cancels its turns.
 
 ---
 
