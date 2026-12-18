@@ -202,9 +202,11 @@ impl Cancellation {
     }
 }
 
+/// The run store replaces `run.json` by rename without our mutation lock, so
+/// its reads tolerate a rename racing the open (and nothing else).
 fn current_record(dir: &File, expected: &RunRecord) -> io::Result<RunRecord> {
     let mut bytes = 0;
-    let data = disk::read(dir, "run.json", MAX_OWNER_BYTES, &mut bytes)?
+    let data = disk::read_replaced_by_rename(dir, "run.json", MAX_OWNER_BYTES, &mut bytes)?
         .ok_or_else(|| invalid("run owner missing"))?;
     let actual: RunRecord =
         serde_json::from_slice(&data).map_err(|_| invalid("run owner malformed"))?;
@@ -542,8 +544,9 @@ impl RetryGuard {
     }
     pub(crate) fn load(&self) -> io::Result<RunRecord> {
         let mut bytes = 0;
-        let data = disk::read(&self.dir, "run.json", MAX_OWNER_BYTES, &mut bytes)?
-            .ok_or_else(|| invalid("run owner missing"))?;
+        let data =
+            disk::read_replaced_by_rename(&self.dir, "run.json", MAX_OWNER_BYTES, &mut bytes)?
+                .ok_or_else(|| invalid("run owner missing"))?;
         serde_json::from_slice(&data).map_err(|_| invalid("run owner malformed"))
     }
     pub(crate) fn idle_owner(&self, record: &RunRecord) -> io::Result<disk::OwnedLock> {

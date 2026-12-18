@@ -66,22 +66,55 @@ fn regular(dir: &File, name: &str, create: bool, exclusive: bool) -> io::Result<
     Ok(file)
 }
 
+/// The name was renamed over between our open and our check: the descriptor
+/// holds the inode the name used to have. Every other identity failure (a
+/// symlink, a hard link, a non-regular file) is not this error.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Replaced;
+#[cfg(unix)]
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("execution file identity invalid: replaced while it was opened")
+    }
+}
+#[cfg(unix)]
+impl std::error::Error for Replaced {}
+
+#[cfg(unix)]
+fn is_replaced(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Replaced>())
+}
+
 #[cfg(unix)]
 fn verify(dir: &File, name: &str, file: &File, empty: bool) -> io::Result<()> {
     let opened = fs::fstat(file)?;
     let named = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if opened.st_dev != named.st_dev
-        || opened.st_ino != named.st_ino
-        || FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
-        || FileType::from_raw_mode(named.st_mode) != FileType::RegularFile
-        || opened.st_nlink != 1
-        || named.st_nlink != 1
-        || (empty && opened.st_size != 0)
-    {
-        return Err(io::Error::new(
+    let identity_invalid = || {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             "execution file identity invalid",
-        ));
+        )
+    };
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || FileType::from_raw_mode(named.st_mode) != FileType::RegularFile
+        || named.st_nlink > 1
+    {
+        return Err(identity_invalid());
+    }
+    // A rename onto the name unlinks the inode we hold. Depending on when it
+    // lands we see a different inode under the name, or the inode we hold
+    // with no links left (on either stat: path lookup and the stat itself are
+    // not one step). Neither is accepted; the caller decides whether to reopen.
+    if opened.st_dev != named.st_dev
+        || opened.st_ino != named.st_ino
+        || opened.st_nlink == 0
+        || named.st_nlink == 0
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, Replaced));
+    }
+    if opened.st_nlink != 1 || (empty && opened.st_size != 0) {
+        return Err(identity_invalid());
     }
     Ok(())
 }
@@ -214,10 +247,47 @@ pub(super) fn read(
         || before.ctime() != after.ctime()
         || before.ctime_nsec() != after.ctime_nsec()
     {
+        // Renaming over the name unlinks the inode we hold, which changes its
+        // ctime: report that as `Replaced`, an in-place change as itself.
+        verify(dir, name, &file, false)?;
         return Err(io::Error::other("execution file changed during read"));
     }
     verify(dir, name, &file, false)?;
     Ok(Some(data))
+}
+
+/// How many times [`read_replaced_by_rename`] reopens a name that moved.
+const REPLACED_ATTEMPTS: usize = 16;
+
+/// [`read`] for a file another protocol replaces by rename without taking our
+/// mutation lock (`run.json`, which the run store rewrites through a temporary
+/// file). A rename that lands between our open and our identity check is a
+/// legitimate update: reopen the name and read the new file. Any other failure
+/// is returned at once, and a name that keeps moving still fails after a
+/// bounded number of attempts (a few milliseconds at most). Each accepted read
+/// passes every check `read` makes.
+#[cfg(unix)]
+pub(super) fn read_replaced_by_rename(
+    dir: &File,
+    name: &str,
+    max: usize,
+    consumed: &mut usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut attempt = 1;
+    loop {
+        match read(dir, name, max, consumed) {
+            Err(error) if is_replaced(&error) && attempt < REPLACED_ATTEMPTS => {
+                attempt += 1;
+                // Under load the writer may need a slice to finish its rename.
+                if attempt > 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            other => return other,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -284,6 +354,15 @@ pub(super) fn read(_: &File, _: &str, _: usize, _: &mut usize) -> io::Result<Opt
     unsupported()
 }
 #[cfg(not(unix))]
+pub(super) fn read_replaced_by_rename(
+    _: &File,
+    _: &str,
+    _: usize,
+    _: &mut usize,
+) -> io::Result<Option<Vec<u8>>> {
+    unsupported()
+}
+#[cfg(not(unix))]
 pub(super) fn atomic_write(_: &File, _: &str, _: &[u8]) -> io::Result<()> {
     unsupported()
 }
@@ -338,5 +417,44 @@ mod tests {
         assert!(is_locked(&dir, name).unwrap());
         drop(owned);
         assert!(!is_locked(&dir, name).unwrap());
+    }
+
+    #[test]
+    fn a_rename_over_an_open_file_is_replaced_and_is_reread() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = File::open(temp.path()).unwrap();
+        std::fs::write(temp.path().join("run.json"), b"old").unwrap();
+        let held = regular(&dir, "run.json", false, false).unwrap();
+        std::fs::write(temp.path().join("run.json.tmp"), b"new").unwrap();
+        std::fs::rename(
+            temp.path().join("run.json.tmp"),
+            temp.path().join("run.json"),
+        )
+        .unwrap();
+        // What a reader sees when the rename lands between its open and its
+        // identity check: the held inode is no longer the name's.
+        let error = verify(&dir, "run.json", &held, false).unwrap_err();
+        assert!(is_replaced(&error), "{error}");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let mut bytes = 0;
+        let data = read_replaced_by_rename(&dir, "run.json", 64, &mut bytes).unwrap();
+        assert_eq!(data.as_deref(), Some(&b"new"[..]));
+    }
+
+    #[test]
+    fn identity_failures_other_than_a_rename_are_never_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = File::open(temp.path()).unwrap();
+        std::fs::write(temp.path().join("run.json"), b"{}").unwrap();
+        std::fs::hard_link(temp.path().join("run.json"), temp.path().join("alias.json")).unwrap();
+        let mut bytes = 0;
+        let error = read_replaced_by_rename(&dir, "run.json", 64, &mut bytes).unwrap_err();
+        assert!(!is_replaced(&error), "{error}");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_file(temp.path().join("alias.json")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("run.json"), temp.path().join("link.json"))
+            .unwrap();
+        let error = read_replaced_by_rename(&dir, "link.json", 64, &mut bytes).unwrap_err();
+        assert!(!is_replaced(&error), "{error}");
     }
 }
