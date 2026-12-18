@@ -6,6 +6,7 @@
 //! through a projection pinned here against a real `RunRecord`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -40,6 +41,10 @@ const BODY: &str = "only b: skip the notes and report";
 struct Factory {
     global: PathBuf,
     requests: Arc<Mutex<Vec<(String, LlmRequest)>>>,
+    /// Set once the operator's send has returned: its line is in the log
+    /// AND in b's inbox (the bus appends the log line first, then
+    /// delivers, so the log alone says too little).
+    sent: Arc<AtomicBool>,
 }
 
 /// Records each request under the step's agent.
@@ -89,12 +94,12 @@ impl StepFactory for Factory {
         &self,
         request: rupu_orchestrator::StepRequest,
     ) -> Result<rupu_orchestrator::StepLaunch, rupu_runtime::assembly::AssembleError> {
-        let g = self.global.clone();
-        // Each step's first call returns once the operator's message is in
-        // the log, so it is waiting before each step's second call.
+        let sent = Arc::clone(&self.sent);
+        // Each step's first call returns once the operator's message has
+        // been delivered, so it is waiting before each step's second call.
         let before: Vec<Option<(&'static str, Ready)>> = vec![Some((
-            "the operator's message",
-            Box::new(move || file_has(space(&g).map(|s| s.join("log.jsonl")), BODY)),
+            "the operator's send",
+            Box::new(move || sent.load(Ordering::SeqCst)),
         ))];
         rupu_orchestrator::testing::MockRun {
             agent_name: request.agent_name.clone(),
@@ -135,35 +140,47 @@ async fn operator_reaches_any_participant() {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("notes.txt"), "invented notes\n").unwrap();
     let requests: Arc<Mutex<Vec<(String, LlmRequest)>>> = Arc::default();
+    let sent: Arc<AtomicBool> = Arc::default();
     let wf = Workflow::parse(WF).unwrap();
     assert!(rupu_orchestrator::workflow::is_nonlinear(&wf));
 
-    // The operator, once both steps are in the space.
+    // The operator, once both steps are in the space and have made their
+    // first model call: a run joins before its first call, and a message
+    // sent before that call would ride in it rather than the second.
     let g = global.clone();
+    let (seen, done) = (Arc::clone(&requests), Arc::clone(&sent));
     let operator = tokio::spawn(async move {
-        wait_for("both steps to join", &|| {
-            let roster = space(&g).map(|s| s.join("participants.jsonl"));
-            file_has(roster.clone(), "\"step_id\":\"a\"") && file_has(roster, "\"step_id\":\"b\"")
+        wait_for("both steps' first model call", &|| {
+            let seen = seen.lock().unwrap();
+            ["alpha", "bravo"]
+                .iter()
+                .all(|agent| seen.iter().any(|(a, _)| a == agent))
         })
         .await;
+        let roster = space(&g).map(|s| s.join("participants.jsonl"));
+        assert!(file_has(roster.clone(), "\"step_id\":\"a\""));
+        assert!(file_has(roster, "\"step_id\":\"b\""));
         let root = MessageRoot::resolve(&g, &run_id(&g).unwrap()).unwrap();
         assert_eq!(root.kind, RootKind::Workflow);
         assert_eq!(root.default_recipient(), Address::Broadcast);
-        root.operator_send(
-            &g,
-            OperatorMessage {
-                expected_run_id: None,
-                to: Address::parse("step:b").unwrap(),
-                body: BODY.into(),
-                urgent: false,
-                via: OperatorVia::Cli,
-                viewer: None,
-                client: None,
-            },
-            Default::default(),
-            &pid_is_running,
-        )
-        .unwrap()
+        let receipt = root
+            .operator_send(
+                &g,
+                OperatorMessage {
+                    expected_run_id: None,
+                    to: Address::parse("step:b").unwrap(),
+                    body: BODY.into(),
+                    urgent: false,
+                    via: OperatorVia::Cli,
+                    viewer: None,
+                    client: None,
+                },
+                Default::default(),
+                &pid_is_running,
+            )
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+        receipt
     });
 
     let opts = OrchestratorRunOpts {
@@ -176,6 +193,7 @@ async fn operator_reaches_any_participant() {
         factory: Arc::new(Factory {
             global: global.clone(),
             requests: Arc::clone(&requests),
+            sent: Arc::clone(&sent),
         }),
         event: None,
         run_store: Some(Arc::new(RunStore::new(global.join("runs")))),
