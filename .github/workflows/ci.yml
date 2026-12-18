@@ -62,6 +62,7 @@ jobs:
       packaging: ${{ steps.s.outputs.packaging }}
       scripts: ${{ steps.s.outputs.scripts }}
       keyring: ${{ steps.s.outputs.keyring }}
+      web: ${{ steps.s.outputs.web }}
     steps:
       - id: s
         env:
@@ -72,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT" != pull_request ]; then
-            for k in rust packaging scripts keyring; do echo "$k=true" >> "$GITHUB_OUTPUT"; done
+            for k in rust packaging scripts keyring web; do echo "$k=true" >> "$GITHUB_OUTPUT"; done
             echo "not a pull request ($EVENT): running everything"
             exit 0
           fi
@@ -92,13 +93,17 @@ jobs:
           if has '^scripts/'; then scripts=true; fi
           keyring=$rust
           if has '^docs/pages/rupu-archive-keyring\.asc$'; then keyring=true; fi
+          # The web UI's own changes run nothing on a PR (release-gated like
+          # the Rust suite); only a CI change runs its job early.
+          web=$rust
           {
             echo "rust=$rust"
             echo "packaging=$packaging"
             echo "scripts=$scripts"
             echo "keyring=$keyring"
+            echo "web=$web"
           } >> "$GITHUB_OUTPUT"
-          echo "rust=$rust packaging=$packaging scripts=$scripts keyring=$keyring"
+          echo "rust=$rust packaging=$packaging scripts=$scripts keyring=$keyring web=$web"
 
   # docs/pages/rupu-archive-keyring.asc is served at a stable URL that users
   # pin trust to (https://rupu.sh/rupu-archive-keyring.asc), and GitHub Pages
@@ -524,6 +529,48 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the CLI (release)
         run: cargo build --release -p rupu-cli
+
+  # ── control-plane web UI ──────────────────────────────────────────────
+  #
+  # The CP web UI (crates/rupu-cp/web) used to be built only by release.yml's
+  # `web` job, and its vitest suite ran on no CI path at all. This runs the
+  # suite and the production build (`tsc -b` + vite) at the release gate.
+  # Node and npm match release.yml's `web` job: Node 22, npm 11 (the major
+  # that generates package-lock.json — npm 10 fails `npm ci` on it).
+  web:
+    name: cp web · test + build
+    needs: scope
+    if: needs.scope.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/rupu-cp/web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/rupu-cp/web/package-lock.json
+
+      - name: Match the npm major that generates the lockfile
+        run: |
+          set -euo pipefail
+          npm install -g npm@11
+          npm --version
+          major=$(npm --version | cut -d. -f1)
+          if [ "$major" -lt 11 ]; then
+            echo "::error::npm $major is too old to read an npm-11 lockfile"
+            exit 1
+          fi
+
+      - run: npm ci
+      # `vitest run`, not watch mode, whatever CI env vitest sees.
+      - name: Test
+        run: npm test -- --run
+      - name: Build
+        run: npm run build
 
   release-scripts:
     name: release cadence scripts
