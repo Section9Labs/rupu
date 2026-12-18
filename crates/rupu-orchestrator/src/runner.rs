@@ -11066,10 +11066,10 @@ fn mirrored_unit_tokens(transcript_path: &Path) -> (u64, u64) {
         &rupu_transcript::no_long_context,
         &rupu_transcript::no_price_periods,
     )
-        .iter()
-        .fold((0u64, 0u64), |(i, o), r| {
-            (i + r.input_tokens, o + r.output_tokens)
-        })
+    .iter()
+    .fold((0u64, 0u64), |(i, o), r| {
+        (i + r.input_tokens, o + r.output_tokens)
+    })
 }
 
 /// Read the just-finished transcript to extract the final assistant

@@ -1511,8 +1511,7 @@ fn model_candidates(model: &str) -> Vec<&str> {
 /// `openai-oracle`, whose kind lives in config) falls back to the one
 /// vendor whose table lists the model.
 pub fn long_context_boundary(provider: &str, model: &str) -> Option<u64> {
-    builtin_row(provider, model)
-        .and_then(|(_, _, p)| p.long_context.map(|l| l.above_input_tokens))
+    builtin_row(provider, model).and_then(|(_, _, p)| p.long_context.map(|l| l.above_input_tokens))
 }
 
 /// The dated built-in price period a call of `(provider, model)` made on
@@ -2599,17 +2598,19 @@ mod tests {
     #[test]
     fn gemini_refreshed_rates_from_builtin() {
         // Per ai.google.dev/gemini-api/docs/pricing (reviewed 2026-09-04),
-        // paid tier, <=200k-token prompts, text modality.
+        // paid tier, <=200k-token prompts, text modality. Read before the
+        // dated changes of 2026-12-01 (2.5) and 2027-01-01 (3.8 Flash).
         let cfg = empty_cfg();
-        let pro = lookup(&cfg, "gemini", "gemini-2.5-pro", "any").unwrap();
+        let undated = day("2026-11-30");
+        let pro = lookup_at(&cfg, "gemini", "gemini-2.5-pro", "any", undated).unwrap();
         assert_eq!(pro.input_per_mtok, 1.25);
         assert_eq!(pro.output_per_mtok, 10.0);
         assert_eq!(pro.cached_input_per_mtok, Some(0.125));
 
-        let flash = lookup(&cfg, "gemini", "gemini-2.5-flash", "any").unwrap();
+        let flash = lookup_at(&cfg, "gemini", "gemini-2.5-flash", "any", undated).unwrap();
         assert_eq!(flash.cached_input_per_mtok, Some(0.03));
 
-        let f38 = lookup(&cfg, "google-gemini-cli", "gemini-3.8-flash", "any").unwrap();
+        let f38 = lookup_at(&cfg, "gemini", "gemini-3.8-flash", "any", undated).unwrap();
         assert_eq!(f38.input_per_mtok, 0.75);
         assert_eq!(f38.output_per_mtok, 3.75);
         assert_eq!(f38.cached_input_per_mtok, Some(0.075));
