@@ -4820,6 +4820,7 @@ dependencies = [
 name = "rupu-config"
 version = "0.89.0"
 dependencies = [
+ "chrono",
  "rustix 1.1.4",
  "serde",
  "serde_json",
