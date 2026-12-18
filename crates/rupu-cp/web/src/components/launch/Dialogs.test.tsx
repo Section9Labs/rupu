@@ -55,7 +55,11 @@ describe('ValidateAllDrawer', () => {
     const v = vi.spyOn(launchApi, 'validateAllAgents').mockResolvedValue({ ok: true, rows: [] });
     render(<ValidateAllDrawer onClose={() => {}} />);
     await waitFor(() => expect(v).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    // The first check is asked for on mount and the button is off until it
+    // settles: a click before then does nothing.
+    const again = screen.getByRole('button', { name: 'Check again' });
+    await waitFor(() => expect(again).toBeEnabled());
+    fireEvent.click(again);
     await waitFor(() => expect(v).toHaveBeenCalledTimes(2));
   });
 
