@@ -5,7 +5,7 @@
 import '@testing-library/jest-dom/vitest';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/react';
 import { api, type CatalogProvider } from '../../lib/api';
 import { launchApi, type EngagementProfiles } from '../../lib/api3b/launch';
 import EngagementProfilePicker from './EngagementProfilePicker';
@@ -81,7 +81,9 @@ describe('EngagementProfilePicker', () => {
   it('adds a profile as a chip and shows what it brings', async () => {
     const onChange = vi.fn();
     render(<Picker onChange={onChange} />);
-    const add = await screen.findByRole('combobox', { name: 'Add an engagement profile' });
+    // The select shows (disabled, no profiles) before the listing loads.
+    const add = screen.getByRole('combobox', { name: 'Add an engagement profile' });
+    await waitFor(() => expect(within(add).getByRole('option', { name: /network/ })).toBeInTheDocument());
     fireEvent.change(add, { target: { value: 'network' } });
     expect(onChange).toHaveBeenLastCalledWith(['network']);
     expect(screen.getByRole('button', { name: 'Remove network' })).toBeInTheDocument();
@@ -93,9 +95,9 @@ describe('EngagementProfilePicker', () => {
   it('removes a chip', async () => {
     const onChange = vi.fn();
     render(<Picker onChange={onChange} />);
-    fireEvent.change(await screen.findByRole('combobox', { name: 'Add an engagement profile' }), {
-      target: { value: 'web' },
-    });
+    const add = screen.getByRole('combobox', { name: 'Add an engagement profile' });
+    await waitFor(() => expect(within(add).getByRole('option', { name: /web/ })).toBeInTheDocument());
+    fireEvent.change(add, { target: { value: 'web' } });
     fireEvent.click(screen.getByRole('button', { name: 'Remove web' }));
     expect(onChange).toHaveBeenLastCalledWith([]);
   });

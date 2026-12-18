@@ -67,9 +67,10 @@ function renderPage(url = '/agentiflows/defs/self-review?scope_kind=project&scop
 describe('AgentiflowDefDetail', () => {
   it('loads the file the URL pins, with its layer, and a server validity badge', async () => {
     renderPage();
-    expect(await screen.findByRole('heading', { name: 'self-review' })).toBeInTheDocument();
+    // The layer is the loaded page's (the heading shows while it loads too).
+    expect(await screen.findByText('demo-repo')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'self-review' })).toBeInTheDocument();
     expect(getDef).toHaveBeenCalledWith('self-review', { scope_kind: 'project', scope_id: 'ws_demo' });
-    expect(screen.getByText('demo-repo')).toBeInTheDocument();
     expect(screen.getByLabelText('Agentiflow definition')).toHaveValue(YAML);
     expect(await screen.findByText('✓ valid')).toBeInTheDocument();
     // Validated against the project's own profiles.
