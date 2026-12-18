@@ -225,6 +225,7 @@ impl UsageDataset {
                 std::slice::from_ref(&path),
                 TimeWindow::default(),
                 &rupu_config::pricing::long_context_boundary,
+                &rupu_config::pricing::price_period,
             );
             let metadata = StandaloneUsageMetadata::from_summary(
                 &summary,

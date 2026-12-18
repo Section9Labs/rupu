@@ -7161,20 +7161,25 @@ fn session_total_cost_detail(
 /// whatever of the session's own totals no turn accounts for (an older
 /// record, a turn not yet on record) is priced as one more row — those carry
 /// no per-call sizes, so on a model with a long-context tier the figure is
-/// partial when they could have crossed it. `None` when nothing has a price.
+/// partial when they could have crossed it. Totals carry no per-call time
+/// either: a turn's are priced as of its start, the session's remainder as
+/// of its last update. `None` when nothing has a price.
 fn session_total_cost(
     session: &SessionRecord,
     pricing: &rupu_config::PricingConfig,
 ) -> Option<rupu_config::PricedCost> {
-    let totals_row = |input, output, cached| rupu_transcript::UsageRow {
-        provider: session.provider_name.clone(),
-        model: session.model.clone(),
-        agent: session.agent_name.clone(),
-        input_tokens: input,
-        output_tokens: output,
-        cached_tokens: cached,
-        runs: 1,
-        ..rupu_transcript::UsageRow::default()
+    let totals_row = |input, output, cached, at| {
+        let row = rupu_transcript::UsageRow {
+            provider: session.provider_name.clone(),
+            model: session.model.clone(),
+            agent: session.agent_name.clone(),
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+            runs: 1,
+            ..rupu_transcript::UsageRow::default()
+        };
+        rupu_orchestrator::usage_summary::dated_totals(row, at)
     };
     let mut labeled: Vec<(String, PathBuf)> = Vec::new();
     let mut rows: Vec<rupu_transcript::UsageRow> = Vec::new();
@@ -7186,6 +7191,7 @@ fn session_total_cost(
                 r.total_tokens_in,
                 r.total_tokens_out,
                 r.total_tokens_cached,
+                r.started_at,
             ));
         }
     }
@@ -7214,7 +7220,12 @@ fn session_total_cost(
         session.total_tokens_cached.saturating_sub(covered_cached),
     );
     if rest.0 + rest.1 > 0 {
-        rows.push(totals_row(rest.0, rest.1, rest.2.min(rest.0)));
+        rows.push(totals_row(
+            rest.0,
+            rest.1,
+            rest.2.min(rest.0),
+            session.updated_at,
+        ));
     }
     let mut total: Option<rupu_config::PricedCost> = None;
     for row in &rows {

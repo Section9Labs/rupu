@@ -15,15 +15,18 @@
 //!
 //! Pricing is `rupu_config::pricing` (USD price lookup +
 //! `ModelPricing::cost_bucket`, through [`price_row`]), applied here, never
-//! stored. Cost is a list-price estimate: when a model has no resolvable
-//! price we report tokens with `priced = false` and never fabricate a dollar
-//! figure.
+//! stored. Built-in prices are dated: each row's calls were sorted into
+//! price periods by when they were made (a ledger row's `at`, a transcript
+//! `Usage` event's `RunStart.started_at`), and [`price_row`] prices each
+//! period at the price of its date. Cost is a list-price estimate: when a
+//! model has no resolvable price we report tokens with `priced = false` and
+//! never fabricate a dollar figure.
 
 use crate::runs::RunStore;
 use crate::usage_index::{RunUsage, UsageIndex};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rupu_config::{CallTokens, PricedCost, PricingConfig, TieredBucket};
-use rupu_transcript::UsageRow;
+use rupu_transcript::{TierTokens, UsageRow};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,15 +107,76 @@ pub fn tiered_bucket(row: &UsageRow) -> TieredBucket {
     }
 }
 
+/// The date [`price_row`] prices a row's undated calls at: before every
+/// dated built-in price, so the model's undated one.
+const UNDATED: NaiveDate = NaiveDate::MIN;
+
+fn call_tokens(t: &TierTokens) -> CallTokens {
+    CallTokens {
+        input: t.input,
+        output: t.output,
+        cached: t.cached,
+        cache_write: t.cache_write,
+        cache_write_long: t.cache_write_long,
+    }
+}
+
 /// Price one fold row — THE row pricing every usage report goes through
 /// (CLI and CP alike), so they can't disagree. Each of the row's calls is
-/// priced at the tier its own input put it in. `None` = no price resolves
-/// for the row's `(provider, model, agent)`; `partial` = priced, but not
-/// exactly (a long-context boundary that differs from the built-in one, an
-/// unreported cache-write count on a model that bills writes).
+/// priced at the tier its own input put it in, and at the price in effect
+/// on the date it was made: each of the row's
+/// [`price_periods`](UsageRow::price_periods) at the dated built-in price
+/// that started it, the rest at the model's undated price (a
+/// user-configured price is undated, so it prices them all alike). `None` =
+/// no price resolves for the row's `(provider, model, agent)`; `partial` =
+/// priced, but not exactly (a long-context boundary that differs from the
+/// built-in one, an unreported cache-write count on a model that bills
+/// writes).
 pub fn price_row(pricing: &PricingConfig, row: &UsageRow) -> Option<PricedCost> {
-    rupu_config::pricing::lookup(pricing, &row.provider, &row.model, &row.agent)
-        .map(|price| price.cost_bucket(&tiered_bucket(row)))
+    let price_on = |on: NaiveDate| {
+        rupu_config::pricing::lookup_at(pricing, &row.provider, &row.model, &row.agent, on)
+    };
+    let mut undated = tiered_bucket(row);
+    if row.price_periods.is_empty() {
+        return price_on(UNDATED).map(|price| price.cost_bucket(&undated));
+    }
+    let mut total = PricedCost::default();
+    for share in &row.price_periods {
+        let bucket = TieredBucket {
+            all: call_tokens(&share.tokens),
+            long: call_tokens(&share.long),
+            boundary: row.long_context_boundary,
+            max_call_input: (share.max_call_input > 0 || share.tokens.input == 0)
+                .then_some(share.max_call_input),
+            cache_write_unreported_calls: share.cache_write_unreported_calls,
+        };
+        undated.all = undated.all.minus(&bucket.all);
+        undated.long = undated.long.minus(&bucket.long);
+        let unreported = &mut undated.cache_write_unreported_calls;
+        *unreported = unreported.saturating_sub(bucket.cache_write_unreported_calls);
+        let cost = price_on(share.from)?.cost_bucket(&bucket);
+        total.usd += cost.usd;
+        total.partial |= cost.partial;
+    }
+    // What no period holds: the calls made before any dated price of the
+    // model. Its largest call is only known for the row as a whole.
+    if !undated.all.is_zero() || undated.cache_write_unreported_calls > 0 {
+        let cost = price_on(UNDATED)?.cost_bucket(&undated);
+        total.usd += cost.usd;
+        total.partial |= cost.partial;
+    }
+    Some(total)
+}
+
+/// A row built from stored totals (no per-call record), dated as if every
+/// call in it was made at `at`: put in the built-in price period of that
+/// date ([`UsageRow::date_all`]), so [`price_row`] prices it at the price of
+/// that day. For callers whose only usage record is a sum with one time.
+pub fn dated_totals(mut row: UsageRow, at: DateTime<Utc>) -> UsageRow {
+    let on = at.date_naive();
+    let period = rupu_config::pricing::price_period(&row.provider, &row.model, on);
+    row.date_all(period);
+    row
 }
 
 /// Fold token rows into a single summary, pricing each row.

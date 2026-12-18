@@ -73,9 +73,11 @@ pub struct TokenTotals {
     /// The sum over every model.
     pub total: Tokens,
     /// The same calls per `(provider, model)` as fold rows, each call
-    /// classified by its model's built-in long-context boundary as it is
-    /// recorded — what [`price_totals`] prices, so a call past the boundary
-    /// bills at its long tier even after it is summed.
+    /// classified by its model's built-in long-context boundary and, by its
+    /// row's `at`, into its built-in price period as it is recorded — what
+    /// [`price_totals`] prices, so a call past the boundary bills at its
+    /// long tier, and a call at the price of its date, even after it is
+    /// summed.
     pub rows: BTreeMap<(String, String), rupu_transcript::UsageRow>,
 }
 
@@ -91,6 +93,8 @@ impl TokenTotals {
         self.by_model.entry(key.clone()).or_default().add(&t);
         self.total.add(&t);
         let boundary = rupu_config::pricing::long_context_boundary(&row.provider, &row.model);
+        let on = row.at.date_naive();
+        let period = rupu_config::pricing::price_period(&row.provider, &row.model, on);
         self.rows
             .entry(key)
             .or_insert_with(|| rupu_transcript::UsageRow {
@@ -111,6 +115,7 @@ impl TokenTotals {
                     served_model: row.served_model.clone(),
                 },
                 boundary,
+                period,
             );
     }
 }
@@ -218,7 +223,8 @@ pub(crate) fn price_totals(totals: &TokenTotals, pricing: &PricingConfig) -> Pri
 }
 
 /// Whether `provider` / `model` has a USD price under `pricing` (a user
-/// `[pricing.<provider>."<model>"]` entry or the built-in table).
+/// `[pricing.<provider>."<model>"]` entry or the built-in table). Asked as
+/// of today; a model the built-in table prices has a price at every date.
 ///
 /// This is the launch-time gate on `budget.usd`: a cap on spend that cannot be
 /// priced would read `$0` forever, so it must not be treated as enforced. The
@@ -385,6 +391,27 @@ mod tests {
         let spend = price_ledgers(&[path], &pricing);
         assert!((spend.usd - want).abs() < 1e-9, "{} vs {want}", spend.usd);
         assert_eq!(spend.tokens, 407_000);
+    }
+
+    #[test]
+    fn a_budget_prices_each_call_at_the_price_of_its_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let dated = |id: &str, at: &str| LedgerRow {
+            at: at.parse().unwrap(),
+            ..row(id, "gemini", "gemini-2.5-pro", 1_000_000, 0, 0, 0)
+        };
+        write_ledger(
+            &path,
+            &[
+                dated("a", "2026-11-30T12:00:00Z"),
+                dated("b", "2026-12-01T12:00:00Z"),
+                dated("c", "2027-01-01T12:00:00Z"),
+            ],
+        );
+        // 1M input each at 1.25, then 0.75 (3.8 Flash's intro rate), then 1.50.
+        let spend = price_ledgers(&[path], &PricingConfig::default());
+        assert!((spend.usd - 3.5).abs() < 1e-9, "{}", spend.usd);
     }
 
     #[test]

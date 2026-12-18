@@ -28,7 +28,7 @@ use crate::runs::{
 use crate::transcript_paths::{agent_mirror_path, cache_path, global_dir_of};
 use crate::usage_ledger::{LedgerKind, LedgerRow};
 use crate::usage_summary::TurnPoint;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rupu_transcript::{transcript_key, CallUsage, Event, JsonlCursor, TierTokens, UsageRow};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -122,10 +122,18 @@ struct AgentAgg {
 
 /// Fold one call into `map[key]`, classifying it against its model's
 /// built-in long-context boundary
-/// ([`rupu_config::pricing::long_context_boundary`]) — config-independent,
+/// ([`rupu_config::pricing::long_context_boundary`]) and, by `at` (when the
+/// call was made), into its built-in price period
+/// ([`rupu_config::pricing::price_period`]) — both config-independent,
 /// since this index is shared by every customer.
-fn add_call(map: &mut BTreeMap<ModelKey, UsageRow>, key: ModelKey, call: &CallUsage) {
+fn add_call(
+    map: &mut BTreeMap<ModelKey, UsageRow>,
+    key: ModelKey,
+    call: &CallUsage,
+    at: Option<DateTime<Utc>>,
+) {
     let boundary = rupu_config::pricing::long_context_boundary(&key.0, &key.1);
+    let period = period_of(&key, at);
     map.entry(key)
         .or_insert_with_key(|k| UsageRow {
             provider: k.0.clone(),
@@ -133,7 +141,13 @@ fn add_call(map: &mut BTreeMap<ModelKey, UsageRow>, key: ModelKey, call: &CallUs
             agent: k.2.clone(),
             ..UsageRow::default()
         })
-        .add_call(call, boundary);
+        .add_call(call, boundary, period);
+}
+
+/// The built-in price period of a call of `key`'s model made at `at`.
+fn period_of(key: &ModelKey, at: Option<DateTime<Utc>>) -> Option<NaiveDate> {
+    let on = at?.date_naive();
+    rupu_config::pricing::price_period(&key.0, &key.1, on)
 }
 
 /// One ledger row's point, before labelling.
@@ -248,6 +262,7 @@ impl LedgerFold {
             &mut agg.by_model,
             (row.provider, row.model, row.agent),
             &call,
+            Some(row.at),
         );
         self.points.push(LedgerPoint {
             agent_run_id: row.agent_run_id,
@@ -268,6 +283,9 @@ struct TranscriptFold {
     cursor: JsonlCursor,
     /// `(provider, model, agent)` of the latest `RunStart`.
     start: Option<ModelKey>,
+    /// That `RunStart`'s `started_at`: what dates the calls after it (a
+    /// transcript `Usage` event has no time of its own) for pricing.
+    started_at: Option<DateTime<Utc>>,
     /// Calls after `RunStart`, keyed by the event's own provider/model and
     /// the run-start agent (`runs` unset).
     by_model: BTreeMap<ModelKey, UsageRow>,
@@ -296,6 +314,7 @@ impl TranscriptFold {
     /// where the cursor is held outside `self` and must not be disturbed.
     fn clear_fold_state(&mut self) {
         self.start = None;
+        self.started_at = None;
         self.by_model = BTreeMap::new();
         self.turns = 0;
         self.duration_ms = None;
@@ -321,8 +340,12 @@ impl TranscriptFold {
                 provider,
                 model,
                 agent,
+                started_at,
                 ..
-            } => self.start = Some((provider, model, agent)),
+            } => {
+                self.start = Some((provider, model, agent));
+                self.started_at = Some(started_at);
+            }
             ev @ Event::Usage { .. } => {
                 let compaction = matches!(
                     &ev,
@@ -347,7 +370,8 @@ impl TranscriptFold {
                     cached: call.tokens.cached,
                     cache_write: call.tokens.cache_write,
                 };
-                add_call(&mut self.by_model, (provider, model, agent), &call);
+                let key = (provider, model, agent);
+                add_call(&mut self.by_model, key, &call, self.started_at);
                 self.points.push(FoldPoint {
                     tokens: t,
                     transcript_turn,
@@ -2007,6 +2031,74 @@ mod tests {
         assert!((f - skew_want).abs() < 1e-9, "{f} vs {skew_want}");
         assert_eq!(skew.rows[0].long_context.input, 300_000);
         assert_eq!(skew.rows[0].long_context_boundary, Some(272_000));
+    }
+
+    /// Calls on either side of a dated built-in price change (Gemini 3.8
+    /// Flash's intro rate ends 2027-01-01) bill at the price of their own
+    /// date, even summed into one row: through the ledger by each row's
+    /// `at`, through a transcript by its run start.
+    #[test]
+    fn calls_are_priced_at_the_price_of_their_date() {
+        const P: &str = "google-gemini-cli";
+        const M: &str = "gemini-3.8-flash";
+        // 1M in + 100k out at 0.75 / 3.75, and at 1.50 / 7.50.
+        const INTRO: f64 = 0.75 + 0.375;
+        const LIST: f64 = 1.50 + 0.75;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = run_store(tmp.path());
+        let idx = UsageIndex::default();
+        let ledger_t = tmp.path().join("l.jsonl");
+        let dated_line = |id: &str, at: &str| {
+            let line = with_model(
+                ledger_line(
+                    id,
+                    Some("s"),
+                    None,
+                    "run_A",
+                    None,
+                    &ledger_t,
+                    1_000_000,
+                    100_000,
+                    LedgerKind::Turn,
+                ),
+                P,
+                M,
+                None,
+            );
+            let mut row: LedgerRow = serde_json::from_str(line.trim_end()).unwrap();
+            row.at = at.parse().unwrap();
+            serde_json::to_string(&row).unwrap() + "\n"
+        };
+        create_run(&store, "run_EDGE", RunStatus::Running);
+        let lines = dated_line("edge_0", "2026-12-31T23:00:00Z")
+            + &dated_line("edge_1", "2027-01-01T01:00:00Z");
+        append(&store.usage_ledger_path("run_EDGE"), &lines);
+        let edge = idx.run_usage(&store, "run_EDGE");
+        assert_eq!(edge.rows.len(), 1, "one row, two periods");
+        let (cost, partial) = run_cost(&edge);
+        assert!(!partial);
+        assert!((cost - (INTRO + LIST)).abs() < 1e-9, "{cost}");
+
+        // A transcript's calls are dated by its `RunStart`.
+        for (id, started, want) in [
+            ("run_DEC", "2026-12-31T23:59:00Z", 2.0 * INTRO),
+            ("run_JAN", "2027-01-01T00:00:00Z", 2.0 * LIST),
+        ] {
+            let path = tmp.path().join(format!("transcripts/{id}.jsonl"));
+            let text = transcript_lines("coder", P, M, &[(1_000_000, 100_000); 2]);
+            let (first, rest) = text.split_once('\n').unwrap();
+            let mut start: Event = serde_json::from_str(first).unwrap();
+            if let Event::RunStart { started_at, .. } = &mut start {
+                *started_at = started.parse().unwrap();
+            }
+            append(&path, &(event_json(&start) + rest));
+            create_run(&store, id, RunStatus::Running);
+            store
+                .append_step_result(id, &step_result("s", &path))
+                .unwrap();
+            let (cost, _) = run_cost(&idx.run_usage(&store, id));
+            assert!((cost - want).abs() < 1e-9, "{id}: {cost} vs {want}");
+        }
     }
 
     #[test]

@@ -323,6 +323,7 @@ async fn every_local_agent_launch_writes_ledger_rows() {
             &[&r.transcript],
             Default::default(),
             &rupu_transcript::no_long_context,
+            &rupu_transcript::no_price_periods,
         );
         assert_eq!(
             totals.iter().map(|t| t.input_tokens).sum::<u64>(),

@@ -11064,6 +11064,7 @@ fn mirrored_unit_tokens(transcript_path: &Path) -> (u64, u64) {
         &[transcript_path],
         Default::default(),
         &rupu_transcript::no_long_context,
+        &rupu_transcript::no_price_periods,
     )
         .iter()
         .fold((0u64, 0u64), |(i, o), r| {
