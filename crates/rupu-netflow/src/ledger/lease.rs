@@ -71,10 +71,11 @@ impl LedgerLease {
         }
         let locks = File::from(openat(&root, ".leases", dir_flags(), Mode::empty())?);
         let lock_name = format!("{name}.lock");
-        let lock = File::from(openat(
+        // Every reader and writer of a new ledger creates its lock at once.
+        let lock = File::from(rupu_lockfile::open_or_create_at(
             &locks,
-            &lock_name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            lock_name.as_str(),
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
         regular(&lock, true)?;
@@ -170,12 +171,11 @@ impl LedgerLease {
         self.validate()?;
         #[cfg(unix)]
         {
-            let file = File::from(openat(
+            let file = File::from(rupu_lockfile::open_or_create_at(
                 &self.root,
                 self.name(),
                 OFlags::WRONLY
                     | OFlags::APPEND
-                    | OFlags::CREATE
                     | OFlags::NOFOLLOW
                     | OFlags::NONBLOCK
                     | OFlags::CLOEXEC,
@@ -186,10 +186,7 @@ impl LedgerLease {
         }
         #[cfg(not(unix))]
         {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
+            rupu_lockfile::open_append(&self.path)
         }
     }
     /// Replace a landed ledger using a private, newly created temporary inode.
@@ -307,6 +304,31 @@ fn changed() -> io::Error {
 mod tests {
     use super::*;
     use std::{fs, io::Write, os::unix::fs::symlink};
+    /// Every writer of a new ledger creates `.leases/<name>.lock` and the
+    /// ledger itself at once, relative to a directory descriptor — the open
+    /// that loses the macOS `O_CREAT` race with `ENOENT` (a bare `openat`
+    /// failed here in about 5% of these opens). Through `rupu_lockfile`
+    /// every lease and append succeeds.
+    #[test]
+    fn many_writers_creating_a_ledger_at_once_all_lease_and_append() {
+        const WRITERS: usize = 16;
+        for _ in 0..40 {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("run_fixture.jsonl");
+            let barrier = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                for _ in 0..WRITERS {
+                    let (barrier, path) = (&barrier, &path);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let lease = LedgerLease::shared(path).unwrap();
+                        lease.append().unwrap().write_all(b"x\n").unwrap();
+                    });
+                }
+            });
+            assert_eq!(fs::read_to_string(&path).unwrap().len(), 2 * WRITERS);
+        }
+    }
     #[test]
     fn shared_writers_exclude_cleanup_and_other_ledgers_remain_independent() {
         let temp = tempfile::tempdir().unwrap();

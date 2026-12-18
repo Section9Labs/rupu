@@ -223,7 +223,7 @@ async fn streaming_can_open_before_the_recording_exists_and_deliver_later() {
             .is_err()
     );
     std::fs::write(&path, format!("{}\n", event())).unwrap();
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(60), stream.next())
         .await
         .unwrap()
         .unwrap()

@@ -101,7 +101,7 @@ impl Input {
         })
     }
     pub fn deadline(&self) -> ApiResult<()> {
-        if self.start.elapsed() > Duration::from_secs(5) {
+        if self.start.elapsed() > super::WORK_DEADLINE {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "workflow capture work deadline exceeded".into(),

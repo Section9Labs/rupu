@@ -150,7 +150,7 @@ impl Work {
                 "transcript_window_cancelled",
             ));
         }
-        if self.started.elapsed() > std::time::Duration::from_secs(5) {
+        if self.started.elapsed() > super::WORK_DEADLINE {
             return Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "transcript_window_work_limit",

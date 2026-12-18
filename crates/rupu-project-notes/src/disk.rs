@@ -183,13 +183,13 @@ impl WriteLock {
     }
 }
 pub(crate) fn lock(dir: &File) -> Result<WriteLock, NotesError> {
-    let fd = fs::openat(
+    // Concurrent writers create `.lock` at once; see `rupu_lockfile`.
+    let fd = rupu_lockfile::open_or_create_at(
         dir,
         ".lock",
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(io)?;
+    )?;
     let file: File = fd.into();
     let stat = fs::fstat(&file).map_err(io)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
@@ -299,6 +299,31 @@ pub(crate) fn write(dir: &File, bytes: &[u8]) -> Result<(), NotesError> {
 #[cfg(test)]
 mod import_snapshot_tests {
     use super::*;
+    /// Every writer of a project's notes creates `.lock` at once, relative to
+    /// the directory descriptor — the open that loses the macOS `O_CREAT`
+    /// race with `ENOENT`. Each writer either takes the lock or is told it
+    /// is busy; none fails to open it.
+    #[test]
+    fn many_writers_creating_the_lock_at_once_each_take_it_or_see_it_busy() {
+        const WRITERS: usize = 16;
+        for _ in 0..40 {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = File::open(temp.path()).unwrap();
+            let barrier = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                for _ in 0..WRITERS {
+                    let (barrier, dir) = (&barrier, &dir);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        match lock(dir) {
+                            Ok(_) | Err(NotesError::Busy) => (),
+                            Err(e) => panic!("{e}"),
+                        }
+                    });
+                }
+            });
+        }
+    }
     #[test]
     fn replaced_import_file_with_identical_bytes_is_not_the_reviewed_handle() {
         let temp = tempfile::tempdir().unwrap();

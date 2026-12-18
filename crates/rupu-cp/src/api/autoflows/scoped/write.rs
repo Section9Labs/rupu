@@ -67,13 +67,9 @@ mod unix {
         let root = root.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let dir = directory(&root.canonicalize().map_err(invalid)?)?;
-            let flags = OFlags::RDWR
-                | OFlags::CREATE
-                | OFlags::NOFOLLOW
-                | OFlags::NONBLOCK
-                | OFlags::CLOEXEC;
+            let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let file = File::from(
-                rustix::fs::openat(
+                rupu_lockfile::open_or_create_at(
                     &dir,
                     ".workflow-definitions.lock",
                     flags,

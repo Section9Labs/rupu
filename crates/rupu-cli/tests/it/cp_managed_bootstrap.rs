@@ -52,6 +52,8 @@ impl Fixture {
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            // Without HOME the child would find the user's real home.
+            .env("HOME", &self.root)
             .env("RUPU_HOME", self.root.join(".rupu"))
             .env("RUPU_AUTH_FILE", self.root.join(".rupu/auth.json"))
             .env("RUPU_NO_UPDATE_CHECK", "1")

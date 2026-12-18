@@ -1129,3 +1129,32 @@ fn linked_reply_fails_closed_when_the_participant_ledger_is_incomplete() {
         .is_err());
     assert_eq!(messages(&a).len(), 1);
 }
+
+/// Every participant of a new space creates `log.jsonl.lock` (and the
+/// participant registry, the board and the inboxes beside it) at the same
+/// moment. Each of those opens goes through `rupu_lockfile`, so none of
+/// them may fail with the macOS `O_CREAT` race's `ENOENT`, and nothing is
+/// lost: every join and every post is in the log.
+#[test]
+fn many_participants_creating_a_space_at_once_all_write_it() {
+    const WRITERS: usize = 16;
+    for _ in 0..20 {
+        let tmp = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for i in 0..WRITERS {
+                let (barrier, space) = (&barrier, tmp.path());
+                scope.spawn(move || {
+                    let bus = Bus::open(space, format!("otter#{i}"));
+                    barrier.wait();
+                    bus.join(member("otter", &format!("run_{i}"), None, None))
+                        .unwrap();
+                    bus.post(PostKind::Note, None, "hello").unwrap();
+                });
+            }
+        });
+        let reader = Bus::open(tmp.path(), "reader");
+        assert_eq!(messages(&reader).len(), WRITERS);
+        assert_eq!(reader.roster().unwrap().participants().count(), WRITERS);
+    }
+}

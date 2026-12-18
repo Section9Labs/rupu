@@ -57,12 +57,8 @@ pub(crate) fn lock_config(path: &Path) -> Result<std::fs::File, ConfigWriteError
 
     // Advisory lock (best-effort serialization).
     let lock_path = path.with_extension("lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&lock_path)
-        .map_err(|e| ConfigWriteError::Io(e.to_string()))?;
+    let lock_file =
+        rupu_lockfile::open_lock(&lock_path).map_err(|e| ConfigWriteError::Io(e.to_string()))?;
     fs2::FileExt::lock_exclusive(&lock_file)
         .map_err(|e| ConfigWriteError::Locked(e.to_string()))?;
     Ok(lock_file)
@@ -205,12 +201,8 @@ pub fn write_atomic_raw(path: &Path, contents: &str) -> Result<(), ConfigWriteEr
 
     // Advisory lock (best-effort serialization), mirroring `write_atomic`.
     let lock_path = append("lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&lock_path)
-        .map_err(|e| ConfigWriteError::Io(e.to_string()))?;
+    let lock_file =
+        rupu_lockfile::open_lock(&lock_path).map_err(|e| ConfigWriteError::Io(e.to_string()))?;
     fs2::FileExt::lock_exclusive(&lock_file)
         .map_err(|e| ConfigWriteError::Locked(e.to_string()))?;
 

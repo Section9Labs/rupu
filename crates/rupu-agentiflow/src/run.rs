@@ -472,10 +472,7 @@ impl EventLog {
     fn append(&self, line: &Value) -> std::io::Result<()> {
         let mut buf = serde_json::to_vec(line).map_err(std::io::Error::other)?;
         buf.push(b'\n');
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut f = rupu_lockfile::open_append(&self.path)?;
         // One `write_all` of the whole line: an appended write this small is
         // not interleaved with another writer's.
         f.write_all(&buf)

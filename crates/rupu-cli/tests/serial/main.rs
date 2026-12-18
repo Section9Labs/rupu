@@ -7,10 +7,18 @@
 //! for its whole body and this binary runs one test at a time. Tests that
 //! don't touch process state belong in `tests/it/`, which runs in parallel.
 //! `tests/it/test_layout.rs` checks that each test here takes the lock.
+//!
+//! The binary also never sees the user's real home: the first lock points
+//! `HOME` and `RUPU_HOME` at a throwaway directory for the rest of the run
+//! ([`TestHome`]), so the CLI this binary runs in process (and the panic
+//! hook it installs, which writes crash logs under the global dir) and every
+//! `rupu` child it spawns resolve there unless a test names its own. Each
+//! guard then checks that the real `~/.rupu` gained no entry.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// The one lock over process env + cwd for this binary.
 pub static ENV_LOCK: ProcessStateLock = ProcessStateLock(tokio::sync::Mutex::const_new(()));
@@ -43,6 +51,9 @@ pub struct ProcessStateGuard<'a> {
 
 impl<'a> ProcessStateGuard<'a> {
     fn new(lock: tokio::sync::MutexGuard<'a, ()>) -> Self {
+        // Under the lock, before the snapshot: the isolated home is what
+        // every guard restores.
+        TestHome::get();
         Self {
             _lock: lock,
             env: std::env::vars_os().collect(),
@@ -67,6 +78,111 @@ impl Drop for ProcessStateGuard<'_> {
         // Not unwrap: a failed restore must not turn into a panic while
         // unwinding from a test's own failure (that aborts the binary).
         let _ = std::env::set_current_dir(&self.cwd);
+        if let Err(written) = TestHome::get().check_real_home() {
+            if std::thread::panicking() {
+                eprintln!("{written}");
+            } else {
+                panic!("{written}");
+            }
+        }
+    }
+}
+
+/// The home this binary runs under, and what the user's real `~/.rupu`
+/// (and its `cache/`, where crash logs go) held when it started.
+pub struct TestHome {
+    home: PathBuf,
+    real_rupu: Option<PathBuf>,
+    seen: Mutex<RealRupu>,
+}
+
+/// The entry names of the real `~/.rupu` and `~/.rupu/cache`. Names, not
+/// mtimes: a `rupu` the user has running may rewrite files in place, but a
+/// new crash log, run directory or cache file there means a test escaped.
+#[derive(Clone, PartialEq)]
+struct RealRupu {
+    top: BTreeSet<OsString>,
+    cache: BTreeSet<OsString>,
+}
+
+impl RealRupu {
+    fn read(rupu: &Path) -> Self {
+        let names = |dir: &Path| -> BTreeSet<OsString> {
+            std::fs::read_dir(dir)
+                .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default()
+        };
+        Self {
+            top: names(rupu),
+            cache: names(&rupu.join("cache")),
+        }
+    }
+}
+
+impl TestHome {
+    /// Installs the isolated home on first use (the first test to take
+    /// [`ENV_LOCK`], which holds it, so nothing else reads the env then).
+    pub fn get() -> &'static TestHome {
+        static HOME: OnceLock<TestHome> = OnceLock::new();
+        HOME.get_or_init(|| {
+            let real_rupu = dirs::home_dir().map(|home| home.join(".rupu"));
+            let home = tempfile::Builder::new()
+                .prefix("rupu-serial-home-")
+                .tempdir()
+                .expect("the serial suite's home")
+                .keep();
+            std::fs::create_dir_all(home.join(".rupu")).unwrap();
+            std::env::set_var("HOME", &home);
+            std::env::set_var("RUPU_HOME", home.join(".rupu"));
+            let seen = Mutex::new(RealRupu::read(
+                real_rupu.as_deref().unwrap_or(Path::new("/nonexistent")),
+            ));
+            TestHome {
+                home,
+                real_rupu,
+                seen,
+            }
+        })
+    }
+
+    /// The isolated home (what `HOME` is while no test overrides it).
+    pub fn path(&self) -> &Path {
+        &self.home
+    }
+
+    /// The user's real `~/.rupu`, as `HOME` named it when the binary began.
+    pub fn real_rupu(&self) -> Option<&Path> {
+        self.real_rupu.as_deref()
+    }
+
+    /// `Err` naming what appeared in the real `~/.rupu` since the last
+    /// check. Reported once: the next check starts from what is there now.
+    fn check_real_home(&self) -> Result<(), String> {
+        let Some(real) = &self.real_rupu else {
+            return Ok(());
+        };
+        let now = RealRupu::read(real);
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let new: Vec<String> = now
+            .top
+            .difference(&seen.top)
+            .map(|n| real.join(n))
+            .chain(
+                now.cache
+                    .difference(&seen.cache)
+                    .map(|n| real.join("cache").join(n)),
+            )
+            .map(|p| p.display().to_string())
+            .collect();
+        *seen = now;
+        if new.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "this test wrote the user's real home (HOME/RUPU_HOME must stay isolated; \
+                 a rupu you have running there could also have made these): {new:?}"
+            ))
+        }
     }
 }
 
@@ -130,6 +246,7 @@ mod coverage_audit_cli;
 mod customer_cli;
 mod customer_layer;
 mod engagement_resume;
+mod home_isolation;
 mod host_local;
 mod launch_kinds;
 mod message_cli;

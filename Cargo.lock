@@ -4623,6 +4623,7 @@ dependencies = [
  "rupu-coverage",
  "rupu-fleet",
  "rupu-launch",
+ "rupu-lockfile",
  "rupu-orchestrator",
  "rupu-providers",
  "rupu-runtime",
@@ -4763,6 +4764,7 @@ dependencies = [
  "rupu-findings-report",
  "rupu-fleet",
  "rupu-launch",
+ "rupu-lockfile",
  "rupu-mcp",
  "rupu-mcp-client",
  "rupu-netflow",
@@ -4840,6 +4842,7 @@ dependencies = [
  "insta",
  "jsonschema",
  "quick-xml 0.36.2",
+ "rupu-lockfile",
  "rupu-query",
  "rustix 1.1.4",
  "serde",
@@ -4887,6 +4890,7 @@ dependencies = [
  "rupu-findings-report",
  "rupu-fleet",
  "rupu-launch",
+ "rupu-lockfile",
  "rupu-mcp",
  "rupu-mcp-client",
  "rupu-netflow",
@@ -4952,6 +4956,7 @@ name = "rupu-fleet"
 version = "0.89.0"
 dependencies = [
  "chrono",
+ "rupu-lockfile",
  "rusqlite",
  "rustix 1.1.4",
  "serde",
@@ -4977,6 +4982,7 @@ dependencies = [
  "rupu-config",
  "rupu-coverage",
  "rupu-fleet",
+ "rupu-lockfile",
  "rupu-netflow",
  "rupu-orchestrator",
  "rupu-providers",
@@ -4994,6 +5000,14 @@ dependencies = [
  "tokio-util",
  "tracing",
  "ulid",
+]
+
+[[package]]
+name = "rupu-lockfile"
+version = "0.89.0"
+dependencies = [
+ "rustix 1.1.4",
+ "tempfile",
 ]
 
 [[package]]
@@ -5045,6 +5059,7 @@ dependencies = [
  "httpmock",
  "reqwest 0.12.28",
  "reqwest-middleware",
+ "rupu-lockfile",
  "rustix 1.1.4",
  "serde",
  "serde_json",
@@ -5088,6 +5103,7 @@ dependencies = [
  "rupu-config",
  "rupu-coverage",
  "rupu-fleet",
+ "rupu-lockfile",
  "rupu-mcp",
  "rupu-netflow",
  "rupu-providers",
@@ -5117,6 +5133,7 @@ version = "0.89.0"
 dependencies = [
  "chrono",
  "hex",
+ "rupu-lockfile",
  "rustix 1.1.4",
  "serde",
  "serde_json",
@@ -5141,6 +5158,7 @@ dependencies = [
  "reqwest 0.12.28",
  "reqwest-middleware",
  "rupu-config",
+ "rupu-lockfile",
  "rupu-netflow",
  "serde",
  "serde_json",
@@ -5181,6 +5199,7 @@ dependencies = [
  "rupu-config",
  "rupu-coverage",
  "rupu-fleet",
+ "rupu-lockfile",
  "rupu-mcp-client",
  "rupu-netflow",
  "rupu-netwatch",
@@ -5302,6 +5321,7 @@ version = "0.89.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "rupu-lockfile",
  "rupu-netflow",
  "serde",
  "serde_json",
@@ -5369,6 +5389,7 @@ dependencies = [
  "predicates",
  "rand 0.8.6",
  "rupu-config",
+ "rupu-lockfile",
  "rupu-runtime",
  "rupu-scm",
  "serde",

@@ -812,14 +812,10 @@ fn now() -> String {
 fn append<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), FleetError> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| FleetError::Io {
-            action: format!("open {}", path.display()),
-            source: e,
-        })?;
+    let mut f = rupu_lockfile::open_append(path).map_err(|e| FleetError::Io {
+        action: format!("open {}", path.display()),
+        source: e,
+    })?;
     f.write_all(&line).map_err(|e| FleetError::Io {
         action: format!("append {}", path.display()),
         source: e,
@@ -828,15 +824,10 @@ fn append<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), FleetError>
 
 /// An exclusive `flock` on `path`, held while the returned file lives.
 pub(crate) fn lock_exclusive(path: &Path) -> Result<std::fs::File, FleetError> {
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|e| FleetError::Io {
-            action: format!("open {}", path.display()),
-            source: e,
-        })?;
+    let lock = rupu_lockfile::open_lock(path).map_err(|e| FleetError::Io {
+        action: format!("open {}", path.display()),
+        source: e,
+    })?;
     loop {
         match rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive) {
             Ok(()) => return Ok(lock),

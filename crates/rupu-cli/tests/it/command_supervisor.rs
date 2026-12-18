@@ -21,6 +21,11 @@ fn qualify_helper_startup() {
             .args([MODE, "/bin/sh", "-c", "true"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            // A cleared environment has no HOME: a `rupu` that then resolved
+            // its global dir (a crash log, say) would find the user's real
+            // one through the password database.
+            .env("HOME", directory.path())
+            .env("RUPU_HOME", directory.path().join(".rupu"))
             .current_dir(directory.path())
             .process_group(0)
             .stdin(Stdio::piped())
@@ -72,6 +77,8 @@ impl Supervisor {
             .args([MODE, "/bin/sh", "-c", script])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            .env("HOME", directory)
+            .env("RUPU_HOME", directory.join(".rupu"))
             .env("SUPERVISOR_TEST_VALUE", "preserved")
             .current_dir(directory)
             .process_group(0)
@@ -262,6 +269,8 @@ fn closed_control_before_start_does_not_spawn_target() {
     let directory = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rupu"))
         .args([MODE, "/bin/sh", "-c", "echo started > must-not-exist"])
+        .env("HOME", directory.path())
+        .env("RUPU_HOME", directory.path().join(".rupu"))
         .current_dir(directory.path())
         .stdin(Stdio::null())
         .output()
@@ -278,6 +287,8 @@ fn missing_target_reports_failure_without_protocol_in_stdout() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rupu"))
         .arg(MODE)
         .arg(directory.path().join("missing-executable"))
+        .env("HOME", directory.path())
+        .env("RUPU_HOME", directory.path().join(".rupu"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

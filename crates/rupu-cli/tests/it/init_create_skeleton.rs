@@ -70,8 +70,11 @@ fn creates_the_project_local_netflow_directory_so_it_routes_locally() {
 #[test]
 fn rerunning_init_reports_the_netflow_directory_as_skipped_not_created_again() {
     let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
 
     let first = std::process::Command::new(env!("CARGO_BIN_EXE_rupu"))
+        .env("HOME", home.path())
+        .env("RUPU_HOME", home.path().join(".rupu"))
         .args(["init", tmp.path().to_str().unwrap()])
         .output()
         .expect("spawn rupu (first init)");
@@ -83,6 +86,8 @@ fn rerunning_init_reports_the_netflow_directory_as_skipped_not_created_again() {
     );
 
     let second = std::process::Command::new(env!("CARGO_BIN_EXE_rupu"))
+        .env("HOME", home.path())
+        .env("RUPU_HOME", home.path().join(".rupu"))
         .args(["init", tmp.path().to_str().unwrap()])
         .output()
         .expect("spawn rupu (second init)");

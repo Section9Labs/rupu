@@ -61,7 +61,7 @@ impl JsonlWriter {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let f = OpenOptions::new().create(true).append(true).open(path)?;
+        let f = rupu_lockfile::open_append(path)?;
         Ok(Self {
             inner: BufWriter::new(f),
         })

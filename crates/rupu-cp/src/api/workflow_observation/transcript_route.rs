@@ -110,7 +110,7 @@ pub(super) async fn admitted<T: Send + 'static>(
         let _permit = permit;
         work(worker_cancel)
     });
-    match tokio::time::timeout(Duration::from_secs(5), worker).await {
+    match tokio::time::timeout(super::WORK_DEADLINE, worker).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(ApiError::internal("transcript window task failed")),
         Err(_) => {

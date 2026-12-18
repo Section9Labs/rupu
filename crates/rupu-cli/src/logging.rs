@@ -96,11 +96,7 @@ pub fn init_to_file(cfg_level: Option<&str>) -> Option<PathBuf> {
         return None;
     }
     let log_path = cache_dir.join("rupu.log");
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    else {
+    let Ok(file) = rupu_lockfile::open_append(&log_path) else {
         init(cfg_level);
         return None;
     };

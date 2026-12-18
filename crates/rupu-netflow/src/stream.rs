@@ -62,17 +62,9 @@ fn locked_append_bytes(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path(path))?;
+    let lock = rupu_lockfile::open_lock(lock_path(path))?;
     lock.lock()?;
-    let res = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(buf));
+    let res = rupu_lockfile::open_append(path).and_then(|mut f| f.write_all(buf));
     let _ = lock.unlock();
     res
 }

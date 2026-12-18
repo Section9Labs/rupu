@@ -289,7 +289,7 @@ fn attribution(
     for section in ["attempts", "checkpoints"] {
         for bytes in &c.sections[section] {
             check_cancel(cancel)?;
-            if start.elapsed() > Duration::from_secs(5) {
+            if start.elapsed() > super::WORK_DEADLINE {
                 return Err(ApiError(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "member attribution work deadline exceeded".into(),

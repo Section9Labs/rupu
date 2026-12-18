@@ -162,11 +162,7 @@ fn with_file_lock<T>(lock: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std
     if let Some(dir) = lock.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock)?;
+    let file = rupu_lockfile::open_lock(lock)?;
     file.lock()?;
     let out = f();
     let _ = file.unlock();
@@ -278,10 +274,7 @@ pub fn append_roster_line(
     let mut json = serde_json::to_string(line)?;
     json.push('\n');
     with_file_lock(&sidecar_lock(&path), || {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut f = rupu_lockfile::open_append(&path)?;
         f.write_all(json.as_bytes())
     })
 }

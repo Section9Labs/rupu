@@ -1,7 +1,6 @@
 use crate::ledger::events::FileTouchEvent;
 use crate::ledger::paths::CoveragePaths;
 use std::sync::Arc;
-use tokio::fs::OpenOptions;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -40,28 +39,43 @@ impl CoverageWriterHandle {
 
     /// Block until pending writes have flushed, then shut down the task.
     pub async fn shutdown(self) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = self.writer.tx.send(WriteRequest::Flush(tx)).await;
-        let _ = rx.await;
+        self.writer.flush().await;
         drop(self.writer);
         let _ = self.task.await;
     }
 }
 
 impl CoverageWriter {
+    /// Queue a touch for the ledger. Returns once it is queued, not written:
+    /// a tool that touches a file never waits on the ledger's I/O.
     pub async fn record_file_touch(&self, event: FileTouchEvent) {
         let _ = self.tx.send(WriteRequest::File(Box::new(event))).await;
+    }
+
+    /// A barrier: returns once every touch queued before this call is in the
+    /// ledger (written and flushed, or its failure logged). The queue is
+    /// FIFO, so the writer reaches this request only after them.
+    ///
+    /// Whatever reads `files.jsonl` in the run that queues touches
+    /// (`coverage.mark`, `coverage.remaining`) awaits this first; reading
+    /// straight away could miss a `read_file` made one call earlier. A
+    /// writer that has stopped returns at once.
+    pub async fn flush(&self) {
+        let (ack, done) = tokio::sync::oneshot::channel();
+        if self.tx.send(WriteRequest::Flush(ack)).await.is_ok() {
+            let _ = done.await;
+        }
     }
 }
 
 async fn run_writer(paths: CoveragePaths, mut rx: mpsc::Receiver<WriteRequest>) {
-    let mut files_f = match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.files)
+    // Every run on a target appends here, and may create it at once.
+    let path = paths.files.clone();
+    let opened = tokio::task::spawn_blocking(move || rupu_lockfile::open_append(path))
         .await
-    {
-        Ok(f) => f,
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    let mut files_f = match opened {
+        Ok(f) => tokio::fs::File::from_std(f),
         Err(e) => {
             tracing::error!(?e, path = ?paths.files, "open coverage files.jsonl");
             return;

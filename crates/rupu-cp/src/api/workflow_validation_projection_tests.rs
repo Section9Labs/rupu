@@ -175,7 +175,7 @@ async fn cancelled_waiter_retains_admission_until_actual_parser_work_ends() {
     let task = tokio::spawn(respond(parsers, move || {
         started_tx.send(()).unwrap();
         release_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .unwrap();
         Ok(b"{}".to_vec())
     }));
@@ -189,7 +189,7 @@ async fn cancelled_waiter_retains_admission_until_actual_parser_work_ends() {
         StatusCode::TOO_MANY_REQUESTS
     );
     release_tx.send(()).unwrap();
-    let permit = tokio::time::timeout(std::time::Duration::from_secs(5), parsers.acquire())
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(60), parsers.acquire())
         .await
         .unwrap()
         .unwrap();

@@ -369,15 +369,10 @@ impl Board {
     /// never wedge the key.
     fn reap_expired(&self, key: &str, claim_path: &Path) -> Result<bool, FleetError> {
         let lock_path = self.reap_lock_path(key);
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| FleetError::Io {
-                action: format!("open reap lock {}", lock_path.display()),
-                source: e,
-            })?;
+        let lock = rupu_lockfile::open_lock(&lock_path).map_err(|e| FleetError::Io {
+            action: format!("open reap lock {}", lock_path.display()),
+            source: e,
+        })?;
         match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
@@ -887,14 +882,10 @@ fn append_jsonl<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Fleet
     }
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| FleetError::Io {
-            action: format!("open {}", path.display()),
-            source: e,
-        })?;
+    let mut f = rupu_lockfile::open_append(path).map_err(|e| FleetError::Io {
+        action: format!("open {}", path.display()),
+        source: e,
+    })?;
     f.write_all(&line).map_err(|e| FleetError::Io {
         action: format!("append {}", path.display()),
         source: e,

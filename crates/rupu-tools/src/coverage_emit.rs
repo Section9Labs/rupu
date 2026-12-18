@@ -22,6 +22,16 @@ pub fn attribution_from(ctx: &ToolContext) -> Attribution {
     }
 }
 
+/// Wait until every touch this run queued so far is in its `files.jsonl`
+/// (see [`rupu_coverage::CoverageWriter::flush`]). A tool that reads the
+/// touch ledger calls this first, so it sees the `read_file` made just
+/// before it. A no-op without a writer.
+pub async fn settle(ctx: &ToolContext) {
+    if let Some(writer) = &ctx.services.coverage_writer {
+        writer.flush().await;
+    }
+}
+
 /// Emit a `FileTouchEvent` to the writer attached to `ctx`, if any.
 /// Silently no-ops when `ctx.services.coverage_writer` is `None`.
 pub async fn emit(ctx: &ToolContext, event: FileTouchEvent) {

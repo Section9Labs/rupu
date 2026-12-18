@@ -67,11 +67,7 @@ fn lock_registry(global: &Path) -> ApiResult<fs::File> {
         .map_err(|_| ApiError::internal("cannot open MCP configuration directory"))?;
     let lock_path = global.join("mcp.lock");
     ordinary_file(&lock_path)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path)
+    let lock = rupu_lockfile::open_lock(lock_path)
         .map_err(|_| ApiError::internal("cannot open MCP configuration lock"))?;
     lock.try_lock_exclusive()
         .map_err(|_| ApiError::conflict("MCP configuration is busy; refresh before saving"))?;

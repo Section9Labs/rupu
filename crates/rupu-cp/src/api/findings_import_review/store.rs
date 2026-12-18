@@ -93,14 +93,10 @@ impl Store {
             let global = global.canonicalize()?;
             let owner = open_directory(&global)?;
             let root = private_directory(&owner, "finding-import-reviews")?;
-            let lease = File::from(rustix::fs::openat(
+            let lease = File::from(rupu_lockfile::open_or_create_at(
                 &root,
                 "lease",
-                OFlags::RDWR
-                    | OFlags::CREATE
-                    | OFlags::NOFOLLOW
-                    | OFlags::NONBLOCK
-                    | OFlags::CLOEXEC,
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::from_bits_truncate(0o600),
             )?);
             private_file(&lease)?;

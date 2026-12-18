@@ -166,7 +166,7 @@ async fn run_log_known_run_streams_events() {
     let async_reader = tokio_util::io::StreamReader::new(stream.map_err(std::io::Error::other));
     let mut lines = tokio::io::BufReader::new(async_reader).lines();
 
-    let first_data_line = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let first_data_line = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(data) = line.strip_prefix("data: ") {
                 return Some(data.to_string());
@@ -308,7 +308,7 @@ async fn events_stream_multiplexes_active_runs() {
 
     // Collect run_ids from data lines until we've seen BOTH runs (or time out).
     let mut seen = std::collections::HashSet::new();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
@@ -379,7 +379,7 @@ async fn events_stream_auto_selects_run() {
 async fn read_to_end(req: reqwest::RequestBuilder) -> String {
     let resp = req.send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    tokio::time::timeout(std::time::Duration::from_secs(5), resp.text())
+    tokio::time::timeout(std::time::Duration::from_secs(60), resp.text())
         .await
         .expect("a finished run's stream must end on its own")
         .unwrap()

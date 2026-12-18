@@ -15,7 +15,6 @@
 //! tunnel read pump, the bucket poller and the SSH tail pump, all on the
 //! runtime.
 
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,11 +83,7 @@ fn validate_run_id(id: &str) -> Result<(), MirrorError> {
 /// (`writeln!` would issue two writes: the line, then the `\n`).
 fn append_line(path: &Path, mut line: String) -> std::io::Result<()> {
     line.push('\n');
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(line.as_bytes())
+    rupu_lockfile::open_append(path)?.write_all(line.as_bytes())
 }
 
 /// Mirrors artifact files streamed from a remote tunnel node into the

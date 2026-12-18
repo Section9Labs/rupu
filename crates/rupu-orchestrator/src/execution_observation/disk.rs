@@ -52,16 +52,19 @@ pub(super) fn open_run_directory(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn regular(dir: &File, name: &str, create: bool, exclusive: bool) -> io::Result<File> {
-    let mut flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    flags |= if create {
-        OFlags::WRONLY | OFlags::CREATE
-    } else {
-        OFlags::RDONLY
-    };
-    if exclusive {
-        flags |= OFlags::EXCL;
-    }
-    let file = File::from(fs::openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?);
+    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mode = Mode::RUSR | Mode::WUSR;
+    let file = File::from(match (create, exclusive) {
+        (true, true) => fs::openat(
+            dir,
+            name,
+            flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            mode,
+        )?,
+        // Concurrent observers create the same lock at once; see `rupu_lockfile`.
+        (true, false) => rupu_lockfile::open_or_create_at(dir, name, flags | OFlags::WRONLY, mode)?,
+        (false, _) => fs::openat(dir, name, flags | OFlags::RDONLY, Mode::empty())?,
+    });
     verify(dir, name, &file, false)?;
     Ok(file)
 }

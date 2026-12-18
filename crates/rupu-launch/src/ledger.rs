@@ -318,11 +318,10 @@ fn locked<T>(
     act: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     std::fs::create_dir_all(dir)?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(dir.join(CHILDREN_FILE))?;
+    let mut f = rupu_lockfile::open_or_create(
+        std::fs::OpenOptions::new().read(true).append(true),
+        dir.join(CHILDREN_FILE),
+    )?;
     f.lock_exclusive()?;
     let done = act(&mut f);
     let _ = FileExt::unlock(&f);

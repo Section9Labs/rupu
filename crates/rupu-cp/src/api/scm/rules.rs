@@ -168,22 +168,13 @@ async fn write(
 fn try_lock(path: &Path) -> ApiResult<File> {
     let lock_path = path.with_extension("lock");
     #[cfg(unix)]
-    let opened: std::io::Result<File> = rustix::fs::open(
+    let opened: std::io::Result<File> = rupu_lockfile::open_or_create_path(
         &lock_path,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )
-    .map(File::from)
-    .map_err(Into::into);
+    );
     #[cfg(not(unix))]
-    let opened = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path);
+    let opened = rupu_lockfile::open_lock(&lock_path);
     let file = opened
         .map_err(|_| ApiError::bad_request("Configuration lock must be a writable regular file"))?;
     if !file

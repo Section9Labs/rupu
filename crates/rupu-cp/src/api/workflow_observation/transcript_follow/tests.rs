@@ -374,7 +374,7 @@ fn cancellation_during_reply_serialization_cannot_publish_success() {
     );
     let w = Work {
         cancel: CancellationToken::new(),
-        started: Instant::now() - std::time::Duration::from_secs(6),
+        started: Instant::now() - super::super::WORK_DEADLINE - std::time::Duration::from_secs(1),
         bytes: 0,
     };
     assert_eq!(

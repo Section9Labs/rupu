@@ -85,7 +85,7 @@ pub(super) fn child(
         };
         for bytes in rows {
             check_cancel(cancel)?;
-            if start.elapsed() > Duration::from_secs(5) {
+            if start.elapsed() > super::super::WORK_DEADLINE {
                 return Err(ApiError(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "legacy member attribution deadline exceeded".into(),

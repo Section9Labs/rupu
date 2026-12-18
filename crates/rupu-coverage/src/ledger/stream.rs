@@ -123,10 +123,7 @@ pub(crate) fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line);
     buf.push('\n');
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut f = rupu_lockfile::open_append(path)?;
     f.write_all(buf.as_bytes())?;
     f.flush()
 }
@@ -319,12 +316,7 @@ fn open_lock_at(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-    {
+    match rupu_lockfile::open_lock(path) {
         Ok(f) => Ok((f, false)),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             std::fs::File::open(path).map(|f| (f, true)).map_err(|_| e)
@@ -374,6 +366,40 @@ mod tests {
         lock: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         findings_locked(paths, lock, || append_line(&paths.findings, line))
+    }
+
+    /// Every writer of a new target opens `findings.jsonl.lock` at once. An
+    /// open that failed there would not fail the append (it falls back to an
+    /// unlocked one, with a warning), so the lock's open is checked directly:
+    /// it goes through `rupu_lockfile`, and none may fail with the macOS
+    /// `O_CREAT` race's `ENOENT`. Every concurrent append still lands.
+    #[test]
+    fn many_writers_creating_the_findings_lock_at_once_all_take_it() {
+        const WRITERS: usize = 16;
+        for round in 0..20 {
+            let ws = tempfile::TempDir::new().unwrap();
+            let paths = CoveragePaths::new(ws.path(), "t");
+            paths.ensure_dir().unwrap();
+            let barrier = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                for i in 0..WRITERS {
+                    let (barrier, paths) = (&barrier, &paths);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        if round % 2 == 0 {
+                            drop(lock_findings(paths).unwrap());
+                        } else {
+                            append_line_locked(paths, &format!("{{\"n\":{i}}}"), |f| f.lock())
+                                .unwrap();
+                        }
+                    });
+                }
+            });
+            if round % 2 == 1 {
+                let ledger = std::fs::read_to_string(&paths.findings).unwrap();
+                assert_eq!(ledger.lines().count(), WRITERS);
+            }
+        }
     }
 
     #[test]

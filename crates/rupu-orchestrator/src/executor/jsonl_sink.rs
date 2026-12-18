@@ -2,7 +2,7 @@
 //! one JSON line per event. Append-only, never rotated. fsync on
 //! drop. Write failures log a warning but never propagate.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,7 +22,7 @@ impl JsonlSink {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = rupu_lockfile::open_append(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             file: Mutex::new(file),

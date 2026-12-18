@@ -20,7 +20,7 @@
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -75,11 +75,7 @@ pub struct SessionLock(File);
 impl SessionLock {
     /// Block until `dir/session.lock` is ours. `dir` must exist.
     pub fn acquire(dir: &Path) -> io::Result<Self> {
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK))?;
+        let f = rupu_lockfile::open_lock(dir.join(LOCK))?;
         f.lock_exclusive()?;
         Ok(Self(f))
     }
