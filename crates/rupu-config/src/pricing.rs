@@ -7,6 +7,10 @@
 //! 2. **Built-in defaults** — [`BUILTIN_PRICES`] below, updated as
 //!    public vendor pricing changes. Acts as a sane out-of-the-box
 //!    fallback so `rupu usage` reports cost without configuration.
+//!    Built-in prices are **dated**: a vendor price change is an entry in
+//!    [`DATED_BUILTIN_PRICES`] that applies to calls made on or after its
+//!    date, so a past call keeps the price it was made at
+//!    ([`lookup_at`]). User-configured prices are not dated.
 //! 3. **Per-agent fallback** — `[pricing.agents.<agent-name>]`. The
 //!    hatch the user opens for private / internal endpoints whose
 //!    `(provider, model)` pair has no public price.
@@ -16,6 +20,10 @@
 //! `ProviderId::auth_key()` strings the agent runtime stamps onto
 //! `Event::RunStart` (`anthropic`, `openai-codex`, `google-gemini-cli`,
 //! `google-antigravity`, `github-copilot`).
+
+use std::sync::OnceLock;
+
+use chrono::{NaiveDate, Utc};
 
 use crate::{LongContextTier, ModelPricing, PricingConfig};
 
@@ -34,13 +42,60 @@ pub const ANTHROPIC_HAIKU_LONG_CONTEXT_ABOVE: u64 = 100_000;
 /// other vendors.
 pub const GEMINI_PRO_LONG_CONTEXT_ABOVE: u64 = 200_000;
 
-/// Built-in USD-per-million-tokens defaults for the major models.
-/// Last reviewed: 2026-12-17, all three sections, against
+/// Gemini 3.6 / 3.8 Flash's introductory rate, through 2026-12-31 (and
+/// what gemini-2.5-pro bills at from 2026-12-01, when it started routing to
+/// gemini-3.8-flash).
+const GEMINI_FLASH_INTRO_RATE: ModelPricing = ModelPricing {
+    input_per_mtok: 0.75,
+    output_per_mtok: 3.75,
+    cached_input_per_mtok: Some(0.075),
+    cache_write_per_mtok: None,
+    cache_write_long_per_mtok: None,
+    long_context: None,
+};
+
+/// Gemini 3.6 / 3.8 Flash's rate from 2027-01-01, double the introductory one.
+const GEMINI_FLASH_LIST_RATE: ModelPricing = ModelPricing {
+    input_per_mtok: 1.50,
+    output_per_mtok: 7.50,
+    cached_input_per_mtok: Some(0.15),
+    ..GEMINI_FLASH_INTRO_RATE
+};
+
+/// gemini-3.5-flash-lite's rate (and gemini-2.5-flash's from 2026-12-01,
+/// when it started routing to it).
+const GEMINI_3_5_FLASH_LITE: ModelPricing = ModelPricing {
+    input_per_mtok: 0.30,
+    output_per_mtok: 2.50,
+    cached_input_per_mtok: Some(0.03),
+    cache_write_per_mtok: None,
+    cache_write_long_per_mtok: None,
+    long_context: None,
+};
+
+/// A Gemini 4 model's price from 2027-01-12, when its implicit cache writes
+/// stop being free and bill at 1.25x input. The other rates are unchanged.
+const fn gemini_4_paid_writes(input: f64, cached: f64, output: f64) -> ModelPricing {
+    ModelPricing {
+        input_per_mtok: input,
+        output_per_mtok: output,
+        cached_input_per_mtok: Some(cached),
+        cache_write_per_mtok: Some(input * 1.25),
+        cache_write_long_per_mtok: None,
+        long_context: None,
+    }
+}
+
+/// Built-in USD-per-million-tokens defaults for the major models: each
+/// model's UNDATED price, which a call bills at unless a
+/// [`DATED_BUILTIN_PRICES`] entry for the model took effect on or before
+/// the call's date. Last reviewed: 2026-12-18, all three sections (and the
+/// dated table), against
 /// <https://developers.openai.com/api/docs/pricing>,
 /// <https://platform.claude.com/docs/en/about-claude/pricing>, and
 /// <https://ai.google.dev/gemini-api/docs/pricing>. Pricing drifts over
 /// time — users with strict cost reporting needs should override in
-/// config.
+/// config (user-configured prices are undated and win at every date).
 ///
 /// Provider keys use the canonical `ProviderId::auth_key()` strings;
 /// [`canonicalize_provider`] maps the friendly aliases users actually
@@ -1067,8 +1122,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     // not modeled. The `google-antigravity` provider serves these same
     // models and resolves against this section.
     // Gemini 4 caches implicitly only: reads bill at 0.05x input, and writes
-    // are free until 2027-01-12, then 1.25x input (not modeled yet: no
-    // dated prices). No long-context tier is published.
+    // are free until 2027-01-12 (`Some(0.0)` here: `None` would bill them at
+    // the input rate), then 1.25x input ([`DATED_BUILTIN_PRICES`]). No
+    // long-context tier is published.
     (
         "google-gemini-cli",
         "gemini-4-carbon",
@@ -1076,7 +1132,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             input_per_mtok: 4.0,
             output_per_mtok: 20.0,
             cached_input_per_mtok: Some(0.2),
-            cache_write_per_mtok: None,
+            cache_write_per_mtok: Some(0.0),
             cache_write_long_per_mtok: None,
             long_context: None,
         },
@@ -1088,7 +1144,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.15),
-            cache_write_per_mtok: None,
+            cache_write_per_mtok: Some(0.0),
             cache_write_long_per_mtok: None,
             long_context: None,
         },
@@ -1100,25 +1156,18 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             input_per_mtok: 1.5,
             output_per_mtok: 7.5,
             cached_input_per_mtok: Some(0.075),
-            cache_write_per_mtok: None,
+            cache_write_per_mtok: Some(0.0),
             cache_write_long_per_mtok: None,
             long_context: None,
         },
     ),
     // Gemini 3.6/3.8 Flash carry an introductory rate through 2026-12-31;
-    // from 2027-01-01 they double to 1.50 / 7.50 / 0.15 (not modeled yet:
-    // no dated prices).
+    // from 2027-01-01 they double to 1.50 / 7.50 / 0.15
+    // ([`DATED_BUILTIN_PRICES`]).
     (
         "google-gemini-cli",
         "gemini-3.8-flash",
-        ModelPricing {
-            input_per_mtok: 0.75,
-            output_per_mtok: 3.75,
-            cached_input_per_mtok: Some(0.075),
-            cache_write_per_mtok: None,
-            cache_write_long_per_mtok: None,
-            long_context: None,
-        },
+        GEMINI_FLASH_INTRO_RATE,
     ),
     // No longer in AI Studio; the endpoint routes to gemini-3.8-flash at a
     // rate Google does not state. Last published rate kept.
@@ -1137,14 +1186,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     (
         "google-gemini-cli",
         "gemini-3.6-flash",
-        ModelPricing {
-            input_per_mtok: 0.75,
-            output_per_mtok: 3.75,
-            cached_input_per_mtok: Some(0.075),
-            cache_write_per_mtok: None,
-            cache_write_long_per_mtok: None,
-            long_context: None,
-        },
+        GEMINI_FLASH_INTRO_RATE,
     ),
     // No longer in AI Studio; the endpoint routes to gemini-3.6-flash at a
     // rate Google does not state. Last published rate kept.
@@ -1163,14 +1205,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     (
         "google-gemini-cli",
         "gemini-3.5-flash-lite",
-        ModelPricing {
-            input_per_mtok: 0.30,
-            output_per_mtok: 2.50,
-            cached_input_per_mtok: Some(0.03),
-            cache_write_per_mtok: None,
-            cache_write_long_per_mtok: None,
-            long_context: None,
-        },
+        GEMINI_3_5_FLASH_LITE,
     ),
     (
         "google-gemini-cli",
@@ -1237,8 +1272,8 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     ),
     // Deprecated. From 2026-12-01 gemini-2.5-pro routes to gemini-3.8-flash
     // and bills at its rates, and gemini-2.5-flash to gemini-3.5-flash-lite
-    // at its rates; their last published rates are kept for the runs before
-    // that (no dated prices yet).
+    // at its rates ([`DATED_BUILTIN_PRICES`]); these undated rows are their
+    // last published rates, for the calls made before that.
     (
         "google-gemini-cli",
         "gemini-2.5-pro",
@@ -1276,6 +1311,128 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
         },
     ),
 ];
+
+/// Built-in prices that take effect on a date:
+/// `(provider, model, from, price)`, `from` a UTC `YYYY-MM-DD`.
+///
+/// A call made on or after `from` (its UTC date) bills at `price`: of a
+/// model's entries the newest whose `from` is on or before the call's date
+/// wins, and a call before all of them bills at the model's undated
+/// [`BUILTIN_PRICES`] row. Every model here has such a row, a model's
+/// entries are in ascending `from` order, and an entry keeps its undated
+/// row's long-context boundary ([`long_context_boundary`] is undated) — the
+/// tests hold all three. User-configured `[pricing]` prices are undated and
+/// win over these at every date.
+///
+/// Provider keys are canonical, like [`BUILTIN_PRICES`].
+pub const DATED_BUILTIN_PRICES: &[(&str, &str, &str, ModelPricing)] = &[
+    // ── Google Gemini ─────────────────────────────────────────────
+    // Gemini 4 cache writes stop being free: 1.25x input.
+    (
+        "google-gemini-cli",
+        "gemini-4-carbon",
+        "2027-01-12",
+        gemini_4_paid_writes(4.0, 0.2, 20.0),
+    ),
+    (
+        "google-gemini-cli",
+        "gemini-4-neon",
+        "2027-01-12",
+        gemini_4_paid_writes(3.0, 0.15, 15.0),
+    ),
+    (
+        "google-gemini-cli",
+        "gemini-4-hydrogen",
+        "2027-01-12",
+        gemini_4_paid_writes(1.5, 0.075, 7.5),
+    ),
+    // The Flash introductory rate ends.
+    (
+        "google-gemini-cli",
+        "gemini-3.8-flash",
+        "2027-01-01",
+        GEMINI_FLASH_LIST_RATE,
+    ),
+    (
+        "google-gemini-cli",
+        "gemini-3.6-flash",
+        "2027-01-01",
+        GEMINI_FLASH_LIST_RATE,
+    ),
+    // Deprecated: from 2026-12-01 gemini-2.5-pro routes to gemini-3.8-flash
+    // and bills at its rates — so it follows that model's own change too.
+    (
+        "google-gemini-cli",
+        "gemini-2.5-pro",
+        "2026-12-01",
+        GEMINI_FLASH_INTRO_RATE,
+    ),
+    (
+        "google-gemini-cli",
+        "gemini-2.5-pro",
+        "2027-01-01",
+        GEMINI_FLASH_LIST_RATE,
+    ),
+    // Deprecated: from 2026-12-01 gemini-2.5-flash routes to
+    // gemini-3.5-flash-lite and bills at its rates (the same figures as its
+    // last published ones).
+    (
+        "google-gemini-cli",
+        "gemini-2.5-flash",
+        "2026-12-01",
+        GEMINI_3_5_FLASH_LITE,
+    ),
+];
+
+/// One parsed [`DATED_BUILTIN_PRICES`] entry.
+#[derive(Debug, Clone, Copy)]
+struct DatedPrice {
+    provider: &'static str,
+    model: &'static str,
+    from: NaiveDate,
+    price: ModelPricing,
+}
+
+/// [`DATED_BUILTIN_PRICES`], parsed once. An entry whose date does not
+/// parse is left out (the tests refuse one).
+fn dated_prices() -> &'static [DatedPrice] {
+    static PARSED: OnceLock<Vec<DatedPrice>> = OnceLock::new();
+    PARSED.get_or_init(|| {
+        DATED_BUILTIN_PRICES
+            .iter()
+            .filter_map(|&(provider, model, from, price)| {
+                Some(DatedPrice {
+                    provider,
+                    model,
+                    from: parse_price_date(from)?,
+                    price,
+                })
+            })
+            .collect()
+    })
+}
+
+/// A `YYYY-MM-DD` date of [`DATED_BUILTIN_PRICES`].
+fn parse_price_date(s: &str) -> Option<NaiveDate> {
+    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+    // Exactly `YYYY-MM-DD`: chrono alone would also take `2027-1-1`.
+    (date.format("%Y-%m-%d").to_string() == s).then_some(date)
+}
+
+/// The dated built-in entry of the table row `(provider, model)` in effect
+/// on `on`: the newest whose `from` is on or before it. `None` = the
+/// undated row applies.
+fn dated_in_effect(provider: &str, model: &str, on: NaiveDate) -> Option<&'static DatedPrice> {
+    dated_prices()
+        .iter()
+        .filter(|d| d.provider == provider && d.model == model && d.from <= on)
+        .max_by_key(|d| d.from)
+}
+
+/// Today's UTC date: what [`lookup`] prices at.
+fn today() -> NaiveDate {
+    Utc::now().date_naive()
+}
 
 /// Map a user-written provider name onto the canonical `ProviderId`
 /// auth key. Agents in the wild say `openai` / `gemini` / `copilot`,
@@ -1354,21 +1511,49 @@ fn model_candidates(model: &str) -> Vec<&str> {
 /// `openai-oracle`, whose kind lives in config) falls back to the one
 /// vendor whose table lists the model.
 pub fn long_context_boundary(provider: &str, model: &str) -> Option<u64> {
+    builtin_row(provider, model).and_then(|(_, _, p)| p.long_context.map(|l| l.above_input_tokens))
+}
+
+/// The dated built-in price period a call of `(provider, model)` made on
+/// `on` (its UTC date) falls in: the `from` date of the
+/// [`DATED_BUILTIN_PRICES`] entry it bills at, or `None` when it bills at
+/// the model's undated [`BUILTIN_PRICES`] row (or the model has no built-in
+/// price).
+///
+/// Config-independent for the same reason as [`long_context_boundary`],
+/// and resolved the same way: the usage folds sort each call into its
+/// period as they fold it, so a row summed over many calls can still price
+/// each call at the price of its date ([`lookup_at`] with the period's
+/// `from`, the undated remainder at a date before every entry). A
+/// user-configured price is undated, so it prices every period alike.
+pub fn price_period(provider: &str, model: &str, on: NaiveDate) -> Option<NaiveDate> {
+    let (p, m, _) = builtin_row(provider, model)?;
+    dated_in_effect(p, m, on).map(|d| d.from)
+}
+
+/// The undated [`BUILTIN_PRICES`] row `(provider, model)` resolves to,
+/// config-independently: alias providers canonicalized, the model's tag and
+/// date stripped, and a provider that is no vendor key (a named account,
+/// whose kind lives in config) taken as the one vendor whose table lists
+/// the model.
+fn builtin_row(provider: &str, model: &str) -> Option<(&'static str, &'static str, ModelPricing)> {
     let candidates = model_candidates(model);
     let vendor = builtin_table_provider(canonicalize_provider(provider));
     let known_vendor = BUILTIN_PRICES.iter().any(|(p, _, _)| *p == vendor);
     for cand in &candidates {
         let hit = if known_vendor {
-            builtin_lookup(vendor, cand)
+            BUILTIN_PRICES
+                .iter()
+                .find(|(p, m, _)| *p == vendor && m == cand)
         } else {
             let mut matches = BUILTIN_PRICES.iter().filter(|(_, m, _)| m == cand);
             match (matches.next(), matches.next()) {
-                (Some((_, _, p)), None) => Some(*p),
+                (Some(row), None) => Some(row),
                 _ => None,
             }
         };
-        if let Some(p) = hit {
-            return p.long_context.map(|l| l.above_input_tokens);
+        if let Some(&(p, m, price)) = hit {
+            return Some((p, m, price));
         }
     }
     None
@@ -1396,11 +1581,31 @@ pub fn long_context_boundary(provider: &str, model: &str) -> Option<u64> {
 ///
 /// Returns `None` when no tier yields a price; callers render that as
 /// a placeholder (`—`) in the cost column.
+///
+/// The built-in rung is priced as of TODAY (UTC): this is the price of a
+/// model in general — whether it is priced at all, a catalog's or a live
+/// estimate's rate. A call that was made at a known time is priced with
+/// [`lookup_at`]; the usage folds do that per call ([`price_period`]).
 pub fn lookup(
     cfg: &PricingConfig,
     provider: &str,
     model: &str,
     agent: &str,
+) -> Option<ModelPricing> {
+    lookup_at(cfg, provider, model, agent, today())
+}
+
+/// [`lookup`] for a call made on `on` (its UTC date): the built-in rung
+/// takes the [`DATED_BUILTIN_PRICES`] entry in effect that day, else the
+/// undated row — so a date before every dated entry (`NaiveDate::MIN`)
+/// gives the undated price. The user-configured rungs are undated and
+/// answer the same at every date.
+pub fn lookup_at(
+    cfg: &PricingConfig,
+    provider: &str,
+    model: &str,
+    agent: &str,
+    on: NaiveDate,
 ) -> Option<ModelPricing> {
     // Most-specific first so an exact configured price always wins over a
     // date-stripped fallback.
@@ -1441,9 +1646,9 @@ pub fn lookup(
         }
     }
 
-    // Tier 2: built-in table — keyed on the canonical vendor.
+    // Tier 2: built-in table — keyed on the canonical vendor, at `on`.
     for cand in &candidates {
-        if let Some(p) = builtin_lookup(canon_vendor, cand) {
+        if let Some(p) = builtin_lookup_on(canon_vendor, cand, on) {
             return Some(p);
         }
     }
@@ -1472,12 +1677,23 @@ fn builtin_table_provider(canon_provider: &str) -> &str {
     }
 }
 
+/// The undated built-in price of exactly `(provider, model)`.
 fn builtin_lookup(provider: &str, model: &str) -> Option<ModelPricing> {
     let table_provider = builtin_table_provider(provider);
     BUILTIN_PRICES
         .iter()
         .find(|(p, m, _)| *p == table_provider && *m == model)
         .map(|(_, _, price)| *price)
+}
+
+/// The built-in price of exactly `(provider, model)` on `on`: the dated
+/// entry in effect, else the undated row. A model needs an undated row to
+/// be priced at all.
+fn builtin_lookup_on(provider: &str, model: &str, on: NaiveDate) -> Option<ModelPricing> {
+    let undated = builtin_lookup(provider, model)?;
+    let table_provider = builtin_table_provider(provider);
+    let dated = dated_in_effect(table_provider, model, on);
+    Some(dated.map_or(undated, |d| d.price))
 }
 
 #[cfg(test)]
@@ -1487,6 +1703,229 @@ mod tests {
 
     fn empty_cfg() -> PricingConfig {
         PricingConfig::default()
+    }
+
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// `(input, output, cached, cache write)` of a built-in price on `on`.
+    fn rates_on(model: &str, on: &str) -> (f64, f64, Option<f64>, Option<f64>) {
+        let p = lookup_at(&empty_cfg(), "google-gemini-cli", model, "any", day(on))
+            .unwrap_or_else(|| panic!("{model} unpriced on {on}"));
+        (
+            p.input_per_mtok,
+            p.output_per_mtok,
+            p.cached_input_per_mtok,
+            p.cache_write_per_mtok,
+        )
+    }
+
+    #[test]
+    fn flash_intro_rate_ends_on_2027_01_01() {
+        for model in ["gemini-3.8-flash", "gemini-3.6-flash"] {
+            assert_eq!(
+                rates_on(model, "2026-12-31"),
+                (0.75, 3.75, Some(0.075), None),
+                "{model}"
+            );
+            assert_eq!(
+                rates_on(model, "2027-01-01"),
+                (1.50, 7.50, Some(0.15), None),
+                "{model}"
+            );
+        }
+        // 3.7 Flash has no published change: its last rate holds.
+        assert_eq!(
+            rates_on("gemini-3.7-flash", "2027-01-01"),
+            (0.75, 3.75, Some(0.075), None)
+        );
+    }
+
+    #[test]
+    fn gemini_2_5_pro_follows_3_8_flash_from_2026_12_01() {
+        let m = "gemini-2.5-pro";
+        assert_eq!(rates_on(m, "2026-11-30"), (1.25, 10.0, Some(0.125), None));
+        assert_eq!(rates_on(m, "2026-12-01"), (0.75, 3.75, Some(0.075), None));
+        assert_eq!(rates_on(m, "2026-12-31"), (0.75, 3.75, Some(0.075), None));
+        assert_eq!(rates_on(m, "2027-01-01"), (1.50, 7.50, Some(0.15), None));
+        // And it is the 3.8 Flash price, whatever the date.
+        for on in ["2026-12-01", "2026-12-31", "2027-01-01", "2030-06-01"] {
+            assert_eq!(rates_on(m, on), rates_on("gemini-3.8-flash", on), "{on}");
+        }
+    }
+
+    #[test]
+    fn gemini_2_5_flash_bills_at_3_5_flash_lite_from_2026_12_01() {
+        let m = "gemini-2.5-flash";
+        assert_eq!(rates_on(m, "2026-11-30"), (0.30, 2.50, Some(0.03), None));
+        assert_eq!(
+            rates_on(m, "2026-12-01"),
+            rates_on("gemini-3.5-flash-lite", "2026-12-01")
+        );
+        assert_eq!(price_period("gemini", m, day("2026-11-30")), None);
+        assert_eq!(
+            price_period("gemini", m, day("2026-12-01")),
+            Some(day("2026-12-01"))
+        );
+    }
+
+    #[test]
+    fn gemini_4_cache_writes_are_free_until_2027_01_12_then_1_25x_input() {
+        for (model, input, cached, output, write) in [
+            ("gemini-4-carbon", 4.0, 0.2, 20.0, 5.00),
+            ("gemini-4-neon", 3.0, 0.15, 15.0, 3.75),
+            ("gemini-4-hydrogen", 1.5, 0.075, 7.5, 1.875),
+        ] {
+            assert_eq!(
+                rates_on(model, "2027-01-11"),
+                (input, output, Some(cached), Some(0.0)),
+                "{model}"
+            );
+            assert_eq!(
+                rates_on(model, "2027-01-12"),
+                (input, output, Some(cached), Some(write)),
+                "{model}"
+            );
+            // A free write costs nothing; a paid one 1.25x input.
+            let write_call = crate::CallTokens {
+                input: 1_000_000,
+                cache_write: 1_000_000,
+                ..Default::default()
+            };
+            let free = lookup_at(&empty_cfg(), "gemini", model, "a", day("2027-01-11")).unwrap();
+            let paid = lookup_at(&empty_cfg(), "gemini", model, "a", day("2027-01-12")).unwrap();
+            assert_eq!(free.cost_usd_call(&write_call).usd, 0.0, "{model}");
+            assert!(
+                (paid.cost_usd_call(&write_call).usd - 1.25 * input).abs() < 1e-12,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn price_period_names_the_entry_in_effect() {
+        let p = |provider, model, on| price_period(provider, model, day(on));
+        assert_eq!(p("gemini", "gemini-2.5-pro", "2026-11-30"), None);
+        assert_eq!(
+            p("gemini", "gemini-2.5-pro", "2026-12-15"),
+            Some(day("2026-12-01"))
+        );
+        assert_eq!(
+            p("google-gemini-cli", "gemini-2.5-pro", "2027-03-01"),
+            Some(day("2027-01-01"))
+        );
+        // Antigravity serves the Gemini table; a named account resolves to
+        // the one vendor listing the model.
+        assert_eq!(
+            p("google-antigravity", "gemini-3.8-flash", "2027-01-01"),
+            Some(day("2027-01-01"))
+        );
+        assert_eq!(
+            p("gemini-work", "gemini-3.8-flash", "2027-01-01"),
+            Some(day("2027-01-01"))
+        );
+        // Undated models and unknown ones have no period.
+        assert_eq!(p("anthropic", "claude-sonnet-4-6", "2027-06-01"), None);
+        assert_eq!(p("nobody", "no-model", "2027-06-01"), None);
+    }
+
+    #[test]
+    fn lookup_is_priced_as_of_today() {
+        let cfg = empty_cfg();
+        for (provider, model, _, _) in DATED_BUILTIN_PRICES {
+            assert_eq!(
+                lookup(&cfg, provider, model, "a"),
+                lookup_at(&cfg, provider, model, "a", Utc::now().date_naive()),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_config_overrides_a_dated_builtin_at_every_date() {
+        let mut cfg = empty_cfg();
+        let mine = ModelPricing {
+            input_per_mtok: 9.0,
+            output_per_mtok: 9.0,
+            cached_input_per_mtok: None,
+            cache_write_per_mtok: None,
+            cache_write_long_per_mtok: None,
+            long_context: None,
+        };
+        cfg.models.insert(
+            "google-gemini-cli".into(),
+            BTreeMap::from([("gemini-2.5-pro".to_string(), mine)]),
+        );
+        for on in ["2026-11-30", "2026-12-01", "2027-01-01", "2030-01-01"] {
+            assert_eq!(
+                lookup_at(&cfg, "gemini", "gemini-2.5-pro", "a", day(on)),
+                Some(mine),
+                "{on}"
+            );
+        }
+        // Another dated model is still priced by date.
+        assert_eq!(
+            lookup_at(&cfg, "gemini", "gemini-3.8-flash", "a", day("2027-01-01"))
+                .unwrap()
+                .input_per_mtok,
+            1.50
+        );
+    }
+
+    #[test]
+    fn dated_table_is_well_formed() {
+        let mut last: BTreeMap<(&str, &str), NaiveDate> = BTreeMap::new();
+        for (provider, model, from, price) in DATED_BUILTIN_PRICES {
+            let date = parse_price_date(from)
+                .unwrap_or_else(|| panic!("{provider}/{model}: bad date {from:?}"));
+            assert_eq!(date.format("%Y-%m-%d").to_string(), *from);
+            // A model's entries are strictly ascending (no duplicate date).
+            if let Some(prev) = last.insert((*provider, *model), date) {
+                assert!(
+                    prev < date,
+                    "{provider}/{model}: {from} is not after the entry before it, {prev}"
+                );
+            }
+            // Every dated model has an undated row, with the same
+            // long-context boundary (which is classified undated).
+            let undated = builtin_lookup(provider, model)
+                .unwrap_or_else(|| panic!("{provider}/{model}: no undated row"));
+            assert_eq!(
+                price.long_context.map(|l| l.above_input_tokens),
+                undated.long_context.map(|l| l.above_input_tokens),
+                "{provider}/{model}"
+            );
+            let rates = [
+                Some(price.input_per_mtok),
+                Some(price.output_per_mtok),
+                price.cached_input_per_mtok,
+                price.cache_write_per_mtok,
+                price.cache_write_long_per_mtok,
+            ];
+            for rate in rates.into_iter().flatten() {
+                assert!(rate.is_finite() && rate >= 0.0, "{provider}/{model}");
+            }
+            if let Some(cached) = price.cached_input_per_mtok {
+                assert!(cached <= price.input_per_mtok, "{provider}/{model}");
+            }
+        }
+        assert_eq!(dated_prices().len(), DATED_BUILTIN_PRICES.len());
+        // The parser takes nothing but `YYYY-MM-DD`.
+        for bad in ["2027-1-01", "2027-02-30", "27-01-01", "2027/01/01", ""] {
+            assert_eq!(parse_price_date(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_date_before_every_entry_gives_the_undated_row() {
+        for (provider, model, _, _) in DATED_BUILTIN_PRICES {
+            assert_eq!(
+                lookup_at(&empty_cfg(), provider, model, "a", NaiveDate::MIN),
+                builtin_lookup(provider, model),
+                "{model}"
+            );
+        }
     }
 
     #[test]
@@ -1605,7 +2044,9 @@ mod tests {
         let p = lookup(&cfg, "openai", "gpt-5", "any-agent").unwrap();
         assert_eq!(p.input_per_mtok, 1.25);
 
-        let g = lookup(&cfg, "gemini", "gemini-2.5-pro", "any-agent").unwrap();
+        // Dated: gemini-2.5-pro's own rate is the one before 2026-12-01.
+        let before = day("2026-11-30");
+        let g = lookup_at(&cfg, "gemini", "gemini-2.5-pro", "any-agent", before).unwrap();
         assert_eq!(g.input_per_mtok, 1.25);
     }
 
@@ -1862,7 +2303,8 @@ mod tests {
     fn openai_write_rates_are_1_25x_and_2_5x_input_and_gemini_has_none() {
         // OpenAI bills cache writes at 1.25x input (30-minute lifetime) and
         // 2.5x (12-hour); entries that carry a write rate must carry both.
-        // Gemini reports no writes and carries no write rate.
+        // Gemini carries no write rate, except Gemini 4, whose writes are
+        // free (`Some(0.0)`, not the input rate) until their dated entry.
         let mut openai_with_writes = 0;
         for (provider, model, price) in BUILTIN_PRICES {
             match *provider {
@@ -1878,6 +2320,11 @@ mod tests {
                         .unwrap_or_else(|| panic!("{model}: no 12h write rate"));
                     assert!((wl - 2.5 * price.input_per_mtok).abs() < 1e-9, "{model}");
                 }
+                "google-gemini-cli" if model.starts_with("gemini-4-") => assert_eq!(
+                    price.cache_write_per_mtok,
+                    Some(0.0),
+                    "{provider}/{model}: undated writes are free"
+                ),
                 _ => assert_eq!(
                     price.cache_write_per_mtok, None,
                     "{provider}/{model} should not set a write rate"
@@ -2151,17 +2598,19 @@ mod tests {
     #[test]
     fn gemini_refreshed_rates_from_builtin() {
         // Per ai.google.dev/gemini-api/docs/pricing (reviewed 2026-09-04),
-        // paid tier, <=200k-token prompts, text modality.
+        // paid tier, <=200k-token prompts, text modality. Read before the
+        // dated changes of 2026-12-01 (2.5) and 2027-01-01 (3.8 Flash).
         let cfg = empty_cfg();
-        let pro = lookup(&cfg, "gemini", "gemini-2.5-pro", "any").unwrap();
+        let undated = day("2026-11-30");
+        let pro = lookup_at(&cfg, "gemini", "gemini-2.5-pro", "any", undated).unwrap();
         assert_eq!(pro.input_per_mtok, 1.25);
         assert_eq!(pro.output_per_mtok, 10.0);
         assert_eq!(pro.cached_input_per_mtok, Some(0.125));
 
-        let flash = lookup(&cfg, "gemini", "gemini-2.5-flash", "any").unwrap();
+        let flash = lookup_at(&cfg, "gemini", "gemini-2.5-flash", "any", undated).unwrap();
         assert_eq!(flash.cached_input_per_mtok, Some(0.03));
 
-        let f38 = lookup(&cfg, "google-gemini-cli", "gemini-3.8-flash", "any").unwrap();
+        let f38 = lookup_at(&cfg, "gemini", "gemini-3.8-flash", "any", undated).unwrap();
         assert_eq!(f38.input_per_mtok, 0.75);
         assert_eq!(f38.output_per_mtok, 3.75);
         assert_eq!(f38.cached_input_per_mtok, Some(0.075));

@@ -2574,7 +2574,10 @@ fn continued_checkout(
 /// `Usage` events the tail loop already reads — compaction summariser calls
 /// included, since they are billed. Each event is priced on its own
 /// provider/model (a mid-run model swap prices correctly) and cache read /
-/// write counts, with the agent as the pricing fallback key.
+/// write counts, with the agent as the pricing fallback key, at today's
+/// price ([`rupu_config::pricing::lookup`]): the tail reads each event as
+/// the run writes it, so the call was made now. (The run's usage ledger,
+/// which reports read later, dates each call by its own `at`.)
 #[derive(Debug, Default, Clone, PartialEq)]
 struct LiveUsageTally {
     input: u64,

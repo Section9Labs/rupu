@@ -13,7 +13,7 @@
 
 use crate::event::Event;
 use crate::reader::JsonlReader;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -64,6 +64,56 @@ pub fn no_long_context(_provider: &str, _model: &str) -> Option<u64> {
     None
 }
 
+/// Which dated price a call bills at: `(provider, model, the call's UTC
+/// date)` → the date that price took effect, or `None` when the model's
+/// undated price applies. Folds sort each call into its period
+/// ([`UsageRow::price_periods`]), so a summed row can still price each call
+/// at the price of its date. Production passes
+/// `rupu_config::pricing::price_period` (built-in and config-independent,
+/// like [`LongContextBoundary`]); [`no_price_periods`] dates nothing.
+pub type PricePeriod<'a> = &'a dyn Fn(&str, &str, NaiveDate) -> Option<NaiveDate>;
+
+/// A [`PricePeriod`] under which every call bills at the undated price —
+/// for callers that only count tokens and never price them.
+pub fn no_price_periods(_provider: &str, _model: &str, _on: NaiveDate) -> Option<NaiveDate> {
+    None
+}
+
+/// The calls of a [`UsageRow`] that bill at one dated price (see
+/// [`PricePeriod`]): a subset of the row, with the same conventions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodShare {
+    /// The date the price these calls bill at took effect.
+    pub from: NaiveDate,
+    /// Every call of the period.
+    pub tokens: TierTokens,
+    /// The period's calls classified long-context (a subset of `tokens`).
+    pub long: TierTokens,
+    /// The largest single call's input in the period.
+    pub max_call_input: u64,
+    /// The period's calls with no cache-write count.
+    pub cache_write_unreported_calls: u64,
+}
+
+impl PeriodShare {
+    fn new(from: NaiveDate) -> PeriodShare {
+        PeriodShare {
+            from,
+            tokens: TierTokens::default(),
+            long: TierTokens::default(),
+            max_call_input: 0,
+            cache_write_unreported_calls: 0,
+        }
+    }
+
+    fn merge(&mut self, o: &PeriodShare) {
+        self.tokens.add(&o.tokens);
+        self.long.add(&o.long);
+        self.max_call_input = self.max_call_input.max(o.max_call_input);
+        self.cache_write_unreported_calls += o.cache_write_unreported_calls;
+    }
+}
+
 /// One row in an aggregated usage report. The `(provider, model,
 /// agent)` triple is the natural primary key — the same agent run
 /// against the same model twice rolls up into one row.
@@ -104,6 +154,10 @@ pub struct UsageRow {
     /// Models the provider reported serving when they differed from
     /// `model` (an alias), sorted and deduplicated. Pricing stays on `model`.
     pub served_models: Vec<String>,
+    /// The calls that bill at a dated price, per period (ascending `from`,
+    /// one share per period); the rest of the row bills at the model's
+    /// undated price. Empty = every call is undated.
+    pub price_periods: Vec<PeriodShare>,
     /// How many distinct transcripts contributed to this row.
     pub runs: u64,
 }
@@ -114,8 +168,14 @@ impl UsageRow {
     }
 
     /// Fold one call in (`runs` is the caller's business). `boundary` is
-    /// the call's model's long-context boundary.
-    pub fn add_call(&mut self, call: &CallUsage, boundary: Option<u64>) {
+    /// the call's model's long-context boundary, `price_period` the dated
+    /// price it bills at (see [`PricePeriod`]).
+    pub fn add_call(
+        &mut self,
+        call: &CallUsage,
+        boundary: Option<u64>,
+        price_period: Option<NaiveDate>,
+    ) {
         let t = &call.tokens;
         self.input_tokens = self.input_tokens.saturating_add(t.input);
         self.output_tokens = self.output_tokens.saturating_add(t.output);
@@ -128,17 +188,63 @@ impl UsageRow {
         if call.cache_write_unreported {
             self.cache_write_unreported_calls += 1;
         }
+        let long = boundary.is_some_and(|b| t.input > b);
         if let Some(b) = boundary {
             if self.long_context_boundary.is_none() {
                 self.long_context_boundary = Some(b);
             }
-            if t.input > b {
+            if long {
                 self.long_context.add(t);
             }
         }
         if let Some(served) = &call.served_model {
             self.add_served_model(served);
         }
+        if let Some(from) = price_period {
+            let share = self.period_mut(from);
+            share.tokens.add(t);
+            if long {
+                share.long.add(t);
+            }
+            share.max_call_input = share.max_call_input.max(t.input);
+            if call.cache_write_unreported {
+                share.cache_write_unreported_calls += 1;
+            }
+        }
+    }
+
+    /// The share of the period that started on `from`, added when new.
+    fn period_mut(&mut self, from: NaiveDate) -> &mut PeriodShare {
+        let i = match self.price_periods.binary_search_by_key(&from, |p| p.from) {
+            Ok(i) => i,
+            Err(i) => {
+                self.price_periods.insert(i, PeriodShare::new(from));
+                i
+            }
+        };
+        &mut self.price_periods[i]
+    }
+
+    /// Put the whole row in the period that started on `from` — for a row
+    /// built from stored totals, whose calls are known only by one date.
+    /// `None` leaves it undated.
+    pub fn date_all(&mut self, period: Option<NaiveDate>) {
+        self.price_periods = period
+            .map(|from| PeriodShare {
+                from,
+                tokens: TierTokens {
+                    input: self.input_tokens,
+                    output: self.output_tokens,
+                    cached: self.cached_tokens,
+                    cache_write: self.cache_write_tokens,
+                    cache_write_long: self.cache_write_long_tokens,
+                },
+                long: self.long_context,
+                max_call_input: self.max_call_input,
+                cache_write_unreported_calls: self.cache_write_unreported_calls,
+            })
+            .into_iter()
+            .collect();
     }
 
     /// Fold another row of the same key in: sums, the larger max call, the
@@ -159,6 +265,9 @@ impl UsageRow {
         self.cache_write_unreported_calls += o.cache_write_unreported_calls;
         for m in &o.served_models {
             self.add_served_model(m);
+        }
+        for share in &o.price_periods {
+            self.period_mut(share.from).merge(share);
         }
         self.runs += o.runs;
     }
@@ -216,15 +325,20 @@ impl TimeWindow {
 ///   contributed to (typically 1).
 ///
 /// Each call is classified against `boundary` as it is folded (see
-/// [`UsageRow::long_context`]), so the rows can be priced per tier.
+/// [`UsageRow::long_context`]), so the rows can be priced per tier, and
+/// sorted into its price period by `period` (see
+/// [`UsageRow::price_periods`]). A transcript's `Usage` events carry no
+/// time of their own, so every call of a transcript is dated by its
+/// `RunStart.started_at` — the nearest timestamp the transcript has.
 pub fn aggregate<P: AsRef<Path>>(
     paths: &[P],
     window: TimeWindow,
     boundary: LongContextBoundary<'_>,
+    period: PricePeriod<'_>,
 ) -> Vec<UsageRow> {
     let mut by_key: BTreeMap<(String, String, String), UsageRow> = BTreeMap::new();
     for path in paths {
-        let Some(rows) = aggregate_one(path.as_ref(), window, boundary) else {
+        let Some(rows) = aggregate_one(path.as_ref(), window, boundary, period) else {
             continue;
         };
         for (key, row) in rows {
@@ -294,6 +408,7 @@ fn aggregate_one(
     path: &Path,
     window: TimeWindow,
     boundary: LongContextBoundary<'_>,
+    period: PricePeriod<'_>,
 ) -> Option<BTreeMap<(String, String, String), UsageRow>> {
     let iter = JsonlReader::iter(path).ok()?;
     let mut start_provider: Option<String> = None;
@@ -328,9 +443,12 @@ fn aggregate_one(
                     continue;
                 };
                 let b = boundary(&provider, &model);
+                // A `Usage` event has no time: the run's start dates it.
+                let on = started_at.map(|at| at.date_naive());
+                let p = on.and_then(|on| period(&provider, &model, on));
                 let row = by_key.entry((provider, model.clone(), agent)).or_default();
                 row.model = model;
-                row.add_call(&call, b);
+                row.add_call(&call, b, p);
             }
             // Ignore everything else — including parse errors that
             // bubble up from truncated lines.
@@ -400,13 +518,21 @@ mod tests {
     }
 
     fn run_start(agent: &str, provider: &str, model: &str) -> Event {
+        let mut ev = run_start_at(agent, provider, model, "2026-01-01T00:00:00Z");
+        if let Event::RunStart { started_at, .. } = &mut ev {
+            *started_at = Utc::now();
+        }
+        ev
+    }
+
+    fn run_start_at(agent: &str, provider: &str, model: &str, at: &str) -> Event {
         Event::RunStart {
             run_id: format!("run_{agent}"),
             workspace_id: "ws".into(),
             agent: agent.into(),
             provider: provider.into(),
             model: model.into(),
-            started_at: Utc::now(),
+            started_at: at.parse().unwrap(),
             mode: RunMode::Bypass,
             schema: None,
             system_prompt: None,
@@ -446,7 +572,12 @@ mod tests {
 
     #[test]
     fn empty_input_yields_no_rows() {
-        let rows = aggregate::<PathBuf>(&[], TimeWindow::default(), &no_long_context);
+        let rows = aggregate::<PathBuf>(
+            &[],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert!(rows.is_empty());
     }
 
@@ -463,7 +594,12 @@ mod tests {
                 run_complete(),
             ],
         );
-        let rows = aggregate(&[p], TimeWindow::default(), &no_long_context);
+        let rows = aggregate(
+            &[p],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].provider, "anthropic");
         assert_eq!(rows[0].model, "claude-sonnet-4-6");
@@ -500,7 +636,12 @@ mod tests {
                 usage("anthropic", "claude-sonnet-4-6", 10, 5),
             ],
         );
-        let rows = aggregate(&[a, b, c], TimeWindow::default(), &no_long_context);
+        let rows = aggregate(
+            &[a, b, c],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(rows.len(), 2, "two unique (provider,model,agent) triples");
         // Sorted by total_tokens desc — reviewer row first.
         assert_eq!(rows[0].agent, "reviewer");
@@ -552,7 +693,12 @@ mod tests {
                 run_complete(),
             ],
         );
-        let rows = aggregate(&[p], TimeWindow::default(), &no_long_context);
+        let rows = aggregate(
+            &[p],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(
             rows.len(),
             2,
@@ -604,7 +750,12 @@ mod tests {
                 with_write(50, 7),
             ],
         );
-        let rows = aggregate(&[a, b], TimeWindow::default(), &no_long_context);
+        let rows = aggregate(
+            &[a, b],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].cache_write_tokens, 42);
         assert_eq!(rows[0].input_tokens, 250);
@@ -643,7 +794,12 @@ mod tests {
             since: Some(now - chrono::Duration::days(1)),
             until: None,
         };
-        let rows = aggregate(&[early_p, late_p], window, &no_long_context);
+        let rows = aggregate(
+            &[early_p, late_p],
+            window,
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(rows.len(), 1, "only the recent run is included");
         assert_eq!(rows[0].input_tokens, 1);
         assert_eq!(rows[0].runs, 1);
@@ -661,7 +817,12 @@ mod tests {
                 run_complete(),
             ],
         );
-        let rows = aggregate(&[p], TimeWindow::default(), &no_long_context);
+        let rows = aggregate(
+            &[p],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].runs, 1);
         assert_eq!(rows[0].input_tokens, 0);
@@ -681,7 +842,12 @@ mod tests {
                 usage("anthropic", "m", 100, 100),
             ],
         );
-        let rows = aggregate(&[p], TimeWindow::default(), &no_long_context);
+        let rows = aggregate(
+            &[p],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert!(rows.is_empty());
     }
 
@@ -698,8 +864,13 @@ mod tests {
                 run_complete(),
             ],
         );
-        let boundary = |_: &str, m: &str| (m == "gpt-6-astra").then_some(272_000);
-        let rows = aggregate(&[&p], TimeWindow::default(), &boundary);
+        let astra_boundary = |_: &str, m: &str| (m == "gpt-6-astra").then_some(272_000);
+        let rows = aggregate(
+            &[&p],
+            TimeWindow::default(),
+            &astra_boundary,
+            &no_price_periods,
+        );
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
         assert_eq!(r.input_tokens, 400_000);
@@ -708,7 +879,12 @@ mod tests {
         assert_eq!(r.long_context_boundary, Some(272_000));
         assert_eq!(r.max_call_input, 300_000);
         // No classifier: nothing is long.
-        let flat = aggregate(&[&p], TimeWindow::default(), &no_long_context);
+        let flat = aggregate(
+            &[&p],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(flat[0].long_context, TierTokens::default());
         assert_eq!(flat[0].long_context_boundary, None);
     }
@@ -739,9 +915,88 @@ mod tests {
                 run_complete(),
             ],
         );
-        let rows = aggregate(&[&p], TimeWindow::default(), &no_long_context);
+        let rows = aggregate(
+            &[&p],
+            TimeWindow::default(),
+            &no_long_context,
+            &no_price_periods,
+        );
         assert_eq!(rows[0].model, "gpt-daybreak-blue-latest");
         assert_eq!(rows[0].served_models, vec!["gpt-5.6-sol".to_string()]);
         assert_eq!(rows[0].cache_write_unreported_calls, 1);
+    }
+    #[test]
+    fn calls_are_dated_by_their_run_start_into_price_periods() {
+        fn flash_period(_: &str, m: &str, on: NaiveDate) -> Option<NaiveDate> {
+            let change = NaiveDate::from_ymd_opt(2027, 1, 1)?;
+            (m == "flash" && on >= change).then_some(change)
+        }
+        let tmp = TempDir::new().unwrap();
+        let before = write_transcript(
+            tmp.path(),
+            "before.jsonl",
+            &[
+                run_start_at("a", "g", "flash", "2026-12-31T23:59:00Z"),
+                usage("g", "flash", 100, 10),
+                run_complete(),
+            ],
+        );
+        let after = write_transcript(
+            tmp.path(),
+            "after.jsonl",
+            &[
+                run_start_at("a", "g", "flash", "2027-01-01T00:01:00Z"),
+                usage("g", "flash", 200, 20),
+                usage("g", "flash", 300, 30),
+                run_complete(),
+            ],
+        );
+        let rows = aggregate(
+            &[&before, &after],
+            TimeWindow::default(),
+            &no_long_context,
+            &flash_period,
+        );
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!((r.input_tokens, r.output_tokens), (600, 60));
+        assert_eq!(r.price_periods.len(), 1);
+        let share = &r.price_periods[0];
+        assert_eq!(Some(share.from), NaiveDate::from_ymd_opt(2027, 1, 1));
+        assert_eq!((share.tokens.input, share.tokens.output), (500, 50));
+        assert_eq!(share.max_call_input, 300);
+    }
+
+    #[test]
+    fn merge_and_date_all_keep_one_share_per_period() {
+        let d = |m| NaiveDate::from_ymd_opt(2027, m, 1).unwrap();
+        let call = |input| CallUsage {
+            tokens: TierTokens {
+                input,
+                output: 1,
+                ..TierTokens::default()
+            },
+            ..CallUsage::default()
+        };
+        let mut merged = UsageRow::default();
+        merged.add_call(&call(10), None, Some(d(2)));
+        merged.add_call(&call(20), None, None);
+        let mut other = UsageRow::default();
+        other.add_call(&call(30), None, Some(d(1)));
+        other.add_call(&call(40), None, Some(d(2)));
+        merged.merge(&other);
+        let periods: Vec<_> = merged
+            .price_periods
+            .iter()
+            .map(|p| (p.from, p.tokens.input, p.max_call_input))
+            .collect();
+        assert_eq!(periods, vec![(d(1), 30, 30), (d(2), 50, 40)]);
+        assert_eq!(merged.input_tokens, 100);
+
+        merged.date_all(Some(d(3)));
+        assert_eq!(merged.price_periods.len(), 1);
+        assert_eq!(merged.price_periods[0].tokens.input, 100);
+        merged.date_all(None);
+        assert!(merged.price_periods.is_empty());
     }
 }

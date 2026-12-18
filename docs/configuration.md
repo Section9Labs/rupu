@@ -272,6 +272,31 @@ row (`served_models` in `rupu usage --format json` and the CP usage rows) but do
 change the price. A model with no resolvable price is marked `unpriced` in
 `rupu models list` and Settings → Models: its usage would report tokens without a cost.
 
+**Dated prices.** Built-in prices are dated: when a vendor changes a price on a given day,
+the built-in table keeps the old rate and adds the new one with the date it takes effect.
+A call is priced at the rate in effect on the UTC date it was made, so a past run keeps
+the cost it had and a run that spans the change is priced call by call. A call's date is
+its usage-ledger row's time; a transcript's `usage` events carry no time, so a call
+folded from a transcript is dated by its run's start; a total recorded with no calls (a
+session turn whose transcript is gone) is dated by the turn's start, or the session's
+last update. Where a model is priced in general rather than for a call (`rupu models
+list`, Settings → Models, the agentiflow `budget.usd` launch check, a live run's
+running cost) it is priced as of today. User-configured `[pricing]` entries are **not**
+dated: one applies to every call of its model, whenever it was made, and wins over the
+built-in rate at every date.
+
+The dated changes the built-in table carries:
+
+| Model (`google-gemini-cli`, also served by `google-antigravity`) | From | Price (USD per Mtok) |
+|---|---|---|
+| `gemini-2.5-flash` | 2026-12-01 | `gemini-3.5-flash-lite`'s rates (routes there) |
+| `gemini-2.5-pro` | 2026-12-01 | 0.75 in / 3.75 out / 0.075 cached (routes to `gemini-3.8-flash`) |
+| `gemini-2.5-pro`, `gemini-3.6-flash`, `gemini-3.8-flash` | 2027-01-01 | 1.50 in / 7.50 out / 0.15 cached |
+| `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen` | 2027-01-12 | cache writes 1.25x input (5.00 / 3.75 / 1.875); free before |
+
+rupu's Gemini provider does not report cache-write counts today, so the Gemini 4 write
+rate prices nothing until it does.
+
 Prompt caching is priced in three parts, each a disjoint subset of a call's input:
 cache reads (`cached_input_per_mtok`), short-lifetime cache writes
 (`cache_write_per_mtok` — Anthropic's 5-minute TTL at 1.25x input, OpenAI's 30-minute

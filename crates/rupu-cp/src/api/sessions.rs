@@ -375,20 +375,20 @@ fn session_usage(
             }
             _ if r.total_tokens_in + r.total_tokens_out + r.total_tokens_cached > 0 => {
                 let key = key_of(None)?;
-                groups
-                    .entry(key)
-                    .or_default()
-                    .1
-                    .push(rupu_transcript::UsageRow {
-                        provider: dto.provider_name.clone(),
-                        model: dto.model.clone(),
-                        agent: dto.agent_name.clone(),
-                        input_tokens: r.total_tokens_in,
-                        output_tokens: r.total_tokens_out,
-                        cached_tokens: r.total_tokens_cached,
-                        runs: 1,
-                        ..rupu_transcript::UsageRow::default()
-                    });
+                let row = rupu_transcript::UsageRow {
+                    provider: dto.provider_name.clone(),
+                    model: dto.model.clone(),
+                    agent: dto.agent_name.clone(),
+                    input_tokens: r.total_tokens_in,
+                    output_tokens: r.total_tokens_out,
+                    cached_tokens: r.total_tokens_cached,
+                    runs: 1,
+                    ..rupu_transcript::UsageRow::default()
+                };
+                // The turn's totals are priced as of its start.
+                let at = spent_at(r.started_at.as_deref(), dto);
+                let row = rupu_orchestrator::usage_summary::dated_totals(row, at);
+                groups.entry(key).or_default().1.push(row);
             }
             _ => {}
         }
@@ -407,9 +407,20 @@ fn session_usage(
     Ok(summary)
 }
 
+/// When recorded session totals were spent, for dated pricing: `at` (a
+/// turn's start, RFC 3339), else the session's last update, else now.
+fn spent_at(at: Option<&str>, dto: &SessionDto) -> chrono::DateTime<chrono::Utc> {
+    [at, Some(dto.updated_at.as_str())]
+        .into_iter()
+        .flatten()
+        .find_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map_or_else(chrono::Utc::now, |t| t.with_timezone(&chrono::Utc))
+}
+
 /// Token + cost summary from a session's own token totals, priced at its
 /// model: a remote session (its transcripts are not here) or one with no
-/// recorded turns.
+/// recorded turns. Those totals carry no per-call time, so they are priced
+/// as of the session's last update ([`spent_at`]).
 fn session_usage_from_totals(
     dto: &SessionDto,
     pricing: &rupu_config::PricingConfig,
@@ -425,22 +436,27 @@ fn session_usage_from_totals(
         .map(|r| r.total_tokens_in)
         .max()
         .unwrap_or(dto.total_tokens_in);
-    let cost =
-        rupu_config::pricing::lookup(pricing, &dto.provider_name, &dto.model, &dto.agent_name).map(
-            |p| {
-                p.cost_bucket(&rupu_config::TieredBucket {
-                    all: rupu_config::CallTokens {
-                        input: dto.total_tokens_in,
-                        output: dto.total_tokens_out,
-                        cached: dto.total_tokens_cached,
-                        // A session's own totals carry no cache-write count.
-                        ..Default::default()
-                    },
-                    max_call_input: Some(largest_turn),
-                    ..Default::default()
-                })
+    let on = spent_at(None, dto).date_naive();
+    let price = rupu_config::pricing::lookup_at(
+        pricing,
+        &dto.provider_name,
+        &dto.model,
+        &dto.agent_name,
+        on,
+    );
+    let cost = price.map(|p| {
+        p.cost_bucket(&rupu_config::TieredBucket {
+            all: rupu_config::CallTokens {
+                input: dto.total_tokens_in,
+                output: dto.total_tokens_out,
+                cached: dto.total_tokens_cached,
+                // A session's own totals carry no cache-write count.
+                ..Default::default()
             },
-        );
+            max_call_input: Some(largest_turn),
+            ..Default::default()
+        })
+    });
     let cost_usd = cost.map(|c| c.usd);
     crate::usage::UsageSummary {
         input_tokens: dto.total_tokens_in,
@@ -1051,6 +1067,10 @@ struct SessionRunEntry {
     total_tokens_out: u64,
     #[serde(default)]
     total_tokens_cached: u64,
+    /// When the turn started (RFC 3339): dates its recorded totals for
+    /// pricing when its transcript is gone.
+    #[serde(default)]
+    started_at: Option<String>,
 }
 
 /// `GET /api/sessions/:id/usage-timeline[?host=<id>]` — ordered per-turn token
@@ -2187,6 +2207,7 @@ pub(crate) mod tests {
             total_tokens_in: input,
             total_tokens_out: 0,
             total_tokens_cached: 0,
+            started_at: None,
         };
         let dto = SessionDto {
             codename: None,
