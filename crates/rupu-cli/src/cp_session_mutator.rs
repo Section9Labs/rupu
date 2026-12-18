@@ -45,9 +45,12 @@ pub(crate) fn build_argv(id: &str, action: SessionAction) -> Vec<String> {
 /// - `"cannot hibernate session {id}: …"` → [`SessionMutateError::Invalid`]
 /// - anything else → [`SessionMutateError::Failed`]
 pub(crate) fn classify_failure(action: SessionAction, stderr: &str) -> SessionMutateError {
-    let s = stderr.to_ascii_lowercase();
+    // The message without the `[error] ` label the CLI prints, as the
+    // session sender's errors read: it is what the API body and the web show.
+    let message = crate::cp_session_sender::cli_failure(stderr.as_bytes(), "");
+    let s = message.to_ascii_lowercase();
     if s.contains("unknown session") {
-        SessionMutateError::NotFound(stderr.trim().to_string())
+        SessionMutateError::NotFound(message)
     } else if s.contains("already archived")
         || s.contains("already active")
         || s.contains("requires --force")
@@ -56,14 +59,14 @@ pub(crate) fn classify_failure(action: SessionAction, stderr: &str) -> SessionMu
         || s.contains("is being compacted")
         || s.contains("cannot hibernate")
     {
-        SessionMutateError::Invalid(stderr.trim().to_string())
+        SessionMutateError::Invalid(message)
     } else {
         SessionMutateError::Failed {
             action: action.as_str(),
-            message: if stderr.trim().is_empty() {
+            message: if message.is_empty() {
                 "session command failed".into()
             } else {
-                stderr.trim().to_string()
+                message
             },
         }
     }
@@ -257,6 +260,16 @@ mod tests {
             ),
             SessionMutateError::Invalid(_)
         ));
+        // The CLI's `[error] ` label is not part of the message.
+        match classify_failure(
+            SessionAction::Hibernate,
+            "[error] cannot hibernate session ses_abc: turns are queued\n",
+        ) {
+            SessionMutateError::Invalid(msg) => {
+                assert_eq!(msg, "cannot hibernate session ses_abc: turns are queued")
+            }
+            other => panic!("{other:?}"),
+        }
         // Invalid: already active (restore path)
         assert!(matches!(
             classify_failure(SessionAction::Restore, "session ses_abc is already active"),

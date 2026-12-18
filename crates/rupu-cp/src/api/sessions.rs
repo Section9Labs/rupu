@@ -2172,9 +2172,15 @@ pub(crate) mod tests {
     fn permission_mode_is_served_when_recorded() {
         let dto: SessionDto =
             serde_json::from_str(r#"{"session_id":"s1","permission_mode":"ask"}"#).unwrap();
-        assert_eq!(serde_json::to_value(&dto).unwrap()["permission_mode"], "ask");
+        assert_eq!(
+            serde_json::to_value(&dto).unwrap()["permission_mode"],
+            "ask"
+        );
         let dto: SessionDto = serde_json::from_str(r#"{"session_id":"s1"}"#).unwrap();
-        assert!(serde_json::to_value(&dto).unwrap().get("permission_mode").is_none());
+        assert!(serde_json::to_value(&dto)
+            .unwrap()
+            .get("permission_mode")
+            .is_none());
     }
 
     /// A live turn counts from its transcript; a turn whose transcript is
