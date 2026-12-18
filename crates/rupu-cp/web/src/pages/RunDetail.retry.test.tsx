@@ -156,7 +156,7 @@ describe('RunDetail retry', () => {
     graph.mockResolvedValue(graphFor({ status: 'running', finished_at: null, error_message: null }));
     // The poll sees `running`: the graph and the event stream are read
     // afresh, the chip goes and the live header (Cancel) shows.
-    expect(await screen.findByRole('button', { name: 'Cancel run' }, { timeout: 4000 })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Cancel run' })).toBeInTheDocument();
     expect(screen.queryByText('retry requested')).not.toBeInTheDocument();
     expect(subscribe).toHaveBeenCalledTimes(2);
   });
@@ -190,7 +190,7 @@ describe('RunDetail retry', () => {
     expect(await screen.findByText('step scan failed: provider returned 529')).toBeInTheDocument();
     fireEvent.click(within(await openRetry()).getByRole('button', { name: 'Retry' }));
     graph.mockResolvedValue(graphFor({ status: 'running', finished_at: null, error_message: null }));
-    await screen.findByRole('button', { name: 'Cancel run' }, { timeout: 4000 });
+    await screen.findByRole('button', { name: 'Cancel run' });
     // It ends: the page follows it to the end and reads the finished run.
     getRun.mockResolvedValue({ run: graphFor({ status: 'completed', error_message: null }).run, steps: [], usage: undefined as never });
     (api.getRunUsageTimeline as unknown as ReturnType<typeof vi.fn>).mockResolvedValue([
@@ -210,7 +210,7 @@ describe('RunDetail retry', () => {
         partial: false,
       } as RunGraphResponse['usage'],
     });
-    expect(await screen.findByRole('button', { name: /archive/i }, { timeout: 4000 })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /archive/i })).toBeInTheDocument();
     expect(screen.queryByText('step scan failed: provider returned 529')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^retry/i })).not.toBeInTheDocument();
     // The header's usage and the per-turn chart are the finished run's.

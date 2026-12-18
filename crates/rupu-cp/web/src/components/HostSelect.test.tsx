@@ -45,9 +45,10 @@ describe('HostSelect', () => {
     // Initial render shows the fallback option (hosts not yet loaded).
     expect(screen.getByLabelText('Host')).toBeInTheDocument();
 
-    // After the async fetch resolves, both hosts appear.
-    await waitFor(() => expect(screen.getByText('Local')).toBeInTheDocument());
-    expect(screen.getByText('staging')).toBeInTheDocument();
+    // After the async fetch resolves, both hosts appear. (Wait for the
+    // remote one: the loading fallback is a "Local" option too.)
+    await waitFor(() => expect(screen.getByText('staging')).toBeInTheDocument());
+    expect(screen.getByText('Local')).toBeInTheDocument();
     expect(screen.getByLabelText('Host')).toHaveValue('local');
   });
 

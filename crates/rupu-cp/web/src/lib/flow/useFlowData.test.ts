@@ -127,9 +127,7 @@ describe('useFlowData', () => {
 
     // A live event rebuilds the frame's graph (batched, about once a second).
     act(() => m.emit({ type: 'step_started', run_id: RUN.gannet1, step_id: 'collect' } as RunEvent));
-    await waitFor(() => expect(result.current.childGraphs.get(RUN.gannet1)!.nodeById('collect')!.state).toBe('running'), {
-      timeout: 2500,
-    });
+    await waitFor(() => expect(result.current.childGraphs.get(RUN.gannet1)!.nodeById('collect')!.state).toBe('running'));
     // Another run's line on the firehose is not this frame's.
     act(() => m.emit({ type: 'step_completed', run_id: 'run_other', step_id: 'collect' } as RunEvent));
     await new Promise((r) => setTimeout(r, 1200));
@@ -174,9 +172,7 @@ describe('useFlowData', () => {
     // replay holds it too.
     act(() => m.emit(started));
     await act(async () => replay([started]));
-    await waitFor(() => expect(result.current.childGraphs.get(RUN.gannet1)!.nodeById('collect')!.state).toBe('running'), {
-      timeout: 2500,
-    });
+    await waitFor(() => expect(result.current.childGraphs.get(RUN.gannet1)!.nodeById('collect')!.state).toBe('running'));
   });
 
   it('a_frame_keeps_each_line_once_when_the_firehose_replays_it_later', async () => {
@@ -190,7 +186,7 @@ describe('useFlowData', () => {
     act(() => result.current.loadFrame(RUN.gannet1));
     const collect = () => result.current.childGraphs.get(RUN.gannet1)?.nodeById('collect');
     const warnings = () => collect()?.warnings?.map((w) => w.message);
-    await waitFor(() => expect(warnings()).toEqual(['slow host']), { timeout: 2500 });
+    await waitFor(() => expect(warnings()).toEqual(['slow host']));
     // The firehose attaches the run after the replay resolved (or
     // reconnects) and drains its log from the start: the same lines again.
     act(() => {
@@ -201,7 +197,7 @@ describe('useFlowData', () => {
     expect(warnings()).toEqual(['slow host']);
     // A new line still lands.
     act(() => m.emit({ type: 'step_warning', run_id: RUN.gannet1, step_id: 'collect', message: 'retrying' } as RunEvent));
-    await waitFor(() => expect(warnings()).toEqual(['slow host', 'retrying']), { timeout: 2500 });
+    await waitFor(() => expect(warnings()).toEqual(['slow host', 'retrying']));
   });
 
   it('frame_spaces_join_the_flow_space', async () => {
@@ -230,7 +226,7 @@ describe('useFlowData', () => {
       m.emit({ type: 'unit_started', step_id: 'probe', index: 0, unit_key: '/api/login', agent: 'auth-prober', transcript_path: '/t' } as RunEvent),
     );
     const unit = () => result.current.childGraphs.get(RUN.gannet1)?.nodeById('probe')?.fanout?.units[0];
-    await waitFor(() => expect(unit()?.state).toBe('running'), { timeout: 2500 });
+    await waitFor(() => expect(unit()?.state).toBe('running'));
     expect(unit()!.model).toBeUndefined();
     // The unit's agent starts on a model: same state, same codename, but
     // the card names its provider/model, so the frame is redrawn.
@@ -240,7 +236,7 @@ describe('useFlowData', () => {
         model: 'claude-opus-5-5', agent_run_id: 'run_01M5GPROBE0', transcript_path: '/t',
       } as RunEvent),
     );
-    await waitFor(() => expect(unit()?.model).toBe('claude-opus-5-5'), { timeout: 2500 });
+    await waitFor(() => expect(unit()?.model).toBe('claude-opus-5-5'));
     expect(unit()!.provider).toBe('anthropic');
   });
 });

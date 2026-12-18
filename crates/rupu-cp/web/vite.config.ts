@@ -49,5 +49,15 @@ export default defineConfig({
   test: {
     environment: 'node',
     globals: false,
+    // Wall-clock budgets sized for a loaded machine, not an idle one: a
+    // timeout only stops a test that hangs; no test checks it. vitest's 5 s
+    // default fails correct tests when a full-suite run shares the CPU with
+    // other work: tests that take 0.1–1 s alone measured at 5–27 s with the
+    // machine's load average at 150–500. `src/testSetup.ts` sets the
+    // matching budget for Testing Library's waits. A test that is heavy on
+    // its own sets a larger timeout and says why.
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
+    setupFiles: ['./src/testSetup.ts'],
   },
 });

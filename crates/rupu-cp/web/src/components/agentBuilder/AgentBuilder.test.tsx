@@ -619,7 +619,7 @@ describe('AgentBuilder server validation (Plan 3b)', () => {
     expect(screen.getByText('valid')).toBeInTheDocument();
     // in the strip under the header, and the preview's footer
     expect(
-      await screen.findAllByText('tools: unknown tool `bsh` (did you mean `bash`?)', undefined, { timeout: 2000 }),
+      await screen.findAllByText('tools: unknown tool `bsh` (did you mean `bash`?)'),
     ).toHaveLength(2);
     expect(screen.getByText('invalid')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Create agent' })).toBeDisabled();
@@ -643,7 +643,7 @@ describe('AgentBuilder server validation (Plan 3b)', () => {
     fireEvent.change(name, { target: { value: 'a1' } });
     fireEvent.change(name, { target: { value: 'a12' } });
     fireEvent.change(name, { target: { value: 'a123' } });
-    await waitFor(() => expect(serverValidate).toHaveBeenCalled(), { timeout: 2000 });
+    await waitFor(() => expect(serverValidate).toHaveBeenCalled());
     expect(serverValidate).toHaveBeenCalledTimes(1);
     expect(serverValidate.mock.calls[0][0]).toContain('name: a123');
     expect(screen.getByRole('button', { name: 'Create agent' })).toBeEnabled();
@@ -661,7 +661,7 @@ describe('AgentBuilder server validation (Plan 3b)', () => {
         serverValidate={serverValidate}
       />,
     );
-    await waitFor(() => expect(serverValidate).toHaveBeenCalled(), { timeout: 2000 });
+    await waitFor(() => expect(serverValidate).toHaveBeenCalled());
     expect(screen.getByText('valid')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Create agent' })).toBeEnabled();
   });

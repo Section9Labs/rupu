@@ -203,7 +203,7 @@ describe('RunDetail layer', () => {
     stub('present');
     vi.mocked(api.getMessages).mockImplementation(() => new Promise(() => {}));
     renderAt(`/runs/${RUN_ID}`);
-    await waitFor(() => expect(screen.getByTestId('run-graph-mock')).toBeInTheDocument(), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByTestId('run-graph-mock')).toBeInTheDocument());
     expect(screen.getByTestId('run-graph-mock')).toHaveAttribute('data-overlay', 'none');
   });
 });

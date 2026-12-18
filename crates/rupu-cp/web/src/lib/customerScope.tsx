@@ -137,11 +137,12 @@ export function CustomerScopeProvider({ children }: { children: ReactNode }): JS
 
   // Resolve a slug scope that the active list does not hold: it may be an
   // archived customer (still a valid scope), else it no longer exists.
+  // (`extra` is never cleared here: `setScope` / `rejectScope` set it with the
+  // scope, and `customer` ignores one for another slug. A run of this effect
+  // from a render before a `setScope(next, row)` can flush after it, and
+  // clearing would drop the row that call supplied.)
   useEffect(() => {
-    if (scope === null || scope === 'none') {
-      setExtra(null);
-      return;
-    }
+    if (scope === null || scope === 'none') return;
     if (!loaded) return;
     if (customers.some((c) => c.slug === scope)) return;
     if (extra?.slug === scope && extraAt === nonce) return;

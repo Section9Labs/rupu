@@ -441,10 +441,31 @@ describe('Findings — bulk tagging', () => {
     expect(screen.getByRole('checkbox', { name: 'Select fa' })).not.toBeChecked();
   });
 
+  // A role query checks every element of that role for visibility and an
+  // accessible name; next to a 1001-row table (two tests below) that is
+  // every row's checkbox and buttons, seconds per query on a loaded
+  // machine. So those tests look in the part of the page they mean: the
+  // bulk bar, the table's header, one row.
+
+  /** The two tests over the server's batch limit render 1001 rows three
+   *  times (loaded, all ticked, after the write) — the limit + 1 is the
+   *  point, so the rows can't shrink. About 1.7 s each on an idle machine
+   *  and up to 134 s measured on a loaded one (load average ~500): past the
+   *  suite's default budgets, the test's and each wait's on those renders. */
+  const OVER_THE_LIMIT_TIMEOUT_MS = 300_000;
+  const overTheLimitWait = { timeout: 240_000 };
+
+  /** The bulk bar: the row its "N selected" count heads. */
+  const bulkBar = () => screen.getByText(/^\d+ selected$/).parentElement!;
+  /** The table's header row group (its "Select all" box). */
+  const tableHead = () => screen.getAllByRole('rowgroup')[0];
+  /** The row whose summary is `summary`. */
+  const rowOf = (summary: string) => screen.getByText(summary).closest('tr')!;
+
   /** Opens Tag… on the bar and submits `tag`. */
   function tagSelected(tag: string) {
-    fireEvent.click(screen.getByRole('button', { name: 'Tag…' }));
-    const input = screen.getByRole('combobox', { name: 'Tag selected findings' });
+    fireEvent.click(within(bulkBar()).getByRole('button', { name: 'Tag…' }));
+    const input = within(bulkBar()).getByRole('combobox', { name: 'Tag selected findings' });
     fireEvent.change(input, { target: { value: tag } });
     fireEvent.keyDown(input, { key: 'Enter' });
   }
@@ -482,17 +503,19 @@ describe('Findings — bulk tagging', () => {
       };
     });
     renderPage();
-    await waitFor(() => expect(screen.getByText('Issue 0')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Issue 0')).toBeInTheDocument(), overTheLimitWait);
 
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all' }));
+    fireEvent.click(within(tableHead()).getByRole('checkbox', { name: 'Select all' }));
     expect(screen.getByText('1001 selected')).toBeInTheDocument();
     tagSelected('triaged');
 
-    await waitFor(() => expect(tag).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(tag).toHaveBeenCalledTimes(2), overTheLimitWait);
     expect(tag.mock.calls[0][0]).toHaveLength(1000);
     expect(tag.mock.calls[1][0]).toEqual([{ ws_id: FINDING.ws_id, id: 'f1000' }]);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Tagged 1000 findings. 1 finding no longer exists.');
-  }, 30000);
+    expect(await screen.findByRole('alert', {}, overTheLimitWait)).toHaveTextContent(
+      'Tagged 1000 findings. 1 finding no longer exists.',
+    );
+  }, OVER_THE_LIMIT_TIMEOUT_MS);
 
   it('stops at a failed batch and says what was applied before it', async () => {
     const rows = Array.from({ length: 1001 }, (_, i): FindingOut => ({ ...FINDING, id: `f${i}`, summary: `Issue ${i}` }));
@@ -504,19 +527,19 @@ describe('Findings — bulk tagging', () => {
       }))
       .mockRejectedValueOnce(new Error('server went away'));
     renderPage();
-    await waitFor(() => expect(screen.getByText('Issue 0')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Issue 0')).toBeInTheDocument(), overTheLimitWait);
 
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all' }));
+    fireEvent.click(within(tableHead()).getByRole('checkbox', { name: 'Select all' }));
     tagSelected('triaged');
 
-    await waitFor(() => expect(tag).toHaveBeenCalledTimes(2));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
+    await waitFor(() => expect(tag).toHaveBeenCalledTimes(2), overTheLimitWait);
+    expect(await screen.findByRole('alert', {}, overTheLimitWait)).toHaveTextContent(
       "Tagged 1000 findings. The other 1 finding wasn't changed: server went away",
     );
     // Only what was applied leaves the selection.
     expect(screen.getByText('1 selected')).toBeInTheDocument();
-    expect(screen.getByRole('checkbox', { name: 'Select f1000' })).toBeChecked();
-  }, 30000);
+    expect(within(rowOf('Issue 1000')).getByRole('checkbox', { name: 'Select f1000' })).toBeChecked();
+  }, OVER_THE_LIMIT_TIMEOUT_MS);
 
   it('tags only the ticked finding when its id also exists in another workspace', async () => {
     const here: FindingOut = { ...FINDING, id: 'fdup', ws_id: 'ws-1', summary: 'Dup here' };
