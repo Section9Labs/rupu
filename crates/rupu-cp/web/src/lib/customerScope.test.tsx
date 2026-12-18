@@ -34,9 +34,12 @@ function row(slug: string, archived = false): CustomerRow {
 
 let ctx: ReturnType<typeof useCustomerScope>;
 let param: ReturnType<typeof useCustomerParam>;
+/** How long each Probe render busy-waits (0 = not at all); see its one use. */
+let renderCostMs = 0;
 function Probe() {
   ctx = useCustomerScope();
   param = useCustomerParam();
+  for (const t0 = performance.now(); performance.now() - t0 < renderCostMs; );
   return (
     <div>
       <span data-testid="scope">{String(ctx.scope)}</span>
@@ -77,6 +80,7 @@ beforeEach(() => {
   vi.spyOn(api, 'getCustomers').mockResolvedValue([row('acme'), row('globex')]);
 });
 afterEach(() => {
+  renderCostMs = 0;
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -249,6 +253,35 @@ describe('CustomerScopeProvider', () => {
     mount();
     await waitFor(() => expect(screen.getByTestId('customers').textContent).toBe('acme,globex'));
     const spy = api.getCustomers as unknown as ReturnType<typeof vi.fn>;
+    spy.mockClear();
+    act(() => ctx.setScope('old', row('old', true)));
+    expect(screen.getByTestId('customer').textContent).toBe('old');
+    await act(async () => {});
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('setScope(next, row) keeps the row while an earlier render’s effects are still pending', async () => {
+    let land!: (rows: CustomerRow[]) => void;
+    const spy = vi.spyOn(api, 'getCustomers').mockImplementation(() => new Promise((r) => (land = r)));
+    mount();
+    // The list lands outside act. React's scheduler runs the render's
+    // effects (with the scope still null) in the same macrotask as its
+    // commit unless the work took over its 5 ms slice; then it yields and
+    // they wait for a later task, as on a loaded machine. A slow render
+    // makes that happen every time. setScope comes before that task, so
+    // React flushes those effects first.
+    renderCostMs = 10;
+    const committed = new Promise<void>((done) => {
+      const mo = new MutationObserver(() => {
+        mo.disconnect();
+        done();
+      });
+      mo.observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    land([row('acme'), row('globex')]);
+    await committed;
+    renderCostMs = 0;
+    expect(screen.getByTestId('customers').textContent).toBe('acme,globex');
     spy.mockClear();
     act(() => ctx.setScope('old', row('old', true)));
     expect(screen.getByTestId('customer').textContent).toBe('old');
