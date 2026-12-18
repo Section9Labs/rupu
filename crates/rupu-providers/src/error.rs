@@ -74,6 +74,15 @@ pub enum ProviderError {
     /// runner notes it and retries the turn once.
     #[error("server-side fallback unavailable: {message}")]
     FallbackUnavailable { message: String },
+
+    /// A request carrying OpenAI's `prompt_cache_options` (sent only on a
+    /// compaction summary call, to make it write no prompt cache) was refused
+    /// with a 400 naming `prompt_cache_options`: this account, model or
+    /// gateway does not accept it. The client has stopped sending it, so a
+    /// retry goes out without it. Never retryable as-is — the compaction
+    /// summariser notes it and retries the call once.
+    #[error("prompt cache options unavailable: {message}")]
+    CacheOptionsUnavailable { message: String },
 }
 
 impl From<reqwest::Error> for ProviderError {
@@ -138,7 +147,8 @@ impl ProviderError {
             | ProviderError::MissingAuth { .. }
             | ProviderError::AuthConfig(_) => C::Auth,
             ProviderError::LongContextUnavailable { .. } => C::ContextOverflow,
-            ProviderError::FallbackUnavailable { .. } => C::InvalidRequest,
+            ProviderError::FallbackUnavailable { .. }
+            | ProviderError::CacheOptionsUnavailable { .. } => C::InvalidRequest,
             ProviderError::Json(_)
             | ProviderError::Preflight(_)
             | ProviderError::NotImplemented { .. }
@@ -404,5 +414,14 @@ mod structured_variants_tests {
             e.to_string(),
             "server-side fallback unavailable: fallbacks: not enabled"
         );
+    }
+
+    #[test]
+    fn cache_options_unavailable_is_an_invalid_request_and_never_retryable() {
+        let e = ProviderError::CacheOptionsUnavailable {
+            message: "Unknown parameter: 'prompt_cache_options'.".into(),
+        };
+        assert_eq!(e.class(), ErrorClass::InvalidRequest);
+        assert!(!crate::tuned::is_retryable(&e));
     }
 }

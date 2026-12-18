@@ -95,6 +95,7 @@ fn is_retryable_provider_error(e: &rupu_providers::ProviderError) -> bool {
         | E::Preflight(_)
         | E::LongContextUnavailable { .. }
         | E::FallbackUnavailable { .. }
+        | E::CacheOptionsUnavailable { .. }
         | E::Other(_) => false,
         // The process is exiting: nothing started now would finish.
         E::Terminating => false,
@@ -514,6 +515,11 @@ pub struct CompactionOutcome {
     /// Token usage of each summariser call, in order (billed, but not part
     /// of the turn-scoped run totals). One entry per pass.
     pub usage: Vec<rupu_providers::Usage>,
+    /// `Notice` events about how the summary was made, for the caller's
+    /// transcript or log (today: `prompt_cache_options_disabled`, when the
+    /// API refused the no-cache-write option and the call was retried
+    /// without it).
+    pub notices: Vec<Event>,
 }
 
 /// Why [`compact_messages`] did not produce a compacted history. Every
@@ -885,6 +891,8 @@ pub async fn compact_messages_tracked(
 
     let mut checkpoint: Option<String> = None;
     let mut next = 0usize;
+    let mut notices = Vec::new();
+    let mut cache_options_refusal_noted = false;
     while next < groups.len() {
         let pass = billed.len() + 1;
         if pass > MAX_SUMMARY_PASSES {
@@ -954,11 +962,29 @@ pub async fn compact_messages_tracked(
         // agent loop (which also refuses earlier, closing its transcript as
         // aborted), `rupu session compact` and the session worker's
         // compaction turn.
-        let sent = if rupu_providers::credential_writes::terminating() {
+        let mut sent = if rupu_providers::credential_writes::terminating() {
             Err(rupu_providers::ProviderError::Terminating)
         } else {
             provider.send(&req).await
         };
+        // The API refused the option that keeps this call from writing a
+        // prompt cache, and the provider has stopped sending it: note it and
+        // retry once without it (the call may then pay a cache write).
+        if matches!(
+            sent,
+            Err(rupu_providers::ProviderError::CacheOptionsUnavailable { .. })
+        ) && !cache_options_refusal_noted
+            && !rupu_providers::credential_writes::terminating()
+        {
+            cache_options_refusal_noted = true;
+            notices.push(Event::Notice {
+                kind: "prompt_cache_options_disabled".into(),
+                message: "the API refused `prompt_cache_options` on a compaction summary call — \
+                          retried without it, so summary calls may pay for a cache write"
+                    .into(),
+            });
+            sent = provider.send(&req).await;
+        }
         let resp = match sent {
             Ok(resp) => resp,
             Err(e) if billed.is_empty() => return Err(e.into()),
@@ -1031,6 +1057,7 @@ pub async fn compact_messages_tracked(
         messages: rebuilt,
         summarized_messages: recent_start - middle_start,
         usage: billed.clone(),
+        notices,
     }))
 }
 
@@ -1127,6 +1154,11 @@ async fn compact_context(
             for event in &reattached {
                 if let Err(e) = writer.write(event) {
                     tracing::warn!(error = %e, "failed to write a skill re-attach event");
+                }
+            }
+            for event in &outcome.notices {
+                if let Err(e) = writer.write(event) {
+                    tracing::warn!(error = %e, "failed to write a compaction notice");
                 }
             }
             tracing::info!(
@@ -7211,6 +7243,83 @@ mod compaction_tests {
         assert!(
             captured[0].disable_prompt_cache,
             "compaction summary request must opt out of prompt caching"
+        );
+    }
+
+    /// Refuses the first summary call with `CacheOptionsUnavailable` (the
+    /// API turned down OpenAI's `prompt_cache_options`), then answers.
+    struct RefusesCacheOptionsOnce {
+        refused: bool,
+        calls: usize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RefusesCacheOptionsOnce {
+        async fn send(
+            &mut self,
+            req: &LlmRequest,
+        ) -> Result<LlmResponse, rupu_providers::ProviderError> {
+            self.calls += 1;
+            if !self.refused {
+                self.refused = true;
+                return Err(rupu_providers::ProviderError::CacheOptionsUnavailable {
+                    message: "Unknown parameter: 'prompt_cache_options'.".into(),
+                });
+            }
+            Ok(LlmResponse {
+                id: "resp".into(),
+                model: req.model.clone(),
+                content: summary_text("Condensed notes."),
+                stop: Stop::synthetic(StopReason::EndTurn, "openai-codex"),
+                usage: Usage::default(),
+            })
+        }
+
+        async fn stream(
+            &mut self,
+            req: &LlmRequest,
+            _on_event: &mut (dyn FnMut(StreamEvent) + Send),
+        ) -> Result<LlmResponse, rupu_providers::ProviderError> {
+            self.send(req).await
+        }
+
+        fn default_model(&self) -> &str {
+            "gpt-5.6-sol"
+        }
+
+        fn provider_id(&self) -> rupu_providers::ProviderId {
+            rupu_providers::ProviderId::OpenaiCodex
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_messages_retries_once_when_cache_options_are_refused() {
+        let dense_chunk = "z".repeat(1000);
+        let mut msgs = vec![text_msg(Role::User, &format!("goal: {dense_chunk}"))];
+        for i in 0..5 {
+            msgs.push(text_msg(
+                Role::Assistant,
+                &format!("step {i}: {dense_chunk}"),
+            ));
+            msgs.push(text_msg(Role::User, &format!("note {i}: {dense_chunk}")));
+        }
+        let mut provider = RefusesCacheOptionsOnce {
+            refused: false,
+            calls: 0,
+        };
+        let outcome = compact_messages(&msgs, &mut provider, "gpt-5.6-sol", uncapped(800), 900)
+            .await
+            .expect("the retry answers")
+            .expect("should compact");
+        assert_eq!(provider.calls, 2, "one refusal, one retry");
+        assert_eq!(outcome.usage.len(), 1, "only the retry was billed");
+        assert!(
+            matches!(
+                outcome.notices.as_slice(),
+                [Event::Notice { kind, .. }] if kind == "prompt_cache_options_disabled"
+            ),
+            "{:?}",
+            outcome.notices
         );
     }
 

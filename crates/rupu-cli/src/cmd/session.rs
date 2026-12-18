@@ -7802,6 +7802,11 @@ async fn compact_recorded(
                     usage,
                 );
             }
+            for event in &outcome.notices {
+                if let TranscriptEvent::Notice { kind, message } = event {
+                    tracing::info!(session = %session_id, kind = %kind, "{message}");
+                }
+            }
             let summarized = outcome.summarized_messages;
             let mut messages = outcome.messages;
             let input = window_override.or(session.effective_context_window());
@@ -9074,6 +9079,9 @@ async fn run_compact_request(
         };
         let compacted = match summary {
             Ok(Some(outcome)) => {
+                for event in &outcome.notices {
+                    writer.write(event)?;
+                }
                 let summarized = outcome.summarized_messages;
                 let mut messages = outcome.messages;
                 let input = session.effective_context_window();

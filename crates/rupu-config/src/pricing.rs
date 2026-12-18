@@ -1122,9 +1122,17 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     // not modeled. The `google-antigravity` provider serves these same
     // models and resolves against this section.
     // Gemini 4 caches implicitly only: reads bill at 0.05x input, and writes
-    // are free until 2027-01-12 (`Some(0.0)` here: `None` would bill them at
-    // the input rate), then 1.25x input ([`DATED_BUILTIN_PRICES`]). No
-    // long-context tier is published.
+    // have "no surcharge today" — they bill at the base input rate, which is
+    // what an unset write rate means — until 2027-01-12, then 1.25x input
+    // ([`DATED_BUILTIN_PRICES`]). No long-context tier is published.
+    // Gemini's `usageMetadata` reports cache reads (`cachedContentTokenCount`,
+    // mapped to `cached_tokens`) but no cache-write count
+    // (<https://ai.google.dev/api/generate-content>, checked 2026-12-18), so
+    // the provider records `cache_write_tokens: 0` with
+    // `cache_write_unreported`, and written tokens bill as plain input inside
+    // `input_tokens` — exact until 2027-01-12. From then a Gemini 4 cost
+    // misses the writes' extra 0.25x input, and is marked partial (an
+    // unreported write count on a model whose price sets a write rate).
     (
         "google-gemini-cli",
         "gemini-4-carbon",
@@ -1132,7 +1140,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             input_per_mtok: 4.0,
             output_per_mtok: 20.0,
             cached_input_per_mtok: Some(0.2),
-            cache_write_per_mtok: Some(0.0),
+            cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
             long_context: None,
         },
@@ -1144,7 +1152,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cached_input_per_mtok: Some(0.15),
-            cache_write_per_mtok: Some(0.0),
+            cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
             long_context: None,
         },
@@ -1156,7 +1164,7 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
             input_per_mtok: 1.5,
             output_per_mtok: 7.5,
             cached_input_per_mtok: Some(0.075),
-            cache_write_per_mtok: Some(0.0),
+            cache_write_per_mtok: None,
             cache_write_long_per_mtok: None,
             long_context: None,
         },
@@ -1327,7 +1335,10 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
 /// Provider keys are canonical, like [`BUILTIN_PRICES`].
 pub const DATED_BUILTIN_PRICES: &[(&str, &str, &str, ModelPricing)] = &[
     // ── Google Gemini ─────────────────────────────────────────────
-    // Gemini 4 cache writes stop being free: 1.25x input.
+    // Gemini 4 cache writes gain a surcharge: 1.25x input. Gemini reports no
+    // cache-write count (see the undated Gemini 4 rows), so this write rate
+    // prices nothing until the API reports one; meanwhile it marks a Gemini 4
+    // cost partial.
     (
         "google-gemini-cli",
         "gemini-4-carbon",
@@ -1771,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_4_cache_writes_are_free_until_2027_01_12_then_1_25x_input() {
+    fn gemini_4_cache_writes_bill_as_input_until_2027_01_12_then_1_25x_input() {
         for (model, input, cached, output, write) in [
             ("gemini-4-carbon", 4.0, 0.2, 20.0, 5.00),
             ("gemini-4-neon", 3.0, 0.15, 15.0, 3.75),
@@ -1779,7 +1790,7 @@ mod tests {
         ] {
             assert_eq!(
                 rates_on(model, "2027-01-11"),
-                (input, output, Some(cached), Some(0.0)),
+                (input, output, Some(cached), None),
                 "{model}"
             );
             assert_eq!(
@@ -1787,19 +1798,34 @@ mod tests {
                 (input, output, Some(cached), Some(write)),
                 "{model}"
             );
-            // A free write costs nothing; a paid one 1.25x input.
+            // A write costs the input rate ("no surcharge"), then 1.25x input.
             let write_call = crate::CallTokens {
                 input: 1_000_000,
                 cache_write: 1_000_000,
                 ..Default::default()
             };
-            let free = lookup_at(&empty_cfg(), "gemini", model, "a", day("2027-01-11")).unwrap();
+            let base = lookup_at(&empty_cfg(), "gemini", model, "a", day("2027-01-11")).unwrap();
             let paid = lookup_at(&empty_cfg(), "gemini", model, "a", day("2027-01-12")).unwrap();
-            assert_eq!(free.cost_usd_call(&write_call).usd, 0.0, "{model}");
+            assert!(
+                (base.cost_usd_call(&write_call).usd - input).abs() < 1e-12,
+                "{model}"
+            );
             assert!(
                 (paid.cost_usd_call(&write_call).usd - 1.25 * input).abs() < 1e-12,
                 "{model}"
             );
+            // Gemini never reports a write count: exact before the
+            // surcharge, partial from it.
+            let unreported = crate::TieredBucket {
+                all: crate::CallTokens {
+                    input: 1_000_000,
+                    ..Default::default()
+                },
+                cache_write_unreported_calls: 1,
+                ..Default::default()
+            };
+            assert!(!base.cost_bucket(&unreported).partial, "{model}");
+            assert!(paid.cost_bucket(&unreported).partial, "{model}");
         }
     }
 
@@ -2303,8 +2329,8 @@ mod tests {
     fn openai_write_rates_are_1_25x_and_2_5x_input_and_gemini_has_none() {
         // OpenAI bills cache writes at 1.25x input (30-minute lifetime) and
         // 2.5x (12-hour); entries that carry a write rate must carry both.
-        // Gemini carries no write rate, except Gemini 4, whose writes are
-        // free (`Some(0.0)`, not the input rate) until their dated entry.
+        // Gemini carries no undated write rate: Gemini 4's writes bill as
+        // input until their dated entry.
         let mut openai_with_writes = 0;
         for (provider, model, price) in BUILTIN_PRICES {
             match *provider {
@@ -2320,11 +2346,6 @@ mod tests {
                         .unwrap_or_else(|| panic!("{model}: no 12h write rate"));
                     assert!((wl - 2.5 * price.input_per_mtok).abs() < 1e-9, "{model}");
                 }
-                "google-gemini-cli" if model.starts_with("gemini-4-") => assert_eq!(
-                    price.cache_write_per_mtok,
-                    Some(0.0),
-                    "{provider}/{model}: undated writes are free"
-                ),
                 _ => assert_eq!(
                     price.cache_write_per_mtok, None,
                     "{provider}/{model} should not set a write rate"
