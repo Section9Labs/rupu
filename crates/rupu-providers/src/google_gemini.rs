@@ -1335,18 +1335,21 @@ fn prompt_block_stop(feedback: &serde_json::Value, provider: &str) -> Option<Sto
 /// `cachedContentTokenCount`, `candidatesTokenCount`,
 /// `toolUsePromptTokenCount`, `thoughtsTokenCount`, `totalTokenCount` and
 /// the per-modality `*TokensDetails` lists (checked 2026-12-18). So
-/// `cache_write_tokens` stays 0: tokens Gemini writes to its implicit cache
-/// are inside `promptTokenCount` and priced as plain input. Gemini 4 bills
+/// `cache_write_tokens` stays 0 and `cache_write_unreported` is set: tokens
+/// Gemini writes to its implicit cache are inside `promptTokenCount` and
+/// priced as plain input. Gemini 4 bills
 /// them at 1.25x input from 2027-01-12
 /// (<https://ai.google.dev/gemini-api/docs/caching>), so from then a Gemini 4
 /// cost under-counts each call's writes by 0.25x input; it can't be told
-/// from the response which prompt tokens were written.
+/// from the response which prompt tokens were written. Pricing marks such a
+/// cost partial, through `cache_write_unreported`.
 fn usage_from_metadata(meta: &serde_json::Value) -> Usage {
     Usage {
         input_tokens: meta["promptTokenCount"].as_u64().unwrap_or(0) as u32,
         output_tokens: meta["candidatesTokenCount"].as_u64().unwrap_or(0) as u32,
         cached_tokens: meta["cachedContentTokenCount"].as_u64().unwrap_or(0) as u32,
         reasoning_tokens: meta["thoughtsTokenCount"].as_u64().unwrap_or(0) as u32,
+        cache_write_unreported: true,
         ..Default::default()
     }
 }
@@ -1463,6 +1466,8 @@ impl GeminiAccumulator {
                 output_tokens: self.output_tokens,
                 cached_tokens: self.cached_tokens,
                 reasoning_tokens: self.reasoning_tokens,
+                // No write count on the wire (see `usage_from_metadata`).
+                cache_write_unreported: true,
                 ..Default::default()
             },
         })
@@ -1591,15 +1596,15 @@ fn process_gemini_sse(
         if let Some(reasoning) = meta.get("thoughtsTokenCount").and_then(|v| v.as_u64()) {
             acc.reasoning_tokens = reasoning as u32;
         }
-        // `cache_write_tokens` stays 0: `usageMetadata` reports no
-        // cache-write count (see `usage_from_metadata`).
+        // `cache_write_tokens` stays 0, unreported: `usageMetadata` reports
+        // no cache-write count (see `usage_from_metadata`).
         on_event(StreamEvent::UsageSnapshot(Usage {
             input_tokens: acc.input_tokens,
             output_tokens: acc.output_tokens,
             cached_tokens: acc.cached_tokens,
             cache_write_tokens: 0,
             cache_write_long_tokens: 0,
-            cache_write_unreported: false,
+            cache_write_unreported: true,
             reasoning_tokens: acc.reasoning_tokens,
         }));
     }
@@ -3007,7 +3012,7 @@ mod tests {
         assert_eq!(response.usage.output_tokens, 5);
         assert_eq!(response.usage.reasoning_tokens, 120);
         assert!(events.iter().any(|event| event.contains(
-            "UsageSnapshot(Usage { input_tokens: 10, output_tokens: 5, cached_tokens: 0, cache_write_tokens: 0, cache_write_long_tokens: 0, cache_write_unreported: false, reasoning_tokens: 120"
+            "UsageSnapshot(Usage { input_tokens: 10, output_tokens: 5, cached_tokens: 0, cache_write_tokens: 0, cache_write_long_tokens: 0, cache_write_unreported: true, reasoning_tokens: 120"
         )));
     }
 
