@@ -153,6 +153,15 @@ fn child(
 pub(crate) struct WriteLock {
     _file: File,
 }
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        // A child process spawned meanwhile (by any thread) keeps a copy of
+        // this open file description until its exec closes it, and the flock
+        // belongs to the description: closing only our descriptor would leave
+        // the next writer `Busy` until then. Unlock explicitly.
+        let _ = fs::flock(&self._file, fs::FlockOperation::Unlock);
+    }
+}
 impl WriteLock {
     pub fn current(&self, dir: &File) -> Result<(), NotesError> {
         let current: File = fs::openat(

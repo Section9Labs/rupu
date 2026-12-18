@@ -373,6 +373,9 @@ impl RepoLister for ProviderSpy {
     }
 }
 #[tokio::test]
+// Reads take permits from the process-wide `REVIEW_READERS` (2), and this
+// test holds both at once: a concurrent reader test would see `busy`.
+#[serial_test::serial(review_readers)]
 async fn http_scope_cached_replay_coalescing_epoch_and_eviction_are_bound() {
     let (_home, _project, state, ws_id, raw, spy) = fixture();
     let q = || Query::parse(Some(raw.clone())).unwrap();
@@ -475,6 +478,9 @@ fn fixture() -> (
 }
 
 #[tokio::test]
+// Reads take permits from the process-wide `REVIEW_READERS` (2), and this
+// test holds both at once: a concurrent reader test would see `busy`.
+#[serial_test::serial(review_readers)]
 async fn cancelled_unpublished_page_keeps_exact_cursor_and_encoded_frontier() {
     let (_home, _project, state, ws, raw, spy) = fixture();
     let first = read(
