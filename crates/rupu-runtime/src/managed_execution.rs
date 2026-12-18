@@ -30,7 +30,7 @@ pub struct ExecutionLease {
 impl ExecutionLease {
     #[cfg(unix)]
     pub fn claim(collection: &Path, target: &str) -> io::Result<Self> {
-        use rustix::fs::{flock, openat, statat, AtFlags, FlockOperation, Mode, OFlags};
+        use rustix::fs::{flock, statat, AtFlags, FlockOperation, Mode, OFlags};
         use std::{fs::File, os::unix::fs::MetadataExt};
         if target.is_empty()
             || target.len() > 256
@@ -50,10 +50,10 @@ impl ExecutionLease {
         let directory = collection.join(target);
         ensure_directory(&collection, &directory)?;
         let root = crate::retention_lease::open_directory(&directory)?;
-        let file = File::from(openat(
+        let file = File::from(crate::retention_lease::open_or_create_at(
             &root,
             LEASE_FILE_NAME,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?);
         let meta = file.metadata()?;
@@ -202,19 +202,26 @@ impl Entry {
     }
 }
 
-/// Ensure only descendants of the canonical storage root, without following
-/// links while creating a missing run directory.
+/// Ensure only descendants of the storage root, without following links while
+/// creating a missing run directory. The root itself is trusted configuration
+/// and is resolved once (it may be an alias such as macOS's `/var`); `dir` may
+/// be spelled under it or under its canonical form.
 #[cfg(unix)]
 pub(crate) fn ensure_directory(global: &Path, dir: &Path) -> io::Result<()> {
     use rustix::fs::{mkdirat, openat, Mode, OFlags};
     use std::{fs::File, path::Component};
-    let relative = dir.strip_prefix(global).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "execution directory is outside managed storage",
-        )
-    })?;
-    let mut parent = crate::retention_lease::open_directory(global)?;
+    let (canonical, relative) =
+        crate::retention_lease::split_beneath(global, dir).map_err(|error| {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "execution directory is outside managed storage",
+                )
+            } else {
+                error
+            }
+        })?;
+    let mut parent = crate::retention_lease::open_directory(&canonical)?;
     for component in relative.components() {
         let Component::Normal(name) = component else {
             return Err(io::Error::new(
@@ -252,10 +259,41 @@ pub fn write_owner_within(global: &Path, dir: &Path, owner: Option<&OwnerStamp>)
     write_owner(dir, owner)
 }
 
-/// Prepare a launch-authorized absolute transcript directory without resolving
-/// symlinks. This is not a user-supplied path discovery API.
-pub fn prepare_storage_directory(dir: &Path) -> io::Result<()> {
-    ensure_directory(Path::new("/"), dir)
+/// Resolve intentional existing aliases once, then create only the missing
+/// normal components without following links. The journal records the actual
+/// transcript directory, including project roots outside RUPU_HOME. This is
+/// not a user-supplied path discovery API; the caller records the returned
+/// physical directory, never the alias it was given.
+pub fn prepare_storage_directory(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    while !ancestor.try_exists()? {
+        if missing.len() >= 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "transcript directory nesting exceeds limit",
+            ));
+        }
+        let name = ancestor.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid transcript directory")
+        })?;
+        missing.push(name.to_os_string());
+        ancestor = ancestor.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid transcript directory")
+        })?;
+    }
+    let root = ancestor.canonicalize()?;
+    let mut directory = root.clone();
+    for name in missing.into_iter().rev() {
+        directory.push(name);
+    }
+    ensure_directory(&root, &directory)?;
+    Ok(directory)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -287,7 +325,9 @@ pub fn read_owner(dir: &Path) -> io::Result<Option<OwnerStamp>> {
 pub fn read_binding(dir: &Path) -> io::Result<ExecutionBinding> {
     use rustix::fs::{openat, Mode, OFlags};
     use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
-    let root = crate::retention_lease::open_directory(dir)?;
+    // The collection is trusted configuration; the run directory is not
+    // followed when it is a link.
+    let root = crate::retention_lease::open_directory_in_parent(dir)?;
     let fd = openat(
         &root,
         FILE_NAME,
@@ -419,7 +459,8 @@ fn write_record(dir: &Path, record: &Record) -> io::Result<()> {
     use std::{fs::File, io::Write};
     // Executions already create their normal run directory. Refuse a missing
     // or symlinked directory rather than creating an ambiguous ownership root.
-    let root = crate::retention_lease::open_directory(dir)?;
+    // Its collection is trusted configuration and may be reached by an alias.
+    let root = crate::retention_lease::open_directory_in_parent(dir)?;
     let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::new(
@@ -488,6 +529,58 @@ pub fn write_owner(_: &Path, owner: Option<&OwnerStamp>) -> io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A RUPU_HOME reached through a link (macOS's `/var`, a linked `~`)
+    /// works when spelled through the link; a run directory, collection
+    /// subtree or sidecar planted as a link inside it is still refused.
+    #[test]
+    fn an_aliased_root_works_and_links_inside_it_are_refused() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let global = temp.path().join("home");
+        symlink(&real, &global).unwrap();
+        let context =
+            crate::managed_work::Context::activate(&global, "11111111-1111-4111-8111-111111111111")
+                .unwrap();
+        // The context holds the canonical root; the run is spelled through
+        // the configured alias, as a RunStore built from it spells it.
+        let run = global.join("runs").join("run_aliased");
+        ensure_directory(&context.global_dir, &run).unwrap();
+        ensure_directory(&global, &global.join("runs").join("run_other")).unwrap();
+        write_owner(&run, None).unwrap();
+        assert_eq!(read_owner(&run).unwrap(), None);
+        let lease = ExecutionLease::claim(&global.join("runs"), "run_aliased").unwrap();
+        drop(lease);
+        let transcripts = prepare_storage_directory(&global.join("transcripts").join("a")).unwrap();
+        assert_eq!(
+            transcripts,
+            real.canonicalize().unwrap().join("transcripts/a")
+        );
+        assert!(transcripts.is_dir());
+
+        // A run directory planted as a link is refused, its target untouched.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let planted = global.join("runs").join("run_planted");
+        symlink(elsewhere.path(), &planted).unwrap();
+        assert!(write_owner(&planted, None).is_err());
+        assert!(read_owner(&planted).is_err());
+        assert!(ExecutionLease::claim(&global.join("runs"), "run_planted").is_err());
+        assert!(ensure_directory(&global, &planted.join("nested")).is_err());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        // So is a link standing in for a rupu-owned directory below the root.
+        symlink(elsewhere.path(), global.join("sessions")).unwrap();
+        assert!(ensure_directory(&global, &global.join("sessions").join("s1")).is_err());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        // And a directory outside the root is never adopted.
+        assert_eq!(
+            ensure_directory(&global, elsewhere.path())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn exact_agent_binding_does_not_infer_an_inherited_transcript_root() {

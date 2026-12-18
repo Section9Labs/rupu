@@ -2004,10 +2004,10 @@ impl RunStore {
                 }
             }
         }
-        let file = File::from(openat(
+        let file = File::from(rupu_runtime::retention_lease::open_or_create_at(
             &root,
             "run.json.lock",
-            OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?);
         let meta = file.metadata()?;

@@ -9,7 +9,11 @@
 //! Existing session compaction/settings locks retain their own purpose. The
 //! lifecycle lease is always outermost; it never waits for another lifecycle
 //! holder, so a busy caller fails before changing archived data.
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
 
 /// Dropping the held file releases the advisory lease.
 #[derive(Debug)]
@@ -38,16 +42,14 @@ impl RetentionLease {
     /// converted into permission to continue unlocked.
     #[cfg(unix)]
     pub fn try_acquire(global: &Path) -> io::Result<Self> {
-        use rustix::fs::{
-            flock, fstat, openat, statat, AtFlags, FileType, FlockOperation, Mode, OFlags,
-        };
+        use rustix::fs::{flock, fstat, statat, AtFlags, FileType, FlockOperation, Mode, OFlags};
         let canonical = global.canonicalize()?;
         let root = open_directory(&canonical)?;
         let opened_root = root.metadata()?;
-        let fd = openat(
+        let fd = open_or_create_at(
             &root,
             "retention.lifecycle.lock",
-            OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?;
         let stat = fstat(&fd)?;
@@ -121,6 +123,140 @@ impl RetentionLease {
     }
 }
 
+/// Open `path` — `root` itself or a directory below it — without following a
+/// symlink anywhere below `root`.
+///
+/// `root` is a trusted, configured location (RUPU_HOME, a run collection, a
+/// session directory): it may legitimately reach its target through an alias
+/// — macOS's default temporary directory sits under `/var -> /private/var`,
+/// and a user may point RUPU_HOME (or `~`) through a link — so it is resolved
+/// once. The components below it are the ones rupu creates and owns, so each
+/// is opened with `O_NOFOLLOW`: a link planted inside rupu-owned storage is
+/// still refused.
+#[cfg(unix)]
+pub fn open_directory_beneath(root: &Path, path: &Path) -> io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::path::Component;
+    let (canonical, below) = split_beneath(root, path)?;
+    let mut dir = open_directory(&canonical)?;
+    for component in below.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid directory component below a trusted root",
+            ));
+        };
+        dir = File::from(openat(
+            &dir,
+            name,
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+    }
+    Ok(dir)
+}
+
+/// Open `path` with its parent as the trusted root: only the final component
+/// (a run, session or queue directory rupu created) must not be a symlink.
+#[cfg(unix)]
+pub fn open_directory_in_parent(path: &Path) -> io::Result<File> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "directory has no parent"))?;
+    open_directory_beneath(parent, path)
+}
+
+/// `root` resolved once, and the part of `path` below it.
+///
+/// `path` is usually spelled under `root` itself; it may also be spelled
+/// through another alias of the same directory (a canonical root with a path
+/// built from the configured one, or the reverse). Then the SHORTEST ancestor
+/// of `path` that resolves to `root` is taken as the root, so a link planted
+/// deeper inside the tree that points back at the root is never mistaken for
+/// it: it stays below the root and is refused by the no-follow walk.
+pub fn split_beneath<'a>(root: &Path, path: &'a Path) -> io::Result<(PathBuf, &'a Path)> {
+    if !root.is_absolute() || !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "trusted root and path must be absolute",
+        ));
+    }
+    let canonical = root.canonicalize()?;
+    if let Ok(below) = path.strip_prefix(root) {
+        return Ok((canonical, below));
+    }
+    if let Ok(below) = path.strip_prefix(&canonical) {
+        return Ok((canonical, below));
+    }
+    let mut ancestors: Vec<&Path> = path.ancestors().collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
+        match ancestor.canonicalize() {
+            Ok(resolved) if resolved == canonical => {
+                let below = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+                return Ok((canonical, below));
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "path is outside its trusted root",
+    ))
+}
+
+/// Open the regular file `name` in `dir`, creating it when absent, with
+/// `flags` (which must not carry `CREATE` / `EXCL`) — for lock files that many
+/// writers open at once.
+///
+/// A plain `O_CREAT` open is not safe for that on macOS: when two threads or
+/// processes create the same new name at the same moment, the loser's open
+/// can fail with `ENOENT` although nothing removed anything. An exclusive
+/// create cannot race that way: it either creates the file or reports
+/// `EEXIST`, and then the file is opened without `O_CREAT`. A file removed
+/// between those two opens is created again. `O_EXCL` never follows a link,
+/// and `flags` decides whether the second open does (`NOFOLLOW`).
+#[cfg(unix)]
+pub fn open_or_create_at<Fd: rustix::fd::AsFd, P: rustix::path::Arg + Copy>(
+    dir: Fd,
+    name: P,
+    flags: rustix::fs::OFlags,
+    mode: rustix::fs::Mode,
+) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::{
+        fs::{openat, Mode, OFlags},
+        io::Errno,
+    };
+    const ATTEMPTS: usize = 64;
+    debug_assert!(!flags.intersects(OFlags::CREATE | OFlags::EXCL));
+    for _ in 0..ATTEMPTS {
+        match openat(&dir, name, flags | OFlags::CREATE | OFlags::EXCL, mode) {
+            Ok(fd) => return Ok(fd),
+            Err(Errno::EXIST) => (),
+            Err(error) => return Err(error.into()),
+        }
+        match openat(&dir, name, flags, Mode::empty()) {
+            Ok(fd) => return Ok(fd),
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "lock file kept being removed while opening it",
+    ))
+}
+
+/// Open `path`, which must already be canonical (every component is opened
+/// without following symlinks, the root included). A path that may be spelled
+/// through an alias of its trusted root goes through
+/// [`open_directory_beneath`] instead.
 #[cfg(unix)]
 pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
     use rustix::fs::{open, openat, Mode, OFlags};
@@ -189,6 +325,75 @@ mod tests {
         fs::write(&lock, "not a lock").unwrap();
         assert!(RetentionLease::try_acquire(tmp.path()).is_err());
         assert_eq!(fs::read(&lock).unwrap(), b"not a lock");
+    }
+
+    /// `<tmp>/real/a/b` and `<tmp>/alias -> real`: a configured root reached
+    /// through a link, as RUPU_HOME under macOS's `/var` or a linked `~` is.
+    fn aliased_tree() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(real.join("a").join("b")).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        (tmp, real, alias)
+    }
+
+    #[test]
+    fn a_root_reached_through_a_symlink_opens_beneath_it() {
+        let (_tmp, real, alias) = aliased_tree();
+        let expected = fs::metadata(real.join("a").join("b")).unwrap();
+        // Spelled under the alias, under the canonical root, or mixed.
+        let canonical = real.canonicalize().unwrap();
+        for (root, path) in [
+            (&alias, alias.join("a").join("b")),
+            (&canonical, alias.join("a").join("b")),
+            (&alias, canonical.join("a").join("b")),
+            (&alias, alias.clone()),
+        ] {
+            let opened = open_directory_beneath(root, &path)
+                .unwrap()
+                .metadata()
+                .unwrap();
+            if path != alias {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(
+                    (opened.dev(), opened.ino()),
+                    (expected.dev(), expected.ino())
+                );
+            }
+        }
+        open_directory_in_parent(&alias.join("a")).unwrap();
+        RetentionLease::try_acquire(&alias).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_inside_the_tree_is_refused() {
+        let (_tmp, real, alias) = aliased_tree();
+        let elsewhere = tempfile::tempdir().unwrap();
+        // A link planted below the root, pointing out of the tree...
+        symlink(elsewhere.path(), real.join("a").join("out")).unwrap();
+        // ...or back at the root itself, which must not be taken for it.
+        symlink(&real, real.join("a").join("back")).unwrap();
+        for path in [
+            alias.join("a").join("out"),
+            alias.join("a").join("back").join("a"),
+        ] {
+            assert!(open_directory_beneath(&alias, &path).is_err(), "{path:?}");
+            assert!(open_directory_beneath(&real, &path).is_err(), "{path:?}");
+        }
+        let canonical = real.canonicalize().unwrap();
+        assert!(open_directory_beneath(&canonical, &canonical.join("a").join("back")).is_err());
+        assert!(open_directory_in_parent(&alias.join("a").join("out")).is_err());
+        // The canonical-path walk still refuses any link at all.
+        assert!(open_directory(&alias).is_err());
+        // A path outside the root is refused, not resolved.
+        assert_eq!(
+            open_directory_beneath(&alias, elsewhere.path())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(open_directory_beneath(&alias, &alias.join("a").join("..").join("a")).is_err());
     }
 
     #[test]

@@ -1498,14 +1498,10 @@ mod private_store {
             Ok(Self { directory })
         }
         pub(super) fn lock(&self) -> io::Result<StoreLock> {
-            let file = File::from(fs::openat(
+            let file = File::from(crate::retention_lease::open_or_create_at(
                 &self.directory,
                 LOCK,
-                OFlags::RDWR
-                    | OFlags::CREATE
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC
-                    | OFlags::NONBLOCK,
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                 Mode::RUSR | Mode::WUSR,
             )?);
             private(&file, false)?;

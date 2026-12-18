@@ -27,7 +27,9 @@ fn read_with<T: DeserializeOwned>(
     key: &str,
     after_check: impl FnOnce(),
 ) -> Result<Option<T>, FleetError> {
-    use crate::retention_lease::open_directory;
+    // The owner's collection is trusted configuration (RUPU_HOME may be an
+    // alias); the owner directory itself must not be a link.
+    use crate::retention_lease::open_directory_in_parent as open_directory;
     use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags};
     use std::{
         fs::File,
