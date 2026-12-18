@@ -153,11 +153,7 @@ impl UsageLedger {
             if let Some(dir) = self.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-            {
+            match rupu_lockfile::open_append(&self.path) {
                 Ok(f) => *guard = Some(f),
                 Err(e) => {
                     tracing::warn!(path = %self.path.display(), error = %e, "usage ledger: open failed");

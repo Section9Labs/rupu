@@ -507,11 +507,10 @@ fn append_events(log: &TagLog, events: &[TagEvent]) -> Result<(), TagError> {
         .iter()
         .map(serde_json::to_string)
         .collect::<Result<_, _>>()?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&log.path)?;
+    let mut f = rupu_lockfile::open_or_create(
+        std::fs::OpenOptions::new().read(true).append(true),
+        &log.path,
+    )?;
     // A crash can leave the log ending mid-line. Start on a fresh line so
     // the torn one stays a skipped line instead of swallowing our first event.
     let mut buf = String::new();

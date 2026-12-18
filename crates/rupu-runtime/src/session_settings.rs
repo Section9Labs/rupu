@@ -125,11 +125,7 @@ impl SessionSettings {
         self.save_validated(dir)
     }
     fn save_validated(&self, dir: &Path) -> anyhow::Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("settings.lock"))?;
+        let lock = rupu_lockfile::open_lock(dir.join("settings.lock"))?;
         lock.lock_exclusive()?;
         let current = Self::read(dir)?;
         anyhow::ensure!(

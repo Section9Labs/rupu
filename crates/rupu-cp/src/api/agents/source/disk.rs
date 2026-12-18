@@ -123,10 +123,10 @@ pub(super) fn read(path: &Path, cap: usize) -> ApiResult<(Vec<u8>, Stamp)> {
 }
 pub(super) fn lock(dir: &Path) -> ApiResult<File> {
     let directory = directory(dir)?;
-    let fd = rustix::fs::openat(
+    let fd = rupu_lockfile::open_or_create_at(
         &directory,
         ".agent-definitions.lock",
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::from_bits_truncate(0o600),
     )
     .map_err(unsafe_source)?;

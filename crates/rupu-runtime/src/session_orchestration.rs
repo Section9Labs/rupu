@@ -27,11 +27,7 @@ impl SessionOrchestration {
         }
     }
     pub fn save(&self, dir: &Path) -> anyhow::Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("orchestration.lock"))?;
+        let lock = rupu_lockfile::open_lock(dir.join("orchestration.lock"))?;
         lock.lock_exclusive()?;
         let current = Self::read(dir)?;
         anyhow::ensure!(

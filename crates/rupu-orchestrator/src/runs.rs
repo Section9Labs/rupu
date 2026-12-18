@@ -31,7 +31,7 @@ use rupu_providers::types::Message;
 use rupu_runtime::file_cache::{FileCache, FileCacheError};
 use rupu_runtime::{ArtifactManifest, RunEnvelope};
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -1926,12 +1926,7 @@ impl RunStore {
             return None;
         }
         let path = self.run_dir(run_id).join("run.json.lock");
-        let file = match OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-        {
+        let file = match rupu_lockfile::open_lock(&path) {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "could not open the run lock");
@@ -2342,10 +2337,7 @@ impl RunStore {
     ) -> Result<(), RunStoreError> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.step_results_log(run_id))?;
+        let mut f = rupu_lockfile::open_append(self.step_results_log(run_id))?;
         f.write_all(&line)?;
         Ok(())
     }
@@ -2391,10 +2383,7 @@ impl RunStore {
         let mut line = serde_json::to_vec(checkpoint)?;
         line.push(b'\n');
         let _serialized = APPEND.lock().unwrap_or_else(|p| p.into_inner());
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.unit_checkpoints_log(run_id))?;
+        let mut f = rupu_lockfile::open_append(self.unit_checkpoints_log(run_id))?;
         f.write_all(&line)?;
         Ok(())
     }
@@ -2440,10 +2429,7 @@ impl RunStore {
         let mut line = serde_json::to_vec(a)?;
         line.push(b'\n');
         let _serialized = APPEND.lock().unwrap_or_else(|p| p.into_inner());
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.attempts_log(run_id))?;
+        let mut f = rupu_lockfile::open_append(self.attempts_log(run_id))?;
         f.write_all(&line)?;
         Ok(())
     }
@@ -4934,6 +4920,7 @@ fn transcript_codename(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     /// W7: a process child's `dispatch_started` names no transcript the
     /// usage fold should find (the root's ledger rows do); a sub-agent's

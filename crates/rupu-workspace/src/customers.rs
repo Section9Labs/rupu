@@ -633,15 +633,10 @@ fn with_assignment_lock<T>(
             source: e,
         })?;
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| CustomerError::Io {
-            action: format!("open {}", lock_path.display()),
-            source: e,
-        })?;
+    let file = rupu_lockfile::open_lock(&lock_path).map_err(|e| CustomerError::Io {
+        action: format!("open {}", lock_path.display()),
+        source: e,
+    })?;
     match file.lock() {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {

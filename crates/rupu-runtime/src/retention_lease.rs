@@ -211,47 +211,10 @@ pub fn split_beneath<'a>(root: &Path, path: &'a Path) -> io::Result<(PathBuf, &'
     ))
 }
 
-/// Open the regular file `name` in `dir`, creating it when absent, with
-/// `flags` (which must not carry `CREATE` / `EXCL`) — for lock files that many
-/// writers open at once.
-///
-/// A plain `O_CREAT` open is not safe for that on macOS: when two threads or
-/// processes create the same new name at the same moment, the loser's open
-/// can fail with `ENOENT` although nothing removed anything. An exclusive
-/// create cannot race that way: it either creates the file or reports
-/// `EEXIST`, and then the file is opened without `O_CREAT`. A file removed
-/// between those two opens is created again. `O_EXCL` never follows a link,
-/// and `flags` decides whether the second open does (`NOFOLLOW`).
+/// Open the regular file `name` in `dir`, creating it when absent, without
+/// the macOS `O_CREAT` race — the one implementation lives in `rupu-lockfile`.
 #[cfg(unix)]
-pub fn open_or_create_at<Fd: rustix::fd::AsFd, P: rustix::path::Arg + Copy>(
-    dir: Fd,
-    name: P,
-    flags: rustix::fs::OFlags,
-    mode: rustix::fs::Mode,
-) -> io::Result<rustix::fd::OwnedFd> {
-    use rustix::{
-        fs::{openat, Mode, OFlags},
-        io::Errno,
-    };
-    const ATTEMPTS: usize = 64;
-    debug_assert!(!flags.intersects(OFlags::CREATE | OFlags::EXCL));
-    for _ in 0..ATTEMPTS {
-        match openat(&dir, name, flags | OFlags::CREATE | OFlags::EXCL, mode) {
-            Ok(fd) => return Ok(fd),
-            Err(Errno::EXIST) => (),
-            Err(error) => return Err(error.into()),
-        }
-        match openat(&dir, name, flags, Mode::empty()) {
-            Ok(fd) => return Ok(fd),
-            Err(Errno::NOENT) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::Interrupted,
-        "lock file kept being removed while opening it",
-    ))
-}
+pub use rupu_lockfile::open_or_create_at;
 
 /// Open `path`, which must already be canonical (every component is opened
 /// without following symlinks, the root included). A path that may be spelled

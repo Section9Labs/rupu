@@ -256,12 +256,7 @@ fn with_registration_lock<T>(
 ) -> Result<T, StoreError> {
     store.ensure_root()?;
     let lock_path = store.root.join(REGISTRATION_LOCK);
-    let lock = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-    {
+    let lock = match rupu_lockfile::open_lock(&lock_path) {
         Ok(file) => match file.lock() {
             Ok(()) => Some(file),
             Err(e) => {

@@ -60,15 +60,10 @@ impl Mailbox {
     /// to lock. The OS drops the lock when the `File` closes or the process
     /// dies, so a crashed holder can never wedge a mailbox.
     fn lock_exclusive(lock_path: &Path) -> Result<std::fs::File, FleetError> {
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)
-            .map_err(|e| FleetError::Io {
-                action: format!("open inbox lock {}", lock_path.display()),
-                source: e,
-            })?;
+        let lock = rupu_lockfile::open_lock(lock_path).map_err(|e| FleetError::Io {
+            action: format!("open inbox lock {}", lock_path.display()),
+            source: e,
+        })?;
         loop {
             match rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive) {
                 Ok(()) => return Ok(lock),
@@ -158,14 +153,10 @@ impl Mailbox {
         }
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| FleetError::Io {
-                action: format!("open inbox {}", path.display()),
-                source: e,
-            })?;
+        let mut f = rupu_lockfile::open_append(&path).map_err(|e| FleetError::Io {
+            action: format!("open inbox {}", path.display()),
+            source: e,
+        })?;
         f.write_all(&line).map_err(|e| FleetError::Io {
             action: format!("append inbox {}", path.display()),
             source: e,
@@ -232,14 +223,10 @@ impl Mailbox {
         }
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| FleetError::Io {
-                action: format!("open broadcast log {}", path.display()),
-                source: e,
-            })?;
+        let mut f = rupu_lockfile::open_append(&path).map_err(|e| FleetError::Io {
+            action: format!("open broadcast log {}", path.display()),
+            source: e,
+        })?;
         f.write_all(&line).map_err(|e| FleetError::Io {
             action: format!("append broadcast log {}", path.display()),
             source: e,

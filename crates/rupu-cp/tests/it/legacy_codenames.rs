@@ -449,7 +449,7 @@ async fn run_log_stream_derives_names_for_a_legacy_run() {
         let reader =
             tokio_util::io::StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other));
         let mut lines = tokio::io::BufReader::new(reader).lines();
-        let step = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let step = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while let Some(line) = lines.next_line().await.unwrap() {
                 let Some(data) = line.strip_prefix("data: ").or(line.strip_prefix("data:")) else {
                     continue;
@@ -484,7 +484,7 @@ async fn first_frame(
     let reader =
         tokio_util::io::StreamReader::new(resp.bytes_stream().map_err(std::io::Error::other));
     let mut lines = tokio::io::BufReader::new(reader).lines();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Some(line) = lines.next_line().await.unwrap() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;

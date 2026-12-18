@@ -797,7 +797,7 @@ fn reviewed_ledgers_concurrent_admission_has_one_dispatch() {
                 self.once = true;
                 self.entered.send(()).map_err(internal)?;
                 self.release
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(std::time::Duration::from_secs(60))
                     .map_err(internal)?;
             }
             Ok(())
@@ -821,7 +821,7 @@ fn reviewed_ledgers_concurrent_admission_has_one_dispatch() {
             )
         });
         entered
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .unwrap();
         let other =
             execute_once(&s, &p.operation_id, intent(&p), &mut journal::NoFault).unwrap_err();

@@ -126,16 +126,13 @@ impl Bus {
             fs::create_dir_all(self.space()).map_err(|e| WorkError::Persistence(e.to_string()))?;
         }
         let path = self.space().join("log.jsonl.lock");
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(
+        let file = rupu_lockfile::open_or_create(
+            fs::OpenOptions::new().write(true).mode(0o600).custom_flags(
                 (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(&path)
-            .map_err(|e| WorkError::Denied(format!("Queue lock unavailable: {e}")))?;
+            ),
+            &path,
+        )
+        .map_err(|e| WorkError::Denied(format!("Queue lock unavailable: {e}")))?;
         let meta = file
             .metadata()
             .map_err(|e| WorkError::Persistence(e.to_string()))?;

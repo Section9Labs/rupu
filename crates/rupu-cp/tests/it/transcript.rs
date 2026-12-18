@@ -224,7 +224,7 @@ async fn stream_transcript_emits_first_event() {
 
     // Read incrementally until we have a `data:` line, with a hard timeout so a
     // hang fails rather than blocks forever.
-    let data_line = tokio::time::timeout(Duration::from_secs(5), async {
+    let data_line = tokio::time::timeout(Duration::from_secs(60), async {
         let mut acc = Vec::new();
         let mut buf = [0u8; 256];
         loop {

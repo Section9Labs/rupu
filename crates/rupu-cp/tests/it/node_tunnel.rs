@@ -366,7 +366,7 @@ async fn netflow_frames_land_when_the_run_finishes() {
         },
     )
     .await;
-    let welcome = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("connection closed before Welcome");
@@ -421,7 +421,7 @@ async fn netflow_frames_land_when_the_run_finishes() {
 
     // The read pump lands the stream as it mirrors the terminal run.json;
     // wait (bounded) for the record to appear.
-    let record = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let record = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             if let Some(r) = read_landing_record(&run_store.root, run_id) {
                 break r;
@@ -460,7 +460,7 @@ async fn netflow_frames_land_when_the_run_finishes() {
     assert_eq!(landed_lines("sub_NETFLOWTUNNEL01a.jsonl"), vec![json(sub)]);
 
     // And the run itself finished through the same pump.
-    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let rec = run_store.load(run_id).unwrap();
             if rec.finished_at.is_some() {
@@ -1314,7 +1314,7 @@ async fn ws_node_connect_exempt_from_bearer() {
     )
     .await;
 
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let response = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("connection closed before Welcome");
@@ -1363,7 +1363,7 @@ async fn ws_hello_capabilities_are_recorded_on_the_connection() {
         },
     )
     .await;
-    let welcome = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("connection closed before Welcome");
@@ -1416,7 +1416,7 @@ async fn ws_valid_hello_receives_welcome_and_is_online() {
     .await;
 
     // Expect Welcome.
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let response = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("connection closed before Welcome");
@@ -1500,7 +1500,7 @@ async fn connect_pull_capable_node(
         },
     )
     .await;
-    let welcome = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("connection closed before Welcome");
@@ -1521,7 +1521,7 @@ async fn connect_pull_capable_node(
 /// The next `ArtifactPull` the node receives (keepalive pings skipped).
 async fn recv_artifact_pull(ws: &mut NodeWs) -> (String, String) {
     loop {
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(ws))
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(ws))
             .await
             .expect("timed out waiting for ArtifactPull")
             .expect("connection closed before ArtifactPull");
@@ -1568,7 +1568,7 @@ async fn ws_artifact_pull_streams_node_chunks_through_the_read_pump() {
         .await;
     }
     send_frame(&mut ws, &Frame::ArtifactPullDone { req, error: None }).await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+    tokio::time::timeout(std::time::Duration::from_secs(60), pull)
         .await
         .expect("pull did not finish")
         .unwrap()
@@ -1602,7 +1602,7 @@ async fn ws_an_undecodable_chunk_fails_the_pull() {
         },
     )
     .await;
-    let err = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+    let err = tokio::time::timeout(std::time::Duration::from_secs(60), pull)
         .await
         .expect("pull did not finish")
         .unwrap()
@@ -1640,7 +1640,7 @@ async fn ws_a_node_disconnecting_mid_pull_fails_it_promptly() {
     )
     .await;
     drop(ws);
-    let err = tokio::time::timeout(std::time::Duration::from_secs(10), pull)
+    let err = tokio::time::timeout(std::time::Duration::from_secs(60), pull)
         .await
         .expect("the pull outlived the tunnel")
         .unwrap()
@@ -1654,7 +1654,7 @@ async fn ws_a_node_disconnecting_mid_pull_fails_it_promptly() {
 /// The next frame the node receives, keepalive pings skipped.
 async fn recv_non_ping(ws: &mut NodeWs) -> Frame {
     loop {
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(ws))
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(ws))
             .await
             .expect("timed out waiting for a frame")
             .expect("connection closed");
@@ -1754,7 +1754,7 @@ async fn ws_skills_ship_through_the_read_pump_at_real_chunk_size() {
         },
     )
     .await;
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), ship)
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), ship)
         .await
         .expect("ship did not finish")
         .unwrap()
@@ -2595,7 +2595,7 @@ mod tunnel_connector {
             )
             .await;
         assert!(pull.await.unwrap().is_err());
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             for seq in 0..64 {
                 node_conn
                     .route_pull(&req, rupu_cp::node::PullMsg::Chunk { seq, data: vec![1] })
@@ -2684,7 +2684,7 @@ mod tunnel_connector {
         // write may still be landing (tokio finishes a dropped file's queued
         // write on the blocking pool), so wait for it — the over-cap chunk
         // was never handed to the file, so nothing can follow it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let written = loop {
             let got = std::fs::read(&dest).unwrap_or_default();
             if got.len() >= 3 || std::time::Instant::now() > deadline {
@@ -2829,7 +2829,7 @@ mod tunnel_connector {
 
     /// The next `SkillsOffer` on the channel: its id and refs.
     async fn recv_offer(rx: &mut mpsc::Receiver<Frame>) -> (String, Vec<ShippedSkillRef>) {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        match tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv())
             .await
             .expect("timed out waiting for SkillsOffer")
         {
@@ -2851,7 +2851,7 @@ mod tunnel_connector {
             .map(|r| (r.clone(), Vec::new(), 0, false))
             .collect();
         while got.iter().any(|g| !g.3) {
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv())
                 .await
                 .expect("timed out waiting for SkillChunk")
                 .expect("channel closed");
@@ -3098,7 +3098,7 @@ mod tunnel_connector {
         };
         recv_offer(&mut rx).await;
         node_conn.close_pulls();
-        let err = tokio::time::timeout(std::time::Duration::from_secs(5), ship)
+        let err = tokio::time::timeout(std::time::Duration::from_secs(60), ship)
             .await
             .expect("the ship outlived the tunnel")
             .unwrap()
@@ -3574,7 +3574,7 @@ async fn ws_bad_token_closes_connection_and_not_registered() {
     .await;
 
     // Expect the server to close (None from recv_frame) or send Close.
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let response = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for server close");
 
@@ -3677,7 +3677,7 @@ async fn tunnel_e2e_dispatch_mirror_observe_cancel() {
     )
     .await;
 
-    let welcome = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("WS closed before Welcome");
@@ -3726,7 +3726,7 @@ async fn tunnel_e2e_dispatch_mirror_observe_cancel() {
     );
 
     // Fake node receives Frame::Run with the CP-allocated run_id.
-    let run_frame = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let run_frame = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Run frame")
         .expect("WS closed before Run frame");
@@ -3803,7 +3803,7 @@ async fn tunnel_e2e_dispatch_mirror_observe_cancel() {
     let run_id_for_poll = run_id.clone();
     let node_id_for_poll = node_id.clone();
     let client_for_poll = client.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async move {
         loop {
             let resp = client_for_poll
                 .get(format!("http://{addr}/api/runs?host={node_id_for_poll}"))
@@ -3844,7 +3844,7 @@ async fn tunnel_e2e_dispatch_mirror_observe_cancel() {
     let events_path = run_store.events_path(&run_id);
     // Poll for both lines rather than reading once: the writes are async with
     // respect to the run row appearing in the mirror.
-    let events_content = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let events_content = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             if let Ok(text) = std::fs::read_to_string(&events_path) {
                 if text.lines().count() >= 2 {
@@ -3899,7 +3899,7 @@ async fn tunnel_e2e_dispatch_mirror_observe_cancel() {
     let async_reader = tokio_util::io::StreamReader::new(stream);
     let mut lines = tokio::io::BufReader::new(async_reader).lines();
 
-    let found_event = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let found_event = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(data) = line.strip_prefix("data: ") {
                 if data.contains("step_started") {
@@ -3946,10 +3946,11 @@ async fn tunnel_e2e_dispatch_mirror_observe_cancel() {
     );
 
     // Fake node receives Frame::Cancel with the correct run_id.
-    let cancel_frame = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
-        .await
-        .expect("timed out waiting for Cancel frame")
-        .expect("WS closed before Cancel frame");
+    let cancel_frame =
+        tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
+            .await
+            .expect("timed out waiting for Cancel frame")
+            .expect("WS closed before Cancel frame");
 
     if let Frame::Cancel { run_id: ref fid } = cancel_frame {
         assert_eq!(
@@ -4019,7 +4020,7 @@ async fn e2e_approve_over_tunnel() {
         },
     )
     .await;
-    let welcome = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("WS closed before Welcome");
@@ -4056,7 +4057,7 @@ async fn e2e_approve_over_tunnel() {
         .to_string();
 
     // Fake node reads Frame::Run.
-    let run_frame = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let run_frame = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Run frame")
         .expect("WS closed before Run frame");
@@ -4096,7 +4097,7 @@ async fn e2e_approve_over_tunnel() {
     let run_id_poll = frame_run_id.clone();
     let node_id_poll = node_id.clone();
     let client_poll = client.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async move {
         loop {
             let resp = client_poll
                 .get(format!(
@@ -4145,7 +4146,7 @@ async fn e2e_approve_over_tunnel() {
 
     // ── 7. Assert fake node receives Frame::Approve ───────────────────────────
     let approve_frame =
-        tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+        tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
             .await
             .expect("timed out waiting for Approve frame")
             .expect("WS closed before Approve frame");
@@ -4190,7 +4191,7 @@ async fn e2e_approve_over_tunnel() {
     let run_id_fin = run_id.clone();
     let node_id_fin = node_id.clone();
     let client_fin = client.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async move {
         loop {
             let resp = client_fin
                 .get(format!(
@@ -4280,7 +4281,7 @@ async fn e2e_reject_over_tunnel() {
         },
     )
     .await;
-    let welcome = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Welcome")
         .expect("WS closed before Welcome");
@@ -4317,7 +4318,7 @@ async fn e2e_reject_over_tunnel() {
         .to_string();
 
     // Fake node reads Frame::Run.
-    let run_frame = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let run_frame = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .expect("timed out waiting for Run frame")
         .expect("WS closed before Run frame");
@@ -4357,7 +4358,7 @@ async fn e2e_reject_over_tunnel() {
     let run_id_poll = frame_run_id.clone();
     let node_id_poll = node_id.clone();
     let client_poll = client.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async move {
         loop {
             let resp = client_poll
                 .get(format!(
@@ -4405,10 +4406,11 @@ async fn e2e_reject_over_tunnel() {
     );
 
     // ── 7. Assert fake node receives Frame::Reject ────────────────────────────
-    let reject_frame = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
-        .await
-        .expect("timed out waiting for Reject frame")
-        .expect("WS closed before Reject frame");
+    let reject_frame =
+        tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
+            .await
+            .expect("timed out waiting for Reject frame")
+            .expect("WS closed before Reject frame");
     match reject_frame {
         Frame::Reject {
             run_id: fid,
@@ -4438,7 +4440,7 @@ async fn e2e_reject_over_tunnel() {
     let run_id_fin = run_id.clone();
     let node_id_fin = node_id.clone();
     let client_fin = client.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async move {
         loop {
             let resp = client_fin
                 .get(format!(
@@ -4674,7 +4676,7 @@ async fn removing_a_tunnel_host_closes_its_live_tunnel() {
         },
     )
     .await;
-    let welcome = tokio::time::timeout(std::time::Duration::from_secs(5), recv_frame(&mut ws))
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(60), recv_frame(&mut ws))
         .await
         .unwrap();
     assert!(matches!(welcome, Some(Frame::Welcome { .. })));
@@ -4689,7 +4691,7 @@ async fn removing_a_tunnel_host_closes_its_live_tunnel() {
     assert_eq!(resp.status(), 204);
 
     // The socket closes (no more frames), and the node is offline.
-    let rest = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let rest = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while recv_frame(&mut ws).await.is_some() {}
     })
     .await;

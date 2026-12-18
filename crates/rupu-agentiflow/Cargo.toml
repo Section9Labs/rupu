@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+rupu-lockfile = { workspace = true }
 rupu-coverage = { workspace = true }
 rupu-fleet = { workspace = true }
 async-trait = { workspace = true }

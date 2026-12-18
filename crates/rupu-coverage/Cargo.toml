@@ -18,6 +18,7 @@ path = "src/bin/gen_cwe_catalog.rs"
 required-features = ["gen"]
 
 [dependencies]
+rupu-lockfile.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true

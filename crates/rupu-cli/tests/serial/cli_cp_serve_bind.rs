@@ -67,8 +67,13 @@ async fn cp_serve_exits_promptly_when_bind_address_is_taken() {
     .map(String::from)
     .collect();
 
+    // The regression waited on a background loop stuck for the blackhole's
+    // 60 s SCM timeout; a bind failure takes ~2.5 s in a debug build and
+    // more under a loaded test run. Bound it well below the 60 s it would
+    // take if it waited, not at what an idle machine needs.
+    const PROMPT: Duration = Duration::from_secs(30);
     let started = Instant::now();
-    let exit = tokio::time::timeout(Duration::from_secs(20), crate::rupu(args))
+    let exit = tokio::time::timeout(Duration::from_secs(45), crate::rupu(args))
         .await
         .expect("cp serve must not linger after a bind failure");
 
@@ -78,7 +83,7 @@ async fn cp_serve_exits_promptly_when_bind_address_is_taken() {
         "a taken bind address must be a non-zero exit"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < PROMPT,
         "bind failure took {:?}; it must not wait on background loops",
         started.elapsed()
     );

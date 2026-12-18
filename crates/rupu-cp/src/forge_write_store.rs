@@ -176,21 +176,17 @@ impl Reader {
         } else {
             open_private_directory(&owner, STORE_NAME)?
         };
-        let flags = OFlags::RDWR
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::CLOEXEC
-            | if create {
-                OFlags::CREATE
-            } else {
-                OFlags::empty()
-            };
-        let lease = File::from(rustix::fs::openat(
-            &root,
-            "lease",
-            flags,
-            Mode::from_bits_truncate(0o600),
-        )?);
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let lease = File::from(if create {
+            rupu_lockfile::open_or_create_at(
+                &root,
+                "lease",
+                flags,
+                Mode::from_bits_truncate(0o600),
+            )?
+        } else {
+            rustix::fs::openat(&root, "lease", flags, Mode::empty())?
+        });
         private_file(&lease)?;
         if lease.metadata()?.len() != 0 {
             return Err(invalid("invalid forge operation lease"));

@@ -46,11 +46,7 @@ impl TickLock {
     pub fn try_acquire(global: &Path) -> std::io::Result<Option<Self>> {
         use fs2::FileExt;
         std::fs::create_dir_all(state_dir(global))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(Self::path(global))?;
+        let file = rupu_lockfile::open_lock(Self::path(global))?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(None),

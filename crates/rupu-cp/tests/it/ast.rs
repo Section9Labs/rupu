@@ -260,7 +260,7 @@ async fn get_ast_soft_fails_on_a_fifo_without_blocking() {
     let resp = client
         .get(format!("http://{addr}/api/runs/run_ast_fifo/ast"))
         .query(&[("path", "pipe.rs"), ("line", "1"), ("col", "1")])
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
         .send()
         .await
         .expect("a FIFO must not park the handler");

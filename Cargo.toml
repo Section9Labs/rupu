@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rupu-ast",
+    "crates/rupu-lockfile",
     "crates/rupu-codename",
     "crates/rupu-project-notes",
     "crates/rupu-skills",
@@ -202,6 +203,9 @@ httpmock = "0.7"
 serial_test = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+# Race-free open-or-create for lock, lease and shared-append files (leaf).
+rupu-lockfile = { path = "crates/rupu-lockfile" }
 
 # Human codenames for runs/agents
 rupu-codename = { path = "crates/rupu-codename" }

@@ -56,11 +56,7 @@ impl SessionLauncher {
         {
             return Err(err("session orchestration identity mismatch".into()));
         }
-        let lease = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("orchestration-worker.lock"))
+        let lease = rupu_lockfile::open_lock(dir.join("orchestration-worker.lock"))
             .map_err(|e| err(e.to_string()))?;
         lease
             .try_lock_exclusive()

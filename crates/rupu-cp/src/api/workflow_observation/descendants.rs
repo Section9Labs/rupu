@@ -176,7 +176,7 @@ impl<'a> Work<'a> {
                 "descendant_cancelled".into(),
             ));
         }
-        if self.start.elapsed() > Duration::from_secs(5) {
+        if self.start.elapsed() > super::WORK_DEADLINE {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "descendant_work_limit".into(),

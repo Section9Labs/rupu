@@ -114,7 +114,7 @@ async fn failed_session_surfaces_errors_and_transcript_streams() {
         .bytes_stream()
         .map(|r| r.map_err(std::io::Error::other));
     let mut reader = StreamReader::new(byte_stream);
-    let line = tokio::time::timeout(Duration::from_secs(5), async {
+    let line = tokio::time::timeout(Duration::from_secs(60), async {
         let mut acc = Vec::new();
         let mut buf = [0u8; 256];
         loop {

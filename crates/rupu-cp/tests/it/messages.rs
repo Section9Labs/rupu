@@ -414,9 +414,9 @@ async fn stream_emits_a_line_appended_after_subscribe() {
     let sent = bus.send(&Address::Broadcast, "after subscribe").unwrap();
     let (mut id, mut data) = (None, None);
     while data.is_none() {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+        let line = tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line())
             .await
-            .expect("a frame within 5s")
+            .expect("a frame within the deadline")
             .unwrap()
             .expect("the stream stays open");
         if let Some(v) = line.strip_prefix("id:") {

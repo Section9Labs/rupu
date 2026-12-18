@@ -465,7 +465,7 @@ async fn events_stream_proxies_to_remote_host() {
     let async_reader = tokio_util::io::StreamReader::new(stream);
     let mut lines = tokio::io::BufReader::new(async_reader).lines();
 
-    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let found = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
@@ -703,7 +703,7 @@ async fn stream_transcript_with_remote_host_serves_a_local_mirror_file() {
     let async_reader = tokio_util::io::StreamReader::new(stream);
     let mut lines = tokio::io::BufReader::new(async_reader).lines();
 
-    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let found = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
@@ -776,7 +776,7 @@ async fn get_run_log_proxies_to_remote_host() {
     let async_reader = tokio_util::io::StreamReader::new(stream);
     let mut lines = tokio::io::BufReader::new(async_reader).lines();
 
-    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let found = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {

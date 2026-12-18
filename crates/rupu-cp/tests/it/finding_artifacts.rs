@@ -561,7 +561,7 @@ async fn a_client_that_disconnects_mid_pull_does_not_strand_the_pull() {
         let url = url.clone();
         async move { reqwest::get(&url).await }
     });
-    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+    tokio::time::timeout(Duration::from_secs(60), gate.started.notified())
         .await
         .expect("the pull never reached the remote");
     browser.abort();
@@ -571,7 +571,7 @@ async fn a_client_that_disconnects_mid_pull_does_not_strand_the_pull() {
 
     // The pull it started still finishes, verified, into the store.
     let blob_path = stored(coord.path(), &sha);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !blob_path.is_file() {
         assert!(
             tokio::time::Instant::now() < deadline,

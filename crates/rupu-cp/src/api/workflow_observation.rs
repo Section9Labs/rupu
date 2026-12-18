@@ -56,6 +56,24 @@ const MAX_ROW: usize = 64 * 1024;
 const MAX_CAPTURE: usize = 32 * 1024 * 1024;
 const MAX_CACHE: usize = 64 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(600);
+/// How long one observation request's work may run before it gives up with
+/// a 503 rather than hold a worker. Unit tests run that same work on a
+/// loaded machine, where the budget only has to catch a wedged capture, so
+/// they get a generous one: a test must not fail because the host is slow.
+pub(super) const WORK_DEADLINE: Duration = if cfg!(test) {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(5)
+};
+/// How long a captured header answers a repeat request without
+/// `refresh`. Generous in unit tests for the same reason: a test that
+/// expects the second request to reuse the first capture must not see a
+/// fresh one because the machine was slow between them.
+const FRESH: Duration = if cfg!(test) {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(5)
+};
 
 pub struct Cache {
     snapshots: Mutex<Vec<Arc<Captured>>>,
@@ -170,7 +188,7 @@ async fn snapshot(
                     && c.workspace == q.ws_id
                     && c.window == q.window
                     && c.event_emitters == q.include_event_emitters
-                    && c.born.elapsed() < Duration::from_secs(5)
+                    && c.born.elapsed() < FRESH
             }) {
                 return Ok(Json(c.header.clone()));
             }

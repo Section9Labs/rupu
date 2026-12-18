@@ -7,7 +7,10 @@ use std::process::Command;
 #[test]
 fn rupu_init_with_samples_smoke() {
     let tmp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rupu"))
+        .env("HOME", home.path())
+        .env("RUPU_HOME", home.path().join(".rupu"))
         .args(["init", "--with-samples", tmp.path().to_str().unwrap()])
         .output()
         .expect("spawn rupu");

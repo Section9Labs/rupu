@@ -538,3 +538,73 @@ async fn read_file_event_carries_attribution() {
     assert_eq!(v["model"], "test-model");
     assert_eq!(v["surface"], "agent");
 }
+
+// ---------------------------------------------------------------------------
+// a reader of the touch ledger sees the run's queued touches
+// ---------------------------------------------------------------------------
+
+/// `read_file` only queues its touch; the writer task persists it later. On
+/// this single-threaded runtime that task cannot run between two calls unless
+/// `coverage.mark` / `coverage.remaining` wait for it, so without the barrier
+/// the mark is refused with "was never read", and the read is missing from
+/// `remaining`, every time.
+#[tokio::test(flavor = "current_thread")]
+async fn coverage_tools_see_a_touch_queued_just_before() {
+    use rupu_tools::coverage::{CoverageMarkTool, CoverageRemainingTool};
+    let workspace = tempfile::TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("login.rs"), "fn login() {}\n").unwrap();
+    std::fs::write(workspace.path().join("session.rs"), "fn session() {}\n").unwrap();
+    let paths = rupu_tools::ledger::paths(&ToolContext::in_workspace(workspace.path()));
+    let handle = CoverageWriterHandle::spawn(paths.clone()).unwrap();
+    {
+        let mut ctx = ctx_with_coverage(workspace.path(), handle.writer.clone());
+        ctx.services.coverage_catalog = Some(Arc::new(
+            rupu_coverage::flatten(&rupu_coverage::ConcernsBlock {
+                entries: vec![rupu_coverage::ConcernsEntry::Include(
+                    rupu_coverage::IncludeDirective {
+                        include: "stride".to_string(),
+                        overrides: vec![],
+                        mode: rupu_coverage::CatalogMode::Auto,
+                        filter: None,
+                    },
+                )],
+            })
+            .unwrap(),
+        ));
+        let read = |path: &'static str| {
+            let ctx = &ctx;
+            async move {
+                let out = ReadFileTool
+                    .invoke(json!({ "path": path }), ctx)
+                    .await
+                    .unwrap();
+                assert!(out.error.is_none(), "{out:?}");
+            }
+        };
+
+        read("login.rs").await;
+        let mark = CoverageMarkTool
+            .invoke(
+                json!({
+                    "concern_id": "stride:spoofing",
+                    "file_path": "login.rs",
+                    "status": "clean",
+                    "evidence": {"summary": "no auth here"}
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(mark.error.is_none(), "mark must see the read: {mark:?}");
+
+        read("session.rs").await;
+        let remaining = CoverageRemainingTool.invoke(json!({}), &ctx).await.unwrap();
+        assert!(remaining.error.is_none(), "{remaining:?}");
+        assert!(
+            remaining.stdout.contains("session.rs"),
+            "the queued read is touched-but-unmarked: {}",
+            remaining.stdout
+        );
+    }
+    handle.shutdown().await;
+}

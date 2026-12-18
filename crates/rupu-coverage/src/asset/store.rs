@@ -78,10 +78,7 @@ pub(crate) fn upsert_asset(path: &Path, asset: &Asset) -> Result<(), AssetStoreE
     let mut line = serde_json::to_string(asset)
         .map_err(|source| AssetStoreError::Parse { line: 0, source })?;
     line.push('\n');
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut f = rupu_lockfile::open_append(path)?;
     f.write_all(line.as_bytes())?;
     Ok(())
 }

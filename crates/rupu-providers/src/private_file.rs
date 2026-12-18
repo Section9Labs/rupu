@@ -40,13 +40,15 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 /// exist. An existing file keeps its mode: the lock file holds no secret.
 pub fn open_private_for_lock(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(false);
+    opts.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
+    // Every writer of a credential file opens its lock at once on a first
+    // login; see `rupu_lockfile` for why that is not a bare `O_CREAT`.
+    rupu_lockfile::open_or_create(&opts, path)
 }
 
 /// Follow `path` through any symlinks to the file they finally name, so a

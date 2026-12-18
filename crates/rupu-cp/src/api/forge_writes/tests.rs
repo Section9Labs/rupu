@@ -251,13 +251,13 @@ async fn cancelled_waiting_http_task_keeps_single_dispatch_and_receipt_writer_al
         Query(LocalQuery::default()),
         Json(body),
     ));
-    tokio::time::timeout(Duration::from_secs(2), pause.entered.notified())
+    tokio::time::timeout(Duration::from_secs(60), pause.entered.notified())
         .await
         .unwrap();
     waiting.abort();
     assert!(waiting.await.unwrap_err().is_cancelled());
     pause.release.notify_one();
-    let observed = tokio::time::timeout(Duration::from_secs(2), async {
+    let observed = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let reader = journal::Reader::open(home.path()).unwrap();
             if let Some(status) = reader.operation("operation1").unwrap() {

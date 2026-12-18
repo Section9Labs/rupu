@@ -478,11 +478,7 @@ pub(crate) async fn definition_lock(dir: &std::path::Path) -> ApiResult<std::fs:
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir)?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(".workflow-definitions.lock"))?;
+        let file = rupu_lockfile::open_lock(dir.join(".workflow-definitions.lock"))?;
         fs2::FileExt::lock_exclusive(&file)?;
         Ok::<_, std::io::Error>(file)
     })

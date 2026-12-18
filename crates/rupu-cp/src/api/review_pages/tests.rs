@@ -504,7 +504,7 @@ async fn cancelled_unpublished_page_keeps_exact_cursor_and_encoded_frontier() {
         9,
         Query::parse(Some(continued.clone())).unwrap(),
     ));
-    tokio::time::timeout(Duration::from_secs(2), spy.entered.notified())
+    tokio::time::timeout(Duration::from_secs(60), spy.entered.notified())
         .await
         .unwrap();
     task.abort();

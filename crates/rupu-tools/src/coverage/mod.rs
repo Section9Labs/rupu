@@ -3,7 +3,7 @@
 //! [`ToolServices::coverage_catalog`](crate::ToolServices::coverage_catalog)
 //! and write the ledger of the run's findings scope ([`crate::ledger`]).
 
-use crate::coverage_emit::attribution_from;
+use crate::coverage_emit::{attribution_from, settle};
 use crate::descriptor::{Alias, Effect, Service, ToolDescriptor};
 use crate::output::{failed, ok};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
@@ -105,6 +105,8 @@ impl Tool for CoverageMarkTool {
         let parsed: CoverageMarkInput = parse(input)?;
         let catalog = catalog(ctx)?;
         let paths = crate::ledger::paths(ctx);
+        // The file must have been read: see this run's queued touches too.
+        settle(ctx).await;
         match coverage_mark(&paths, catalog, attribution_from(ctx), parsed).await {
             Ok(out) => {
                 let text = if out.warnings.is_empty() {
@@ -215,6 +217,8 @@ impl Tool for CoverageRemainingTool {
         let started = Instant::now();
         let parsed: CoverageRemainingInput = parse(input)?;
         let catalog = catalog(ctx)?;
+        // "Touched but unmarked" must count this run's queued touches.
+        settle(ctx).await;
         match coverage_remaining(&crate::ledger::paths(ctx), catalog, parsed) {
             Ok(items) => Ok(ok(pretty(&items, "[]")).timed(started)),
             Err(e) => Ok(failed(e.to_string()).timed(started)),

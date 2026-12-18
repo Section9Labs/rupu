@@ -10,7 +10,7 @@ struct Work<'a> {
 impl Work<'_> {
     fn check(&self) -> ApiResult<()> {
         check_cancel(self.cancel)?;
-        if self.start.elapsed() > Duration::from_secs(5) {
+        if self.start.elapsed() > super::super::WORK_DEADLINE {
             return Err(ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "descendant_proof_deadline".into(),
