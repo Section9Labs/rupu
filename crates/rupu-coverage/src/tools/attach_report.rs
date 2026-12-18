@@ -295,6 +295,18 @@ pub(crate) fn begin_rewrite(
     RewriteLock { _lock: lock, error }
 }
 
+impl Drop for RewriteLock {
+    fn drop(&mut self) {
+        // A child process spawned meanwhile (by any thread) holds a copy of
+        // the lock's open file description until its exec closes it, and
+        // flock belongs to that description: closing only our descriptor
+        // would leave the ledger locked until then. Unlock it explicitly.
+        if let Some(lock) = &self._lock {
+            let _ = lock.unlock();
+        }
+    }
+}
+
 /// The findings ledger as read: one segment per line, each with its own
 /// terminator, so a segment nothing replaces is written back exactly as read.
 pub(crate) struct LedgerImage {

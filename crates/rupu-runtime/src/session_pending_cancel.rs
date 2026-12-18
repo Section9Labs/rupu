@@ -43,7 +43,9 @@ pub fn read_turn_bytes(queue: &Path, name: &std::ffi::OsStr) -> anyhow::Result<V
         Path::new(name).components().count() == 1,
         "invalid queue entry name"
     );
-    let dir = crate::retention_lease::open_directory(queue)?;
+    // The session directory is trusted configuration (RUPU_HOME may be an
+    // alias); the queue directory itself must not be a link.
+    let dir = crate::retention_lease::open_directory_in_parent(queue)?;
     let fd = openat(
         &dir,
         name,

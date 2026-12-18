@@ -35,16 +35,14 @@ impl SessionWorkerLease {
 
     #[cfg(unix)]
     fn lock(directory: &Path, wait: bool) -> io::Result<Option<Self>> {
-        use rustix::fs::{
-            flock, fstat, openat, statat, AtFlags, FileType, FlockOperation, Mode, OFlags,
-        };
+        use rustix::fs::{flock, fstat, statat, AtFlags, FileType, FlockOperation, Mode, OFlags};
         std::fs::create_dir_all(directory)?;
         let canonical = directory.canonicalize()?;
         let dir = crate::retention_lease::open_directory(&canonical)?;
-        let fd = openat(
+        let fd = crate::retention_lease::open_or_create_at(
             &dir,
             LOCK_FILE,
-            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?;
         let stat = fstat(&fd)?;

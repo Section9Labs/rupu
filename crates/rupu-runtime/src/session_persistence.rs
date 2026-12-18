@@ -14,15 +14,15 @@ pub struct SessionPersistenceLease {
 impl SessionPersistenceLease {
     #[cfg(unix)]
     pub fn acquire(directory: &Path) -> io::Result<Self> {
-        use rustix::fs::{
-            flock, fstat, openat, statat, AtFlags, FileType, FlockOperation, Mode, OFlags,
-        };
+        use rustix::fs::{flock, fstat, statat, AtFlags, FileType, FlockOperation, Mode, OFlags};
         let canonical = directory.canonicalize()?;
         let directory = crate::retention_lease::open_directory(&canonical)?;
-        let fd = openat(
+        // Every concurrent writer of this session creates-or-opens the lock
+        // at once; see `open_or_create_at` for why that is not a bare O_CREAT.
+        let fd = crate::retention_lease::open_or_create_at(
             &directory,
             "record.persist.lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?;
         let stat = fstat(&fd)?;
@@ -86,6 +86,31 @@ mod tests {
         drop(first);
         receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         thread.join().unwrap();
+    }
+
+    /// Every concurrent writer of a new session creates the lock file at once.
+    /// A bare `O_CREAT` open loses that race on macOS with `ENOENT`.
+    #[test]
+    fn many_writers_creating_the_lock_at_once_all_acquire_it() {
+        const WRITERS: usize = 16;
+        for _ in 0..40 {
+            let directory = tempfile::tempdir().unwrap();
+            let barrier = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                for _ in 0..WRITERS {
+                    let (barrier, path) = (&barrier, directory.path());
+                    scope.spawn(move || {
+                        barrier.wait();
+                        drop(SessionPersistenceLease::acquire(path).unwrap());
+                    });
+                }
+            });
+            let names: Vec<_> = fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["record.persist.lock"]);
+        }
     }
 
     #[test]

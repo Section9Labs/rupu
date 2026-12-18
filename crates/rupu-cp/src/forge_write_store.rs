@@ -153,6 +153,16 @@ pub struct Store {
     _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A child process spawned meanwhile (by any thread) keeps a copy of
+        // the lease's open file description until its exec closes it, and the
+        // flock belongs to the description: closing only our descriptor would
+        // leave the operation looking active until then. Unlock explicitly.
+        let _ = FileExt::unlock(&self.reader.lease);
+    }
+}
+
 impl Reader {
     /// No creation, cleanup, recovery or provider requests.
     pub fn open(global: &Path) -> io::Result<Self> {

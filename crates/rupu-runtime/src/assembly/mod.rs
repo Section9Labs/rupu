@@ -306,47 +306,6 @@ fn managed_agent_predecessor(
     Ok(Some(previous))
 }
 
-/// Resolve intentional existing aliases once, then create only the missing
-/// normal components without following links. The journal records the actual
-/// transcript directory, including project roots outside RUPU_HOME.
-fn managed_transcript_directory(path: &std::path::Path) -> std::io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut ancestor = absolute.as_path();
-    let mut missing = Vec::new();
-    while !ancestor.try_exists()? {
-        if missing.len() >= 64 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "transcript directory nesting exceeds limit",
-            ));
-        }
-        let name = ancestor.file_name().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid transcript directory",
-            )
-        })?;
-        missing.push(name.to_os_string());
-        ancestor = ancestor.parent().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid transcript directory",
-            )
-        })?;
-    }
-    let root = ancestor.canonicalize()?;
-    let mut directory = root.clone();
-    for name in missing.into_iter().rev() {
-        directory.push(name);
-    }
-    crate::managed_execution::ensure_directory(&root, &directory)?;
-    Ok(directory)
-}
-
 /// A session Stop is authority for its exact top-level turn only. Managed
 /// children have their own receipt/watch and must not inherit this token merely
 /// because a launch site reused its parent's service bundle.
@@ -943,7 +902,8 @@ impl RunAssembler {
                         "transcript has no parent directory",
                     )
                 })?;
-                let transcript_root = managed_transcript_directory(transcript_parent)?;
+                let transcript_root =
+                    crate::managed_execution::prepare_storage_directory(transcript_parent)?;
                 admitted.record_storage_root("transcripts", &transcript_root)?;
                 admitted.record_storage_root("execution", &owner_path)?;
                 admitted.record_storage_root("runs", &parent.global_dir.join("runs"))?;
