@@ -3302,7 +3302,13 @@ pool:
         // under `openai-codex`, so this account cannot price it).
         write(
             &run_dir.join("usage.jsonl"),
-            &ledger_line_for("01A", "openai-oracle", "gpt-5.6-cyber", 3_000_000, 1_000_000),
+            &ledger_line_for(
+                "01A",
+                "openai-oracle",
+                "gpt-5.6-cyber",
+                3_000_000,
+                1_000_000,
+            ),
         );
 
         let status = load_status(g, "af_01NEWER").unwrap();
@@ -3314,7 +3320,10 @@ pool:
         let human = render_status(&status);
         // Loud, not a silent $0 under a live-looking cap.
         assert!(human.contains("under-counts"), "{human}");
-        assert!(human.contains("openai-oracle/gpt-5.6-cyber (4000000 tokens)"), "{human}");
+        assert!(
+            human.contains("openai-oracle/gpt-5.6-cyber (4000000 tokens)"),
+            "{human}"
+        );
         assert!(human.contains("[pricing."), "{human}");
         assert!(!human.contains("usd n/a"), "{human}");
     }

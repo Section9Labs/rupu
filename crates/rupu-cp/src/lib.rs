@@ -16,25 +16,25 @@ pub mod definition_generator;
 pub mod embed;
 pub mod error;
 pub mod fleet_inventory;
+pub mod forge_write_store;
+pub mod forge_writer;
 pub mod host;
 pub mod issue_reader;
-pub mod forge_writer;
-pub mod forge_write_store;
 pub mod launcher;
 pub mod managed_runtime;
 pub mod mcp;
 pub mod model_catalog;
+pub mod net;
 pub mod netflow_index;
 pub mod netflow_prune;
-pub mod net;
 pub mod node;
 pub mod pagination;
 pub mod path_guard;
 pub mod query;
 pub mod repos;
 pub mod server;
-pub mod session_mutator;
 pub mod session_commands;
+pub mod session_mutator;
 pub mod session_sender;
 pub mod session_starter;
 pub mod skill_installer;
@@ -462,8 +462,13 @@ async fn serve_on_with_presentation(
                         return response;
                     }
                     let (parts, body) = response.into_parts();
-                    let stream = body.into_data_stream().take_until(shutdown.cancelled_owned());
-                    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+                    let stream = body
+                        .into_data_stream()
+                        .take_until(shutdown.cancelled_owned());
+                    axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from_stream(stream),
+                    )
                 }
             },
         ))

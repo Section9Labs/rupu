@@ -327,22 +327,41 @@ fn branch_creation_requires_exact_registered_owner_and_dedupe_retains_name() {
 #[test]
 fn workflow_dispatch_requires_owner_and_deduplicates_filename_and_numeric_aliases() {
     let mut req = request();
-    req.action = ForgeAction::WorkflowDispatch; req.target.number = None;
+    req.action = ForgeAction::WorkflowDispatch;
+    req.target.number = None;
     assert!(request_owner_id(&req).is_err());
     req.target.ws_id = Some("workspace".into());
     assert_eq!(request_owner_id(&req).unwrap(), Some("workspace"));
     req.input = rupu_scm::forge_write::ForgeInput {
-        workflow: Some("build.yml".into()), ref_name: Some("main".into()), ref_kind: Some("branch".into()),
-        workflow_inputs: std::collections::BTreeMap::from([("key".into(), "exact value".into())]), ..Default::default()
+        workflow: Some("build.yml".into()),
+        ref_name: Some("main".into()),
+        ref_kind: Some("branch".into()),
+        workflow_inputs: std::collections::BTreeMap::from([("key".into(), "exact value".into())]),
+        ..Default::default()
     };
     let mut prepared = PreparedWrite {
-        request:req,authority:json!({"provider":"github","account":"work","api_origin":"https://api.github.com","provider_project_id":"12","provider_object_id":"42"}),
-        observed:json!({"workflow_id":"42"}),preconditions:json!({}),limitations:vec![],generation:"1".into(),
+        request: req,
+        authority: json!({"provider":"github","account":"work","api_origin":"https://api.github.com","provider_project_id":"12","provider_object_id":"42"}),
+        observed: json!({"workflow_id":"42"}),
+        preconditions: json!({}),
+        limitations: vec![],
+        generation: "1".into(),
     };
-    let key=dedupe_key(&prepared).unwrap();
-    prepared.request.input.workflow=Some("42".into());assert_eq!(dedupe_key(&prepared).unwrap(),key);
-    prepared.request.target.ws_id=Some("alias".into());prepared.generation="new".into();assert_eq!(dedupe_key(&prepared).unwrap(),key);
-    prepared.request.input.ref_name=Some("other".into());assert_ne!(dedupe_key(&prepared).unwrap(),key);
-    prepared.request.input.ref_name=Some("main".into());prepared.request.input.workflow_inputs.insert("key".into(),"other value".into());assert_ne!(dedupe_key(&prepared).unwrap(),key);
-    prepared.authority["provider_object_id"]=serde_json::Value::Null;assert!(dedupe_key(&prepared).is_err());
+    let key = dedupe_key(&prepared).unwrap();
+    prepared.request.input.workflow = Some("42".into());
+    assert_eq!(dedupe_key(&prepared).unwrap(), key);
+    prepared.request.target.ws_id = Some("alias".into());
+    prepared.generation = "new".into();
+    assert_eq!(dedupe_key(&prepared).unwrap(), key);
+    prepared.request.input.ref_name = Some("other".into());
+    assert_ne!(dedupe_key(&prepared).unwrap(), key);
+    prepared.request.input.ref_name = Some("main".into());
+    prepared
+        .request
+        .input
+        .workflow_inputs
+        .insert("key".into(), "other value".into());
+    assert_ne!(dedupe_key(&prepared).unwrap(), key);
+    prepared.authority["provider_object_id"] = serde_json::Value::Null;
+    assert!(dedupe_key(&prepared).is_err());
 }

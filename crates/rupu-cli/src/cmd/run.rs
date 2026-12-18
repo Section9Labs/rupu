@@ -399,8 +399,14 @@ fn restore_launch(mut recorded: Args, mut now: Args) -> Args {
     } = now;
     let given = |id: &str| explicit.has(id);
     let skills_given = given("skills") || launch_lists.as_ref().is_some_and(|v| v.skills.is_some());
-    let preload_given = given("preload_skills") || launch_lists.as_ref().is_some_and(|v| v.preload_skills.is_some());
-    let profiles_given = given("engagement_profiles") || launch_lists.as_ref().is_some_and(|v| v.engagement_profiles.is_some());
+    let preload_given = given("preload_skills")
+        || launch_lists
+            .as_ref()
+            .is_some_and(|v| v.preload_skills.is_some());
+    let profiles_given = given("engagement_profiles")
+        || launch_lists
+            .as_ref()
+            .is_some_and(|v| v.engagement_profiles.is_some());
     let dest = given("into") || given("tmp");
     let space = given("message_space") || given("participant");
     let messaging = given("no_messaging") || given("messaging_tools");
@@ -449,11 +455,7 @@ fn restore_launch(mut recorded: Args, mut now: Args) -> Args {
             recorded.engagement_profiles,
         ),
         skills: pick(skills_given, skills, recorded.skills),
-        preload_skills: pick(
-            preload_given,
-            preload_skills,
-            recorded.preload_skills,
-        ),
+        preload_skills: pick(preload_given, preload_skills, recorded.preload_skills),
         skill_bundle: pick(given("skill_bundle"), skill_bundle, recorded.skill_bundle),
         no_messaging: pick(messaging, no_messaging, recorded.no_messaging),
         messaging_tools: pick(messaging, messaging_tools, recorded.messaging_tools),
@@ -2305,12 +2307,20 @@ fn carry_unrecorded(
     }
     if let Some(selected) = &args.launch_lists {
         let skills_inherit = !args.explicit.has("skills") && selected.skills.is_none();
-        let preload_inherit = !args.explicit.has("preload_skills") && selected.preload_skills.is_none();
-        if !skills_inherit && !preload_inherit { return Ok(false); }
+        let preload_inherit =
+            !args.explicit.has("preload_skills") && selected.preload_skills.is_none();
+        if !skills_inherit && !preload_inherit {
+            return Ok(false);
+        }
         let (skills, preload) = rupu_agent::continuation::launch_skills(transcript)?;
-        let carried = (skills_inherit && !skills.is_empty()) || (preload_inherit && !preload.is_empty());
-        if skills_inherit { args.skills = skills; }
-        if preload_inherit { args.preload_skills = preload; }
+        let carried =
+            (skills_inherit && !skills.is_empty()) || (preload_inherit && !preload.is_empty());
+        if skills_inherit {
+            args.skills = skills;
+        }
+        if preload_inherit {
+            args.preload_skills = preload;
+        }
         return Ok(carried);
     }
     if !args.skills.is_empty() || !args.preload_skills.is_empty() {
@@ -3652,8 +3662,18 @@ mod explicit_continuation_list_tests {
     }
     #[test]
     fn explicit_normalized_marker_counts_as_selected_but_command_flags_win() {
-        let original = parse(&["agent", "--skill=old", "--preload-skill=old-notes", "--engagement-profile=network"]);
-        let now = parse(&["agent", "--continue=run_original", r#"--launch-lists={"skills":[],"preload_skills":[],"engagement_profiles":[]}"#, "--skill=new"]);
+        let original = parse(&[
+            "agent",
+            "--skill=old",
+            "--preload-skill=old-notes",
+            "--engagement-profile=network",
+        ]);
+        let now = parse(&[
+            "agent",
+            "--continue=run_original",
+            r#"--launch-lists={"skills":[],"preload_skills":[],"engagement_profiles":[]}"#,
+            "--skill=new",
+        ]);
         let mut selected = restore_launch(original, now);
         resolve_continuation_lists(&mut selected).unwrap();
         assert_eq!(selected.skills, ["new"]);
@@ -3733,9 +3753,21 @@ mod explicit_continuation_list_tests {
         }
         for (raw, expected_skills, expected_preload) in [
             (r#"--launch-lists={"skills":[]}"#, vec![], vec!["notes"]),
-            (r#"--launch-lists={"preload_skills":[]}"#, vec!["inspect"], vec![]),
-            (r#"--launch-lists={"skills":["replacement"]}"#, vec!["replacement"], vec!["notes"]),
-            (r#"--launch-lists={"skills":[],"preload_skills":[],"engagement_profiles":[]}"#, vec![], vec![]),
+            (
+                r#"--launch-lists={"preload_skills":[]}"#,
+                vec!["inspect"],
+                vec![],
+            ),
+            (
+                r#"--launch-lists={"skills":["replacement"]}"#,
+                vec!["replacement"],
+                vec!["notes"],
+            ),
+            (
+                r#"--launch-lists={"skills":[],"preload_skills":[],"engagement_profiles":[]}"#,
+                vec![],
+                vec![],
+            ),
         ] {
             let mut args = parse(&["agent", "--continue=run_original", raw]);
             hydrate_launch_lists(&mut args);

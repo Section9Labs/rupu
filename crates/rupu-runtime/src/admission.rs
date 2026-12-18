@@ -186,7 +186,13 @@ impl Admission {
             .or(cfg.min_free_memory_mb)
             .map(|mb| mb.saturating_mul(MB))
             .unwrap_or_else(|| default_min_free(total));
-        Self::with_probe(max_jobs, min_free_bytes, probe, WATCHDOG_POLL, WATCHDOG_MAX_WAIT)
+        Self::with_probe(
+            max_jobs,
+            min_free_bytes,
+            probe,
+            WATCHDOG_POLL,
+            WATCHDOG_MAX_WAIT,
+        )
     }
 
     /// The configured ceiling capacity, or `None` when unbounded.
@@ -630,7 +636,11 @@ mod tests {
     impl MemoryProbe for RecoveringProbe {
         fn available_bytes(&self) -> Option<u64> {
             let n = self.reads.fetch_add(1, Ordering::SeqCst);
-            Some(if n >= self.recover_after { self.high } else { self.low })
+            Some(if n >= self.recover_after {
+                self.high
+            } else {
+                self.low
+            })
         }
         fn total_bytes(&self) -> Option<u64> {
             None
@@ -727,7 +737,10 @@ mod tests {
 
     #[test]
     fn default_min_free_scales_and_floors() {
-        assert_eq!(default_min_free(Some(256 * GB)), (256.0 * GB as f64 * 0.10) as u64);
+        assert_eq!(
+            default_min_free(Some(256 * GB)),
+            (256.0 * GB as f64 * 0.10) as u64
+        );
         assert_eq!(default_min_free(Some(16 * GB)), HEADROOM_FLOOR_BYTES); // 1.6GB → floored to 4GB
         assert_eq!(default_min_free(None), HEADROOM_FLOOR_BYTES);
     }
@@ -754,8 +767,16 @@ mod tests {
             ..Default::default()
         };
         let gate = Admission::from_config(&cfg);
-        assert_eq!(gate.ceiling(), Some(7), "env wins over config for the ceiling");
-        assert_eq!(gate.min_free_bytes(), 2048 * MB, "env wins over config for memory");
+        assert_eq!(
+            gate.ceiling(),
+            Some(7),
+            "env wins over config for the ceiling"
+        );
+        assert_eq!(
+            gate.min_free_bytes(),
+            2048 * MB,
+            "env wins over config for memory"
+        );
         std::env::remove_var("RUPU_MAX_CONCURRENT_JOBS");
         std::env::remove_var("RUPU_MIN_FREE_MEMORY_MB");
     }

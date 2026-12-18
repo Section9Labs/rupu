@@ -38,13 +38,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    Router,
     extract::{
-        State,
         ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
     },
     response::Response,
     routing::get,
+    Router,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -148,9 +148,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     //
     // Look up the host by scanning the list for a `Tunnel { node_id }` match.
     // `list_hosts()` is cheap (one disk read + sort for a handful of hosts).
-    let host = state.hosts.list_hosts().into_iter().find(|h| {
-        matches!(&h.transport, HostTransport::Tunnel { node_id: nid } if *nid == node_id)
-    });
+    let host = state.hosts.list_hosts().into_iter().find(
+        |h| matches!(&h.transport, HostTransport::Tunnel { node_id: nid } if *nid == node_id),
+    );
 
     let host = match host {
         Some(h) => h,
@@ -169,19 +169,18 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     // ── 3. Register + Welcome ─────────────────────────────────────────────────
     let (tx, mut rx) = mpsc::channel::<Frame>(CHANNEL_CAPACITY);
-    let conn = state.node_registry.register_with_hello(
-        &node_id,
-        tx,
-        capabilities,
-        Some(rupu_version),
-    );
+    let conn =
+        state
+            .node_registry
+            .register_with_hello(&node_id, tx, capabilities, Some(rupu_version));
     // The host may have been removed while this node was authenticating:
     // `remove_host` deletes the record THEN disconnects, so either its
     // disconnect sees this registration (and kicks it), or this re-check
     // sees the record gone.
-    let still_enrolled = state.hosts.list_hosts().into_iter().any(|h| {
-        matches!(&h.transport, HostTransport::Tunnel { node_id: nid } if *nid == node_id)
-    });
+    let still_enrolled =
+        state.hosts.list_hosts().into_iter().any(
+            |h| matches!(&h.transport, HostTransport::Tunnel { node_id: nid } if *nid == node_id),
+        );
     if !still_enrolled {
         warn!(node_id, "node_tunnel: host removed during the handshake");
         state.node_registry.remove(&node_id, &conn);

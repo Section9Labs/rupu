@@ -390,7 +390,11 @@ pub(super) fn capture(
     let root_store = reader.root.clone();
     let root = root_store.join(id);
     let mut queue = VecDeque::from([Parent::root(id)]);
-    if let Some(text) = if proof.kind == "agentiflow" { None } else { reader.lines(&root.join("step_results.jsonl"))? } {
+    if let Some(text) = if proof.kind == "agentiflow" {
+        None
+    } else {
+        reader.lines(&root.join("step_results.jsonl"))?
+    } {
         for line in text.lines().filter(|s| !s.trim().is_empty()) {
             match serde_json::from_str::<StepResultRecord>(line) {
                 Ok(record) => {
@@ -476,7 +480,11 @@ pub(super) fn capture(
             }
             out.push(child);
         }
-        let legacy = if proof.kind == "agentiflow" && run_id == id { Vec::new() } else { reader.legacy_ids(&run_id)? };
+        let legacy = if proof.kind == "agentiflow" && run_id == id {
+            Vec::new()
+        } else {
+            reader.legacy_ids(&run_id)?
+        };
         for sub in legacy {
             if known.contains(&sub) {
                 continue;

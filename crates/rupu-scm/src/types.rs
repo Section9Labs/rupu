@@ -195,7 +195,9 @@ impl IssueRef {
         Ok(Self {
             tracker: tracker.parse()?,
             project: project.to_string(),
-            number: number.parse().map_err(|e: std::num::ParseIntError| e.to_string())?,
+            number: number
+                .parse()
+                .map_err(|e: std::num::ParseIntError| e.to_string())?,
         })
     }
 
@@ -530,7 +532,13 @@ mod issue_ref_tests {
             }
         );
         assert_eq!(r.to_full(), "github:acme/widgets/issues/42");
-        for bad in ["42", "#42", "acme/widgets#42", "github:a/b/issues/x", "nope:a/b/issues/1"] {
+        for bad in [
+            "42",
+            "#42",
+            "acme/widgets#42",
+            "github:a/b/issues/x",
+            "nope:a/b/issues/1",
+        ] {
             assert!(IssueRef::parse_full(bad).is_err(), "{bad}");
         }
     }

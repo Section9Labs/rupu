@@ -3360,7 +3360,6 @@ async fn run_netflow_reads_the_transcripts_of_the_children_a_run_launched() {
     );
 }
 
-
 // Strict run topology must never use the federated run resolver, including
 // cached host ownership, and must attest ownership even for an empty graph.
 #[tokio::test]
@@ -3413,13 +3412,11 @@ async fn netflow_graph_local_only_attests_global_and_project_local_records() {
             .json()
             .await
             .unwrap();
-        assert!(
-            info["features"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|feature| feature == "netflow.local_run_graph.v1")
-        );
+        assert!(info["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|feature| feature == "netflow.local_run_graph.v1"));
     }
 }
 
@@ -3448,8 +3445,8 @@ async fn netflow_graph_local_only_rejects_nonrun_and_unsafe_scopes() {
 async fn netflow_graph_local_only_does_not_probe_or_proxy_remote_records() {
     use rupu_cp::api::run_resolve::RunLocation;
     use std::sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);

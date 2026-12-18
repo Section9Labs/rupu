@@ -345,12 +345,12 @@ async fn children_endpoint_returns_the_flow_launch_tree() {
     let (status, body) = get(addr, &format!("/api/agentiflows/{DONE}/children")).await;
     assert_eq!(status, 200);
     let kids = body["children"].as_array().unwrap();
-    let ids: Vec<&str> = kids
-        .iter()
-        .map(|c| c["run_id"].as_str().unwrap())
-        .collect();
+    let ids: Vec<&str> = kids.iter().map(|c| c["run_id"].as_str().unwrap()).collect();
     // Both legacy `units/` mirrors surface as children of the flow.
-    assert!(ids.contains(&UNIT_A) && ids.contains(&UNIT_B), "got {ids:?}");
+    assert!(
+        ids.contains(&UNIT_A) && ids.contains(&UNIT_B),
+        "got {ids:?}"
+    );
 
     let a = kids.iter().find(|c| c["run_id"] == UNIT_A).unwrap();
     assert_eq!(a["parent_run_id"], DONE);
@@ -365,7 +365,10 @@ async fn children_endpoint_returns_the_flow_launch_tree() {
     assert_eq!(b["error"], "killed");
 
     // An unknown id is a 404, like the other per-run endpoints.
-    assert_eq!(get(addr, "/api/agentiflows/af_missing/children").await.0, 404);
+    assert_eq!(
+        get(addr, "/api/agentiflows/af_missing/children").await.0,
+        404
+    );
 }
 
 /// Append a children-ledger `started` line for a W7 unit under the flow dir.
@@ -452,9 +455,12 @@ async fn unit_output_rides_the_ledger_and_falls_back_to_the_transcript() {
 
     // A unit id that is not under this flow is a 404.
     assert_eq!(
-        get(addr, &format!("/api/agentiflows/{af}/units/run_nope/output"))
-            .await
-            .0,
+        get(
+            addr,
+            &format!("/api/agentiflows/{af}/units/run_nope/output")
+        )
+        .await
+        .0,
         404
     );
 }
@@ -466,7 +472,11 @@ async fn unit_output_falls_back_to_a_legacy_unit_json() {
     let tmp = tempfile::tempdir().unwrap();
     seed(tmp.path());
     let addr = spawn_server(tmp.path()).await;
-    let (st, body) = get(addr, &format!("/api/agentiflows/{DONE}/units/{UNIT_A}/output")).await;
+    let (st, body) = get(
+        addr,
+        &format!("/api/agentiflows/{DONE}/units/{UNIT_A}/output"),
+    )
+    .await;
     assert_eq!(st, 200);
     assert_eq!(body["output"], "found it");
 }

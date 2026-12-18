@@ -16,14 +16,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+#[path = "children_agentiflow_tests.rs"]
+mod agentiflow_tests;
 #[path = "children_capture.rs"]
 pub(crate) mod capture;
 #[cfg(test)]
 #[path = "children_pages_tests.rs"]
 mod tests;
-#[cfg(test)]
-#[path = "children_agentiflow_tests.rs"]
-mod agentiflow_tests;
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;

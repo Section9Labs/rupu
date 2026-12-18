@@ -438,7 +438,10 @@ You are a test agent.
     fn parses_cyber_access_program() {
         let s = "---\nname: a\nprovider: openai-codex\nmodel: gpt-5.6-cyber\ncyber: daybreak_red\n---\nbody\n";
         let spec = AgentSpec::parse(s).unwrap();
-        assert_eq!(spec.cyber, Some(rupu_providers::types::CyberAccessProgram::DaybreakRed));
+        assert_eq!(
+            spec.cyber,
+            Some(rupu_providers::types::CyberAccessProgram::DaybreakRed)
+        );
 
         let s = "---\nname: a\ncyber: daybreak_blue\n---\nbody\n";
         assert_eq!(
@@ -447,7 +450,10 @@ You are a test agent.
         );
 
         // Omitted → None; an unknown value is a parse error.
-        assert_eq!(AgentSpec::parse("---\nname: a\n---\nbody\n").unwrap().cyber, None);
+        assert_eq!(
+            AgentSpec::parse("---\nname: a\n---\nbody\n").unwrap().cyber,
+            None
+        );
         assert!(AgentSpec::parse("---\nname: a\ncyber: daybreak_rad\n---\nbody\n").is_err());
     }
 

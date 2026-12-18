@@ -46,8 +46,8 @@ pub use reaper::{
     reap_orphaned_agentiflows_with, HardStopGrace, HardStopOutcome, ReapSummary,
 };
 pub use run::{
-    agentiflow_dir, decision_excerpt, new_run_id, run_agentiflow, AgentiflowRecord, GoalStatus, LeadInputs,
-    RunAgentiflowOpts,
+    agentiflow_dir, decision_excerpt, new_run_id, run_agentiflow, AgentiflowRecord, GoalStatus,
+    LeadInputs, RunAgentiflowOpts,
 };
 pub use rupu_launch::proc::{
     coordinator_alive, kill_group, pid_is_running, terminate_group, terminate_pid,

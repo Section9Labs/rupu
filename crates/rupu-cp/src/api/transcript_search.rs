@@ -535,10 +535,14 @@ fn prologue(
                 ..
             } = event
             {
-                let raw: serde_json::Value = serde_json::from_slice(&line.bytes).map_err(internal)?;
-                let aliases_match = (raw["run_id"].is_null() || raw["run_id"].as_str() == Some(run))
-                    && (raw["workspace_id"].is_null() || raw["workspace_id"].as_str() == Some(project))
-                    && [&raw["host_id"], &raw["data"]["host_id"]].iter()
+                let raw: serde_json::Value =
+                    serde_json::from_slice(&line.bytes).map_err(internal)?;
+                let aliases_match = (raw["run_id"].is_null()
+                    || raw["run_id"].as_str() == Some(run))
+                    && (raw["workspace_id"].is_null()
+                        || raw["workspace_id"].as_str() == Some(project))
+                    && [&raw["host_id"], &raw["data"]["host_id"]]
+                        .iter()
                         .all(|host| host.is_null() || host.as_str() == Some("local"));
                 if run_id == run && workspace_id == project && aliases_match {
                     proof = Some(serde_json::to_value(event).map_err(internal)?);

@@ -782,7 +782,10 @@ async fn every_run_joins_its_space_and_takes_part_unless_opted_out() {
         assert!(!bus.log_path().exists(), "{run_id}: no message yet, no log");
     };
 
-    let star = agent(&home, "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']");
+    let star = agent(
+        &home,
+        "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']",
+    );
     let _m = MockScript::set(DONE);
     let run = assembler
         .assemble(launch(&home, star, Origin::Standalone, "run_star"))
@@ -802,11 +805,12 @@ async fn every_run_joins_its_space_and_takes_part_unless_opted_out() {
     std::fs::create_dir_all(home.runs().join("run_default")).unwrap();
     let mut default_launch = launch(&home, default, Origin::Standalone, "run_default");
     default_launch.transcript_path = home.global().join("transcripts/run_default.jsonl");
-    let run = assembler
-        .assemble(default_launch)
-        .await
-        .unwrap();
-    assert_eq!(tools(&run), (true, true, true), "no `tools:` takes part too");
+    let run = assembler.assemble(default_launch).await.unwrap();
+    assert_eq!(
+        tools(&run),
+        (true, true, true),
+        "no `tools:` takes part too"
+    );
     for tool in rupu_tools::WORKFLOW_MESSAGING {
         assert_eq!(
             run.opts.grant.entry(tool).unwrap().reasons_string(),
@@ -814,7 +818,10 @@ async fn every_run_joins_its_space_and_takes_part_unless_opted_out() {
             "{tool}"
         );
     }
-    assert!(!run.opts.grant.offers("board.directive"), "never the authority tools");
+    assert!(
+        !run.opts.grant.offers("board.directive"),
+        "never the authority tools"
+    );
     joined(&run, "run_default");
 
     let quiet = agent(
@@ -825,8 +832,15 @@ async fn every_run_joins_its_space_and_takes_part_unless_opted_out() {
         .assemble(launch(&home, quiet, Origin::Standalone, "run_quiet"))
         .await
         .unwrap();
-    assert_eq!(tools(&run), (true, false, false), "`messaging: false` is receive-only");
-    assert!(run.opts.grant.unavailable.is_empty(), "nothing named, no notice");
+    assert_eq!(
+        tools(&run),
+        (true, false, false),
+        "`messaging: false` is receive-only"
+    );
+    assert!(
+        run.opts.grant.unavailable.is_empty(),
+        "nothing named, no notice"
+    );
     assert!(run.opts.identity().launch.messaging_off);
     joined(&run, "run_quiet");
 }
@@ -861,7 +875,10 @@ async fn agent_messaging_off_wins_under_every_origin() {
         assert!(offered.is_empty(), "{name}: {offered:?}");
         assert!(run.opts.identity().launch.messaging_off, "{name}");
         if matches!(origin, Origin::FlowLead { .. }) {
-            assert!(run.opts.grant.offers("goal.status"), "the lead keeps its status tools");
+            assert!(
+                run.opts.grant.offers("goal.status"),
+                "the lead keeps its status tools"
+            );
         }
     }
 }
@@ -910,7 +927,10 @@ async fn workflow_messaging_off_reaches_the_steps_children() {
     );
     assert!(step.opts.identity().launch.messaging_off);
 
-    let star = agent(&home, "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']");
+    let star = agent(
+        &home,
+        "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']",
+    );
     let mut c = launch(
         &home,
         star.clone(),
@@ -924,11 +944,24 @@ async fn workflow_messaging_off_reaches_the_steps_children() {
         },
         "run_step_off_child",
     );
-    let parent_bus = step.opts.tool_context.services.message_space.clone().unwrap();
+    let parent_bus = step
+        .opts
+        .tool_context
+        .services
+        .message_space
+        .clone()
+        .unwrap();
     c.services.message_bus = Some(Arc::new(parent_bus.sibling("assess>otter#1")));
     let child = assembler.assemble(c).await.unwrap();
-    assert_eq!(messaging_of(&child), (true, false, false), "the cap reaches a sub-agent");
-    assert!(child.opts.identity().launch.messaging_off, "and its children's cap");
+    assert_eq!(
+        messaging_of(&child),
+        (true, false, false),
+        "the cap reaches a sub-agent"
+    );
+    assert!(
+        child.opts.identity().launch.messaging_off,
+        "and its children's cap"
+    );
 
     let on = assembler
         .assemble(launch(
@@ -949,7 +982,10 @@ async fn workflow_messaging_off_reaches_the_steps_children() {
     let some = assembler
         .assemble(launch(
             &home,
-            agent(&home, "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: [read_file]"),
+            agent(
+                &home,
+                "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: [read_file]",
+            ),
             step_origin(MessagingSwitch::Tools(vec!["board.post", "msg.send"])),
             "run_step_some",
         ))
@@ -960,7 +996,10 @@ async fn workflow_messaging_off_reaches_the_steps_children() {
         some.opts.grant.entry("msg.send").unwrap().reasons_string(),
         "ambient:workflow_messaging"
     );
-    assert!(!some.opts.grant.offers("board.claim"), "only the tools named");
+    assert!(
+        !some.opts.grant.offers("board.claim"),
+        "only the tools named"
+    );
 }
 
 /// Spec F1d D6: a process child launched by an opted-out run reads
@@ -970,7 +1009,10 @@ async fn workflow_messaging_off_reaches_the_steps_children() {
 async fn a_process_child_of_an_opted_out_run_has_messaging_off() {
     let home = Home::new();
     let assembler = home.assembler(config());
-    let spec = agent(&home, "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: [msg.send]");
+    let spec = agent(
+        &home,
+        "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: [msg.send]",
+    );
     let link = |no_messaging| rupu_runtime::argv::LaunchLink {
         depth: 1,
         ceiling: PermissionMode::Bypass,
@@ -989,7 +1031,12 @@ async fn a_process_child_of_an_opted_out_run_has_messaging_off() {
     let off = assembler.assemble(l).await.unwrap();
     assert_eq!(messaging_of(&off), (true, false, false));
     assert_eq!(
-        off.opts.grant.unavailable.iter().map(|u| u.tool.as_str()).collect::<Vec<_>>(),
+        off.opts
+            .grant
+            .unavailable
+            .iter()
+            .map(|u| u.tool.as_str())
+            .collect::<Vec<_>>(),
         vec!["msg.send"]
     );
     assert!(off.opts.identity().launch.messaging_off);
@@ -1015,17 +1062,28 @@ async fn a_no_messaging_launch_has_messaging_off_and_caps_its_children() {
     );
     let mut l = launch(&home, spec.clone(), Origin::Standalone, "run_placed_off");
     l.overrides.messaging = MessagingSwitch::Off;
-    assert_eq!(MessagingGrant::resolve(&l, None), MessagingGrant::Off(OffReason::Launch));
+    assert_eq!(
+        MessagingGrant::resolve(&l, None),
+        MessagingGrant::Off(OffReason::Launch)
+    );
     let _m = MockScript::set(DONE);
     let run = assembler.assemble(l).await.unwrap();
     assert_eq!(messaging_of(&run), (true, false, false));
     assert_eq!(
-        run.opts.grant.unavailable.iter().map(|u| u.tool.as_str()).collect::<Vec<_>>(),
+        run.opts
+            .grant
+            .unavailable
+            .iter()
+            .map(|u| u.tool.as_str())
+            .collect::<Vec<_>>(),
         vec!["msg.send"]
     );
     assert!(run.opts.identity().launch.messaging_off);
 
-    let star = agent(&home, "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']");
+    let star = agent(
+        &home,
+        "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']",
+    );
     let mut c = launch(
         &home,
         star,
@@ -1039,9 +1097,18 @@ async fn a_no_messaging_launch_has_messaging_off_and_caps_its_children() {
         },
         "run_placed_off_child",
     );
-    let parent_bus = run.opts.tool_context.services.message_space.clone().unwrap();
+    let parent_bus = run
+        .opts
+        .tool_context
+        .services
+        .message_space
+        .clone()
+        .unwrap();
     c.services.message_bus = Some(Arc::new(parent_bus.sibling("heron>otter#1")));
-    assert_eq!(MessagingGrant::resolve(&c, None), MessagingGrant::Off(OffReason::Parent));
+    assert_eq!(
+        MessagingGrant::resolve(&c, None),
+        MessagingGrant::Off(OffReason::Parent)
+    );
     let child = assembler.assemble(c).await.unwrap();
     assert_eq!(messaging_of(&child), (true, false, false));
     assert!(child.opts.identity().launch.messaging_off);
@@ -1131,7 +1198,10 @@ async fn agentiflow_messaging_off_reaches_lead_and_units() {
     let home = Home::new();
     let assembler = home.assembler(config());
     let flow_dir = home.global().join("agentiflows").join("af_1");
-    let star = agent(&home, "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']");
+    let star = agent(
+        &home,
+        "provider: anthropic\nmodel: claude-sonnet-4-6\ntools: ['*']",
+    );
     let mut l = launch(
         &home,
         star.clone(),

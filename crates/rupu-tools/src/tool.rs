@@ -438,7 +438,10 @@ impl std::fmt::Debug for ToolServices {
             .field("prompter", &self.prompter.as_ref().map(|_| "<prompter>"))
             .field("message_bus", &self.message_bus)
             .field("message_space", &self.message_space)
-            .field("work_queue", &self.work_queue.as_ref().map(|_| "<work queue>"))
+            .field(
+                "work_queue",
+                &self.work_queue.as_ref().map(|_| "<work queue>"),
+            )
             .field(
                 "run_status",
                 &self.run_status.as_ref().map(|_| "<run status>"),

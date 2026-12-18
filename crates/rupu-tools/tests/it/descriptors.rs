@@ -280,8 +280,12 @@ impl rupu_tools::ports::SessionReadPort for DescriptorSessionReads {
     fn permits(&self, name: &str) -> bool {
         matches!(
             name,
-            "session.context" | "session.workflows" | "run.inspect" | "run.netflows"
-                | "project.notes.list" | "project.notes.read"
+            "session.context"
+                | "session.workflows"
+                | "run.inspect"
+                | "run.netflows"
+                | "project.notes.list"
+                | "project.notes.read"
         )
     }
     fn read(

@@ -99,7 +99,10 @@ fn build_run_graph_json(
     let dag = if source_missing && !run.workflow_name.starts_with("agent:") {
         // Missing declaration is not an invented agent node or today's workflow.
         // Actual result/identity/ledger evidence below remains inspectable.
-        StepDag { steps: vec![], edges: vec![] }
+        StepDag {
+            steps: vec![],
+            edges: vec![],
+        }
     } else if run.workflow_name.starts_with("agent:") || yaml.trim().is_empty() {
         agent_run_dag(&run.workflow_name)
     } else {

@@ -361,7 +361,10 @@ fn ps_field(pid: u32, field: &str) -> Option<String> {
 fn is_zombie(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
-        .and_then(|stat| stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next()))
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next())
+        })
         .is_some_and(|state| state == 'Z' || state == 'X')
 }
 
@@ -643,7 +646,6 @@ async fn detach_with_bad_wall_clock_fails_loudly() {
         "a failed start left a run directory behind"
     );
 }
-
 
 /// A project assigned to a customer runs its agentiflow under that customer:
 /// the launch resolves the customer layer like `rupu run` and every lead

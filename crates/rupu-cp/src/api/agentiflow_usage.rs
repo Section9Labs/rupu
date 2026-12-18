@@ -21,7 +21,10 @@ use std::path::Path;
 /// The lead round a lead transcript belongs to: `transcript.r<N>.jsonl`.
 fn lead_round(transcript: &Path) -> Option<u32> {
     let name = transcript.file_name()?.to_str()?;
-    name.strip_prefix("transcript.r")?.strip_suffix(".jsonl")?.parse().ok()
+    name.strip_prefix("transcript.r")?
+        .strip_suffix(".jsonl")?
+        .parse()
+        .ok()
 }
 
 /// The flow's ledger rows in file order; malformed lines are skipped.
@@ -56,7 +59,11 @@ pub fn timeline(flow_dir: &Path, rounds: &HashMap<String, u32>) -> Vec<TurnPoint
             let round = lead_round(&r.transcript)
                 .filter(|_| r.parent_agent_run_id.is_none())
                 .or_else(|| rounds.get(&r.agent_run_id).copied())
-                .or_else(|| r.parent_agent_run_id.as_ref().and_then(|p| rounds.get(p).copied()));
+                .or_else(|| {
+                    r.parent_agent_run_id
+                        .as_ref()
+                        .and_then(|p| rounds.get(p).copied())
+                });
             (r, turn, round)
         })
         .collect();
@@ -92,7 +99,14 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn row(at: &str, kind: &str, run: &str, parent: Option<&str>, transcript: &str, input: u64) -> String {
+    fn row(
+        at: &str,
+        kind: &str,
+        run: &str,
+        parent: Option<&str>,
+        transcript: &str,
+        input: u64,
+    ) -> String {
         let mut v = serde_json::json!({
             "v": 1, "id": format!("id-{at}"), "at": at, "kind": kind,
             "agent_run_id": run, "transcript": transcript, "agent": "a",
@@ -124,11 +138,39 @@ mod tests {
         let deep = "/h/transcripts/run_deep.jsonl";
         let dir = flow(&[
             row("2026-10-15T18:00:00Z", "turn", "af_x", None, lead0, 100),
-            row("2026-10-15T18:03:00Z", "turn", "run_u", Some("af_x"), unit, 300),
-            row("2026-10-15T18:01:00Z", "turn", "run_u", Some("af_x"), unit, 200),
-            row("2026-10-15T18:04:00Z", "compaction", "run_u", Some("af_x"), unit, 50),
+            row(
+                "2026-10-15T18:03:00Z",
+                "turn",
+                "run_u",
+                Some("af_x"),
+                unit,
+                300,
+            ),
+            row(
+                "2026-10-15T18:01:00Z",
+                "turn",
+                "run_u",
+                Some("af_x"),
+                unit,
+                200,
+            ),
+            row(
+                "2026-10-15T18:04:00Z",
+                "compaction",
+                "run_u",
+                Some("af_x"),
+                unit,
+                50,
+            ),
             row("2026-10-15T19:00:00Z", "turn", "af_x", None, lead1, 400),
-            row("2026-10-15T19:01:00Z", "turn", "run_deep", Some("run_u"), deep, 500),
+            row(
+                "2026-10-15T19:01:00Z",
+                "turn",
+                "run_deep",
+                Some("run_u"),
+                deep,
+                500,
+            ),
         ]);
         let rounds = HashMap::from([("run_u".to_string(), 0)]);
         let pts = timeline(dir.path(), &rounds);
@@ -159,12 +201,36 @@ mod tests {
     #[test]
     fn a_call_no_round_names_takes_the_lead_round_running_then() {
         let dir = flow(&[
-            row("2026-10-15T18:00:00Z", "turn", "af_x", None, "/l/transcript.r0.jsonl", 1),
-            row("2026-10-15T18:30:00Z", "turn", "af_x", None, "/l/transcript.r1.jsonl", 2),
-            row("2026-10-15T18:31:00Z", "turn", "run_old", Some("af_x"), "/t/run_old.jsonl", 3),
+            row(
+                "2026-10-15T18:00:00Z",
+                "turn",
+                "af_x",
+                None,
+                "/l/transcript.r0.jsonl",
+                1,
+            ),
+            row(
+                "2026-10-15T18:30:00Z",
+                "turn",
+                "af_x",
+                None,
+                "/l/transcript.r1.jsonl",
+                2,
+            ),
+            row(
+                "2026-10-15T18:31:00Z",
+                "turn",
+                "run_old",
+                Some("af_x"),
+                "/t/run_old.jsonl",
+                3,
+            ),
         ]);
         let pts = timeline(dir.path(), &HashMap::new());
-        assert_eq!(pts.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(), ["round 0", "round 1", "round 1"]);
+        assert_eq!(
+            pts.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(),
+            ["round 0", "round 1", "round 1"]
+        );
     }
 
     #[test]

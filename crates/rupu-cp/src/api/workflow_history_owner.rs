@@ -3,7 +3,11 @@
 use crate::state::AppState;
 use rupu_orchestrator::RunRecord;
 use rupu_runtime::{RunEnvelope, WorkerKind, WorkerRecord};
-use std::{collections::HashMap, io::Read, path::{Path, PathBuf}};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 pub(super) const FEATURE: &str = "workflow.session_history.local_worker.v1";
 const MAX_PROOF_BYTES: usize = 32 * 1024 * 1024;
@@ -55,9 +59,14 @@ impl Classifier {
     // Configured owner roots may contain an OS/home alias. Resolve only these
     // trusted roots once per observation, never a worker/run proof descendant.
     fn root(&mut self, configured: &Path) -> Option<PathBuf> {
-        self.roots.entry(configured.to_path_buf()).or_insert_with(|| {
-            std::fs::canonicalize(configured).ok().filter(|p| p.is_dir())
-        }).clone()
+        self.roots
+            .entry(configured.to_path_buf())
+            .or_insert_with(|| {
+                std::fs::canonicalize(configured)
+                    .ok()
+                    .filter(|p| p.is_dir())
+            })
+            .clone()
     }
     fn read(&mut self, path: &Path, cap: usize) -> Option<Vec<u8>> {
         let cap = cap.min(MAX_PROOF_BYTES.saturating_sub(self.bytes));
@@ -113,12 +122,12 @@ impl Classifier {
         if self.workers.len() >= MAX_WORKERS {
             return Ownership::Unavailable;
         }
-        let Some(global) = self.root(&s.global_dir) else { return Ownership::Unavailable; };
+        let Some(global) = self.root(&s.global_dir) else {
+            return Ownership::Unavailable;
+        };
         let value = self
             .read(
-                &global
-                    .join("autoflows/workers")
-                    .join(format!("{id}.toml")),
+                &global.join("autoflows/workers").join(format!("{id}.toml")),
                 64 * 1024,
             )
             .and_then(|data| {
@@ -153,7 +162,10 @@ impl Classifier {
                 s.run_store.root.clone()
             };
             let proof = if super::runs::validate_id(&run.id).is_ok() {
-                self.root(&root).and_then(|root| self.read(&root.join(&run.id).join("run_envelope.json"), 256 * 1024))
+                self.root(&root)
+                    .and_then(|root| {
+                        self.read(&root.join(&run.id).join("run_envelope.json"), 256 * 1024)
+                    })
                     .and_then(|data| serde_json::from_slice::<RunEnvelope>(&data).ok())
             } else {
                 None

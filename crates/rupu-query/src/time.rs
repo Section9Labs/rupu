@@ -248,7 +248,13 @@ mod lockstep {
             let ts = parse_timestamp(&c.ts);
             let since = ts.is_some_and(|t| bound.admits_since(t, now));
             let until = ts.is_some_and(|t| bound.admits_until(t, now));
-            assert_eq!((since, until), (c.since, c.until), "{:?} vs {:?}", c.v, c.ts);
+            assert_eq!(
+                (since, until),
+                (c.since, c.until),
+                "{:?} vs {:?}",
+                c.v,
+                c.ts
+            );
         }
     }
 }

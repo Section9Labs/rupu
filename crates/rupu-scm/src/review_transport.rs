@@ -397,8 +397,7 @@ fn validate_path(platform: Platform, path: &str) -> Result<(), ScmError> {
             "include_retried"
                 if platform == Platform::Gitlab
                     && parts.get(4) == Some(&"jobs")
-                    && v == "false" =>
-            {}
+                    && v == "false" => {}
             _ => return Err(bad("Unsupported review query parameter")),
         }
     }

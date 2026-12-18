@@ -32,7 +32,9 @@ impl RootProof {
         self.validate()?;
         // Agentiflow anchors include only the first lead record. Its specialized
         // validator already checks those exact bytes; the search pins full file stamps.
-        if self.kind == "agentiflow" { return Ok(()); }
+        if self.kind == "agentiflow" {
+            return Ok(());
+        }
         for anchor in &self.anchors {
             let mut file = crate::api::fs_open::open_anchored_regular_file(&anchor.path)
                 .map_err(|_| stale("root ownership changed"))?;

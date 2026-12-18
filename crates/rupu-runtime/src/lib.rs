@@ -13,8 +13,8 @@ pub mod file_cache;
 pub mod findings_opts;
 pub mod hop_builder;
 pub mod managed_execution;
-pub mod managed_subprocess;
 pub mod managed_operation;
+pub mod managed_subprocess;
 pub mod managed_work;
 pub mod model_limits;
 pub mod net_capture;
@@ -24,10 +24,10 @@ pub mod retention;
 pub mod retention_lease;
 mod run_envelope;
 pub mod services;
-pub mod session_mcp;
-pub mod session_reads;
 #[cfg(unix)]
 pub mod session_approvals;
+pub mod session_mcp;
+pub mod session_reads;
 pub mod session_settings;
 pub mod sessions;
 pub mod spawn;
@@ -59,13 +59,13 @@ pub use wake::{
 pub use worker::{WorkerCapabilities, WorkerKind, WorkerRecord};
 
 pub mod session_cancel;
-pub mod session_pending_cancel;
-pub mod session_persistence;
-pub mod session_worker_lease;
 pub mod session_commands;
 pub mod session_orchestration;
+pub mod session_pending_cancel;
+pub mod session_persistence;
 pub mod session_readiness;
 pub mod session_skill_preset;
+pub mod session_worker_lease;
 
 /// Strict approval policy retained by session-linked workflows.
 pub mod strict_approval;

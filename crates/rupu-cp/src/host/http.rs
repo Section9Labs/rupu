@@ -709,7 +709,9 @@ impl HostConnector for HttpHostConnector {
         req: SendMessageRequest,
     ) -> Result<String, HostConnectorError> {
         if req.project_notes.is_some() {
-            return Err(HostConnectorError::Unsupported("Project-note inputs require a direct local session connection".into()));
+            return Err(HostConnectorError::Unsupported(
+                "Project-note inputs require a direct local session connection".into(),
+            ));
         }
         let mut body = serde_json::json!({ "prompt": req.prompt });
         if !req.skills.is_empty() {

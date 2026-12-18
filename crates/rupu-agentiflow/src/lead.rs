@@ -1557,7 +1557,10 @@ mod tests {
         assert_eq!(next.transcript_path, dir.path().join("lead.r1.jsonl"));
         assert_eq!(next.prompt.turn_index_offset, 3);
         assert!(first.services.work_queue_owner.is_none());
-        assert!(next.services.work_queue_owner.is_none(), "a round establishes its own execution authority");
+        assert!(
+            next.services.work_queue_owner.is_none(),
+            "a round establishes its own execution authority"
+        );
     }
 
     /// R1: the lead resolves its model limits (here its frontmatter pins)

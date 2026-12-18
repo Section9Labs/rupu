@@ -44,7 +44,10 @@ impl FlowPatch {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FoldEvent {
     Flow(Box<FlowRecord>),
-    Patch { index: usize, patch: FlowPatch },
+    Patch {
+        index: usize,
+        patch: FlowPatch,
+    },
     Dropped(u64),
     /// Dropped records since recovered: subtract from the dropped count.
     Recovered(u64),

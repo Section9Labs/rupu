@@ -168,8 +168,13 @@ pub fn validate_request(req: &ForgeRequest) -> Result<(), ForgeError> {
         return Err(ForgeError::invalid());
     }
     if req.action != ForgeAction::WorkflowDispatch
-        && (input.workflow.is_some() || input.ref_name.is_some() || input.ref_kind.is_some() || !input.workflow_inputs.is_empty())
-    { return Err(ForgeError::invalid()); }
+        && (input.workflow.is_some()
+            || input.ref_name.is_some()
+            || input.ref_kind.is_some()
+            || !input.workflow_inputs.is_empty())
+    {
+        return Err(ForgeError::invalid());
+    }
     let allowed: &[&str] = match req.action {
         ForgeAction::WorkflowDispatch => &["provider_project_id", "workflow_id", "ref_sha"],
         ForgeAction::ReviewComment => &[
@@ -363,7 +368,18 @@ impl ForgeSession {
                 .ok_or_else(ForgeError::changed)?;
             unchanged(actual, value)?;
         }
-        Ok(PreparedWrite{request:req.clone(),authority:json!({"host_id":"local","provider":self.provider,"account":req.target.account,"api_origin":self.origin,"project_ref":req.target.project_ref,"provider_project_id":plan.observed["provider_project_id"],"provider_object_id":plan.observed.get("object_id")}),observed:plan.observed.clone(),preconditions:json!({"snapshot":hash(&plan.observed)?,"atomic":false,"provider_cas":false}),limitations:if req.action == ForgeAction::WorkflowDispatch { vec!["The branch or tag and workflow can change after the final check; dispatch uses the ref name, not a commit compare-and-swap.".into(),"An annotated tag records its tag-object SHA; it is not a peeled commit SHA.".into(),"Only provider acknowledgement is returned. No workflow run ID, completion or successful execution is established.".into(),"A timeout or uncertain acknowledgement is not safe to retry automatically.".into()] } else { vec!["The forge can change after the final check; this action has no provider compare-and-swap guarantee.".into(),"A timeout or uncertain acknowledgement is not safe to retry automatically.".into()] },generation:self.generation.clone()})
+        Ok(PreparedWrite {
+            request: req.clone(),
+            authority: json!({"host_id":"local","provider":self.provider,"account":req.target.account,"api_origin":self.origin,"project_ref":req.target.project_ref,"provider_project_id":plan.observed["provider_project_id"],"provider_object_id":plan.observed.get("object_id")}),
+            observed: plan.observed.clone(),
+            preconditions: json!({"snapshot":hash(&plan.observed)?,"atomic":false,"provider_cas":false}),
+            limitations: if req.action == ForgeAction::WorkflowDispatch {
+                vec!["The branch or tag and workflow can change after the final check; dispatch uses the ref name, not a commit compare-and-swap.".into(),"An annotated tag records its tag-object SHA; it is not a peeled commit SHA.".into(),"Only provider acknowledgement is returned. No workflow run ID, completion or successful execution is established.".into(),"A timeout or uncertain acknowledgement is not safe to retry automatically.".into()]
+            } else {
+                vec!["The forge can change after the final check; this action has no provider compare-and-swap guarantee.".into(),"A timeout or uncertain acknowledgement is not safe to retry automatically.".into()]
+            },
+            generation: self.generation.clone(),
+        })
     }
     async fn plan(&self, req: &ForgeRequest) -> Result<Plan, ForgeError> {
         match self.provider {
@@ -1034,7 +1050,9 @@ mod tests {
         req.input.state = Some("closed".into());
         req.input.choice_id = Some("5".into());
         let original = json!({"id":"5","name":"Close","to":{"id":"9","name":"Done","statusCategory":{"key":"done"}}});
-        let before = jira_transition(&req, std::slice::from_ref(&original)).unwrap().1;
+        let before = jira_transition(&req, std::slice::from_ref(&original))
+            .unwrap()
+            .1;
         let mut changed = original.clone();
         changed["to"]["id"] = json!("10");
         assert_ne!(before, jira_transition(&req, &[changed]).unwrap().1);

@@ -22,7 +22,8 @@ use tokio::sync::Semaphore;
 
 const MAX_CHANGES: usize = 200;
 const MAX_DIFF: usize = 256 * 1024;
-pub(super) static REVIEW_READERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
+pub(super) static REVIEW_READERS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(2)));
 static READERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
 
 #[derive(Default, Deserialize, schemars::JsonSchema)]
