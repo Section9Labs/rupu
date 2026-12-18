@@ -154,6 +154,40 @@ pub fn model_supports_reasoning(model: &str) -> bool {
     chars.next() == Some('o') && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
 
+/// Whether `model` takes the Responses API's `prompt_cache_options`, which
+/// the API reference documents as "Supported for `gpt-5.6` and later
+/// models" (<https://developers.openai.com/api/reference/resources/responses/methods/create>).
+/// Fail-closed: only a `gpt-<major>[.<minor>]…` name at 5.6 or above counts;
+/// any other name (o-series, `gpt-daybreak-*`, an unparseable one) does not.
+pub fn model_supports_prompt_cache_options(model: &str) -> bool {
+    let Some(rest) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let digits = |s: &str| -> Option<(u32, usize)> {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        Some((s.get(..n)?.parse().ok()?, n))
+    };
+    let Some((major, n)) = digits(rest) else {
+        return false;
+    };
+    let minor = match rest[n..].strip_prefix('.') {
+        Some(after) => match digits(after) {
+            Some((minor, _)) => minor,
+            None => return false,
+        },
+        None => 0,
+    };
+    (major, minor) >= (5, 6)
+}
+
+/// Whether `api_url` is the platform Responses endpoint (`POST
+/// /v1/responses`), the route the API reference documents — not the
+/// ChatGPT-OAuth Codex backend (`/backend-api/codex/responses`), whose
+/// parameters OpenAI does not document.
+fn is_platform_responses_url(api_url: &str) -> bool {
+    api_url.ends_with("/v1/responses") && !api_url.contains("/backend-api/codex/")
+}
+
 fn sanitize_openai_tool_name(name: &str) -> String {
     name.replace('.', TOOL_NAME_DOT_ESCAPE)
 }
@@ -202,6 +236,9 @@ pub struct OpenAiCodexClient {
     /// cross-process lock, persisted — instead of this client's own token
     /// request, whose rotation would otherwise live only in memory.
     oauth_refresher: Option<Arc<dyn crate::credential_writes::OAuthRefresher>>,
+    /// The API refused `prompt_cache_options` with a 400 naming it: never
+    /// send it again from this client ([`ProviderError::CacheOptionsUnavailable`]).
+    cache_options_disabled: bool,
 }
 
 /// The `OpenAI-Organization` header value for a request to `api_url`, if any.
@@ -268,6 +305,7 @@ impl OpenAiCodexClient {
                     token_url: OPENAI_TOKEN_URL.to_string(),
                     pending_refresh: None,
                     oauth_refresher: None,
+                    cache_options_disabled: false,
                 })
             }
             AuthCredentials::ApiKey { key } => Ok(Self {
@@ -286,6 +324,7 @@ impl OpenAiCodexClient {
                 token_url: OPENAI_TOKEN_URL.to_string(),
                 pending_refresh: None,
                 oauth_refresher: None,
+                cache_options_disabled: false,
             }),
         }
     }
@@ -338,12 +377,7 @@ impl OpenAiCodexClient {
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            return Err(crate::error::api_error_from_response(
-                "openai-codex",
-                status,
-                &headers,
-                &text,
-            ));
+            return Err(self.non_success_error(request, status, &headers, text));
         }
 
         let mut parser = SseParser::new();
@@ -360,6 +394,46 @@ impl OpenAiCodexClient {
         }
 
         acc.into_response()
+    }
+
+    /// Whether a request goes out with `prompt_cache_options: {"mode":
+    /// "explicit"}`: a call that asks for no prompt cache
+    /// (`disable_prompt_cache`, the compaction summariser's), on the platform
+    /// route, for a model documented to take it, unless the API refused it
+    /// earlier.
+    fn sends_explicit_cache_mode(&self, request: &LlmRequest) -> bool {
+        request.disable_prompt_cache
+            && !self.cache_options_disabled
+            && is_platform_responses_url(&self.api_url)
+            && model_supports_prompt_cache_options(&request.model)
+    }
+
+    /// The error for a non-success response. A 400 naming
+    /// `prompt_cache_options` on a request that carried it means this
+    /// account, model or gateway refuses it: stop sending it for the rest of
+    /// this client's life and report
+    /// [`ProviderError::CacheOptionsUnavailable`] for the summariser to
+    /// retry on. Anything else is the plain API error.
+    fn non_success_error(
+        &mut self,
+        request: &LlmRequest,
+        status: u16,
+        headers: &reqwest::header::HeaderMap,
+        body: String,
+    ) -> ProviderError {
+        if status == 400
+            && self.sends_explicit_cache_mode(request)
+            && body.contains("prompt_cache_options")
+        {
+            warn!(
+                model = request.model.as_str(),
+                "400 naming `prompt_cache_options`; no longer sending it"
+            );
+            self.cache_options_disabled = true;
+            ProviderError::CacheOptionsUnavailable { message: body }
+        } else {
+            crate::error::api_error_from_response("openai-codex", status, headers, &body)
+        }
     }
 
     fn build_headers(&self) -> Result<reqwest::header::HeaderMap, ProviderError> {
@@ -626,15 +700,23 @@ impl OpenAiCodexClient {
             body["access_programs"] = serde_json::json!({ "cyber": program.as_wire() });
         }
 
-        // `request.disable_prompt_cache` (set on the compaction summariser
-        // call) is deliberately not honoured here. OpenAI documents no switch
-        // that turns prompt caching off; `prompt_cache_options: {"mode":
-        // "explicit"}` with no breakpoints should write no cache on the
-        // platform API (API-key route, `api_url` not under
-        // `/backend-api/codex/`), but it has not been confirmed against the
-        // live API, and the ChatGPT-OAuth Codex backend may reject fields it
-        // does not know. Until it is confirmed on the API-key route, the
-        // summariser call may pay OpenAI's cache-write rate.
+        // `request.disable_prompt_cache` (the compaction summariser's call:
+        // a one-off prefix nothing will read back). On gpt-5.6 and later a
+        // cache write bills at 1.25x input, and the default `implicit` mode
+        // places a breakpoint at the end of the latest message, so the call
+        // would pay for a write. The Responses API reference documents
+        // `prompt_cache_options.mode` `"explicit"`: "OpenAI does not create
+        // an implicit breakpoint and writes up to the latest four explicit
+        // breakpoints. If there are no explicit breakpoints, the request does
+        // not use prompt caching." — and this body places none
+        // (<https://developers.openai.com/api/reference/resources/responses/methods/create>,
+        // <https://developers.openai.com/api/docs/guides/prompt-caching>).
+        // Sent only where documented: the platform route (`POST
+        // /v1/responses`) and a gpt-5.6+ model. The ChatGPT-OAuth Codex
+        // backend gets nothing: OpenAI documents no parameters for it.
+        if self.sends_explicit_cache_mode(request) {
+            body["prompt_cache_options"] = serde_json::json!({ "mode": "explicit" });
+        }
 
         body
     }
@@ -1906,6 +1988,168 @@ mod tool_name_sanitize_tests {
         let tools = body["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "scm__dot__repos__dot__list_owned");
+    }
+
+    /// A request like the compaction summariser's: `disable_prompt_cache`
+    /// set, no tools.
+    fn summary_like_request(model: &str, disable_prompt_cache: bool) -> LlmRequest {
+        LlmRequest {
+            model: model.into(),
+            system: Some("summarise".into()),
+            messages: vec![Message::user("the history")],
+            max_tokens: Some(10),
+            disable_prompt_cache,
+            ..Default::default()
+        }
+    }
+
+    fn api_key_client() -> OpenAiCodexClient {
+        let creds = AuthCredentials::ApiKey {
+            key: "sk-test".into(),
+        };
+        OpenAiCodexClient::new(creds, None, Arc::new(rupu_netflow::NullSink)).expect("new")
+    }
+
+    #[test]
+    fn model_supports_prompt_cache_options_is_gpt_5_6_and_later_only() {
+        for yes in [
+            "gpt-5.6-sol",
+            "gpt-5.6-cyber",
+            "gpt-5.10",
+            "gpt-6",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.3-astra",
+            "gpt-7",
+        ] {
+            assert!(model_supports_prompt_cache_options(yes), "{yes}");
+        }
+        for no in [
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-5.4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-4.1",
+            "gpt-daybreak-blue-latest",
+            "o3",
+            "gpt-",
+            "gpt-6.x",
+            "",
+        ] {
+            assert!(!model_supports_prompt_cache_options(no), "{no}");
+        }
+    }
+
+    /// A summary call (`disable_prompt_cache`) on the platform route with a
+    /// gpt-5.6+ model asks for explicit-mode caching with no breakpoint, the
+    /// documented way to write no prompt cache.
+    #[test]
+    fn summary_call_sends_explicit_cache_mode_on_the_platform_route() {
+        let client = api_key_client();
+        assert_eq!(client.api_url, DEFAULT_API_URL);
+        let body = client.build_request_body(&summary_like_request("gpt-5.6-sol", true), true);
+        assert_eq!(
+            body["prompt_cache_options"],
+            serde_json::json!({ "mode": "explicit" })
+        );
+        // No breakpoint anywhere in the body.
+        assert!(!body.to_string().contains("prompt_cache_breakpoint"));
+    }
+
+    /// Normal turns, older models and the ChatGPT-OAuth Codex backend never
+    /// carry it.
+    #[test]
+    fn explicit_cache_mode_is_sent_only_on_summary_calls_where_documented() {
+        let client = api_key_client();
+        let turn = client.build_request_body(&summary_like_request("gpt-5.6-sol", false), true);
+        assert!(turn.get("prompt_cache_options").is_none(), "{turn}");
+        let older = client.build_request_body(&summary_like_request("gpt-5.5", true), true);
+        assert!(older.get("prompt_cache_options").is_none(), "{older}");
+
+        let mut codex = api_key_client();
+        codex.api_url = CODEX_BACKEND_URL.into();
+        let backend = codex.build_request_body(&summary_like_request("gpt-5.6-sol", true), true);
+        assert!(backend.get("prompt_cache_options").is_none(), "{backend}");
+    }
+
+    fn body_lacks_cache_options(req: &httpmock::prelude::HttpMockRequest) -> bool {
+        !req.body
+            .as_deref()
+            .is_some_and(|b| String::from_utf8_lossy(b).contains("prompt_cache_options"))
+    }
+
+    /// A 400 naming `prompt_cache_options` turns it off for the client's life
+    /// and comes back as `CacheOptionsUnavailable`; the retry goes out without
+    /// it and succeeds.
+    #[tokio::test]
+    async fn a_400_naming_prompt_cache_options_disables_it_for_the_client() {
+        use httpmock::prelude::*;
+        let server = MockServer::start();
+        let refused = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/responses")
+                .body_contains("prompt_cache_options");
+            then.status(400).body(
+                r#"{"error":{"message":"Unknown parameter: 'prompt_cache_options'.","type":"invalid_request_error","param":"prompt_cache_options","code":"unknown_parameter"}}"#,
+            );
+        });
+        let without = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/responses")
+                .matches(body_lacks_cache_options);
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_s\",",
+                    "\"model\":\"gpt-5.6-sol\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_s\",",
+                    "\"model\":\"gpt-5.6-sol\",\"status\":\"completed\",\"output\":[{\"type\":",
+                    "\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",",
+                    "\"text\":\"summary\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":1,",
+                    "\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0}}}}\n\n",
+                ));
+        });
+        let mut client = api_key_client();
+        client.api_url = format!("{}/v1/responses", server.url(""));
+        let request = summary_like_request("gpt-5.6-sol", true);
+
+        let first = client.send(&request).await.unwrap_err();
+        assert!(
+            matches!(&first, ProviderError::CacheOptionsUnavailable { message } if message.contains("prompt_cache_options")),
+            "{first:?}"
+        );
+        let second = client.send(&request).await.expect("the retry succeeds");
+        assert_eq!(second.usage.cache_write_tokens, 0);
+        refused.assert_hits(1);
+        without.assert_hits(1);
+    }
+
+    /// A 400 that doesn't name the option is the plain API error, and the
+    /// option keeps being sent.
+    #[tokio::test]
+    async fn an_unrelated_400_keeps_explicit_cache_mode() {
+        use httpmock::prelude::*;
+        let server = MockServer::start();
+        let refused = server.mock(|when, then| {
+            when.method(POST).path("/v1/responses");
+            then.status(400).body(
+                r#"{"error":{"message":"Invalid 'input': too long.","type":"invalid_request_error"}}"#,
+            );
+        });
+        let mut client = api_key_client();
+        client.api_url = format!("{}/v1/responses", server.url(""));
+        let request = summary_like_request("gpt-5.6-sol", true);
+        let err = client.send(&request).await.unwrap_err();
+        assert!(
+            !matches!(err, ProviderError::CacheOptionsUnavailable { .. }),
+            "{err:?}"
+        );
+        assert!(client
+            .build_request_body(&request, true)
+            .get("prompt_cache_options")
+            .is_some());
+        refused.assert_hits(1);
     }
 
     #[test]

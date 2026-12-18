@@ -1240,16 +1240,7 @@ fn parse_generate_content_response(
     }
 
     let usage = if let Some(meta) = json.get("usageMetadata") {
-        Usage {
-            input_tokens: meta["promptTokenCount"].as_u64().unwrap_or(0) as u32,
-            output_tokens: meta["candidatesTokenCount"].as_u64().unwrap_or(0) as u32,
-            // Reported outside candidatesTokenCount by Google (I-48) — a
-            // model that thinks (e.g. gemini-2.5-pro, which thinks by
-            // default) would otherwise silently drop these tokens from both
-            // the transcript and the bill.
-            reasoning_tokens: meta["thoughtsTokenCount"].as_u64().unwrap_or(0) as u32,
-            ..Default::default()
-        }
+        usage_from_metadata(meta)
     } else {
         Usage::default()
     };
@@ -1324,6 +1315,42 @@ fn prompt_block_stop(feedback: &serde_json::Value, provider: &str) -> Option<Sto
 
 // ── SSE Processing ───────────────────────────────────────────────────
 
+/// Token usage off a `usageMetadata` object
+/// (<https://ai.google.dev/api/generate-content>, `UsageMetadata`).
+///
+/// - `promptTokenCount` is the whole prompt: "When `cached_content` is set,
+///   this is still the total effective prompt size … this includes the
+///   number of tokens in the cached content." So it is `input_tokens` as is.
+/// - `cachedContentTokenCount` ("Number of tokens in the cached part of the
+///   prompt (the cached content)") is the cache reads — a subset of
+///   `promptTokenCount`, the convention the cost calculator assumes — and
+///   bills at the cached-input rate.
+/// - `thoughtsTokenCount` is reported outside `candidatesTokenCount` (I-48):
+///   a model that thinks (e.g. gemini-2.5-pro, which thinks by default)
+///   would otherwise silently drop these tokens from both the transcript
+///   and the bill.
+///
+/// Cache WRITES: `UsageMetadata` has no cache-write (or cache-creation)
+/// count and no TTL split — its token fields are `promptTokenCount`,
+/// `cachedContentTokenCount`, `candidatesTokenCount`,
+/// `toolUsePromptTokenCount`, `thoughtsTokenCount`, `totalTokenCount` and
+/// the per-modality `*TokensDetails` lists (checked 2026-12-18). So
+/// `cache_write_tokens` stays 0: tokens Gemini writes to its implicit cache
+/// are inside `promptTokenCount` and priced as plain input. Gemini 4 bills
+/// them at 1.25x input from 2027-01-12
+/// (<https://ai.google.dev/gemini-api/docs/caching>), so from then a Gemini 4
+/// cost under-counts each call's writes by 0.25x input; it can't be told
+/// from the response which prompt tokens were written.
+fn usage_from_metadata(meta: &serde_json::Value) -> Usage {
+    Usage {
+        input_tokens: meta["promptTokenCount"].as_u64().unwrap_or(0) as u32,
+        output_tokens: meta["candidatesTokenCount"].as_u64().unwrap_or(0) as u32,
+        cached_tokens: meta["cachedContentTokenCount"].as_u64().unwrap_or(0) as u32,
+        reasoning_tokens: meta["thoughtsTokenCount"].as_u64().unwrap_or(0) as u32,
+        ..Default::default()
+    }
+}
+
 /// Accumulator for Gemini streaming responses.
 struct GeminiAccumulator {
     text: String,
@@ -1336,6 +1363,8 @@ struct GeminiAccumulator {
     prompt_block: Option<Stop>,
     input_tokens: u32,
     output_tokens: u32,
+    /// `cachedContentTokenCount`: cache reads, a subset of `input_tokens`.
+    cached_tokens: u32,
     reasoning_tokens: u32,
     tool_call_counter: u32,
     /// Every streamed part, verbatim and in arrival order, for replay.
@@ -1357,6 +1386,7 @@ impl GeminiAccumulator {
             prompt_block: None,
             input_tokens: 0,
             output_tokens: 0,
+            cached_tokens: 0,
             reasoning_tokens: 0,
             tool_call_counter: 0,
             raw_parts: Vec::new(),
@@ -1431,6 +1461,7 @@ impl GeminiAccumulator {
             usage: Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
+                cached_tokens: self.cached_tokens,
                 reasoning_tokens: self.reasoning_tokens,
                 ..Default::default()
             },
@@ -1548,16 +1579,24 @@ fn process_gemini_sse(
         if let Some(output) = meta.get("candidatesTokenCount").and_then(|v| v.as_u64()) {
             acc.output_tokens = output as u32;
         }
+        // Cache reads, a subset of `promptTokenCount` (see
+        // `usage_from_metadata`, which also says why there is no cache-write
+        // count to read).
+        if let Some(cached) = meta.get("cachedContentTokenCount").and_then(|v| v.as_u64()) {
+            acc.cached_tokens = cached as u32;
+        }
         // See the non-streaming parse site and the contrast note on
         // `Usage::reasoning_tokens` (I-48): reported outside
         // candidatesTokenCount by Google.
         if let Some(reasoning) = meta.get("thoughtsTokenCount").and_then(|v| v.as_u64()) {
             acc.reasoning_tokens = reasoning as u32;
         }
+        // `cache_write_tokens` stays 0: `usageMetadata` reports no
+        // cache-write count (see `usage_from_metadata`).
         on_event(StreamEvent::UsageSnapshot(Usage {
             input_tokens: acc.input_tokens,
             output_tokens: acc.output_tokens,
-            cached_tokens: 0,
+            cached_tokens: acc.cached_tokens,
             cache_write_tokens: 0,
             cache_write_long_tokens: 0,
             cache_write_unreported: false,
@@ -2598,6 +2637,60 @@ mod tests {
         assert_eq!(response.usage.reasoning_tokens, 200);
     }
 
+    /// Implicit-cache usage as Gemini 4 reports it: `promptTokenCount` is
+    /// the whole prompt, cached part included, and `cachedContentTokenCount`
+    /// the cache reads. The reads land in `cached_tokens` (a subset of
+    /// `input_tokens`, never added to it); there is no cache-write count on
+    /// the wire, so `cache_write_tokens` stays 0.
+    #[test]
+    fn parse_response_maps_cached_content_tokens_as_cache_reads() {
+        let json = serde_json::json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12000,
+                "cachedContentTokenCount": 8192,
+                "candidatesTokenCount": 40,
+                "thoughtsTokenCount": 60,
+                "totalTokenCount": 12100,
+                "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 12000}],
+                "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 8192}]
+            },
+            "modelVersion": "gemini-4-neon"
+        });
+
+        let u = parse_generate_content_response(&json, "gemini-4-neon", "google-gemini-cli")
+            .unwrap()
+            .usage;
+        assert_eq!(u.input_tokens, 12000);
+        assert_eq!(u.cached_tokens, 8192);
+        assert_eq!(u.output_tokens, 40);
+        assert_eq!(u.reasoning_tokens, 60);
+        assert_eq!(u.cache_write_tokens, 0);
+        assert_eq!(u.cache_write_long_tokens, 0);
+    }
+
+    /// No `cachedContentTokenCount` (a cache miss) reads as zero cache reads.
+    #[test]
+    fn parse_response_without_cached_content_has_no_cache_reads() {
+        let json = serde_json::json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 900, "candidatesTokenCount": 3, "totalTokenCount": 903}
+        });
+        let u = parse_generate_content_response(&json, "gemini-4-neon", "google-gemini-cli")
+            .unwrap()
+            .usage;
+        assert_eq!(
+            (u.input_tokens, u.cached_tokens, u.cache_write_tokens),
+            (900, 0, 0)
+        );
+    }
+
     #[test]
     fn test_parse_response_function_call() {
         let json = serde_json::json!({
@@ -2916,6 +3009,34 @@ mod tests {
         assert!(events.iter().any(|event| event.contains(
             "UsageSnapshot(Usage { input_tokens: 10, output_tokens: 5, cached_tokens: 0, cache_write_tokens: 0, cache_write_long_tokens: 0, cache_write_unreported: false, reasoning_tokens: 120"
         )));
+    }
+
+    /// Streaming path: `cachedContentTokenCount` reaches both the usage
+    /// snapshot and the final `Usage` as cache reads.
+    #[test]
+    fn sse_usage_maps_cached_content_tokens_as_cache_reads() {
+        let mut acc = GeminiAccumulator::new("gemini-4-carbon", "google-gemini-cli");
+        let mut snapshots = Vec::new();
+        let event = crate::sse::SseEvent {
+            event_type: "message".into(),
+            data: r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":6000,"cachedContentTokenCount":4096,"candidatesTokenCount":7,"totalTokenCount":6007,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":4096}]},"modelVersion":"gemini-4-carbon"}"#.into(),
+        };
+        process_gemini_sse(&event, &mut acc, &mut |e| {
+            if let StreamEvent::UsageSnapshot(u) = e {
+                snapshots.push(u);
+            }
+        })
+        .unwrap();
+
+        let snap = snapshots.last().expect("a usage snapshot");
+        assert_eq!((snap.input_tokens, snap.cached_tokens), (6000, 4096));
+        assert_eq!(snap.cache_write_tokens, 0);
+        let u = acc.into_response().unwrap().usage;
+        assert_eq!(
+            (u.input_tokens, u.cached_tokens, u.output_tokens),
+            (6000, 4096, 7)
+        );
+        assert_eq!(u.cache_write_tokens, 0);
     }
 
     #[test]

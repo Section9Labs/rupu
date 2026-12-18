@@ -1125,6 +1125,13 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
     // are free until 2027-01-12 (`Some(0.0)` here: `None` would bill them at
     // the input rate), then 1.25x input ([`DATED_BUILTIN_PRICES`]). No
     // long-context tier is published.
+    // The write rate never applies to a call today: Gemini's `usageMetadata`
+    // reports cache reads (`cachedContentTokenCount`, mapped to
+    // `cached_tokens`) but no cache-write count
+    // (<https://ai.google.dev/api/generate-content>, checked 2026-12-18), so
+    // the provider records `cache_write_tokens: 0` and written tokens bill
+    // as plain input inside `input_tokens`. From 2027-01-12 a Gemini 4 cost
+    // therefore misses the writes' extra 0.25x input.
     (
         "google-gemini-cli",
         "gemini-4-carbon",
@@ -1327,7 +1334,9 @@ pub const BUILTIN_PRICES: &[(&str, &str, ModelPricing)] = &[
 /// Provider keys are canonical, like [`BUILTIN_PRICES`].
 pub const DATED_BUILTIN_PRICES: &[(&str, &str, &str, ModelPricing)] = &[
     // ── Google Gemini ─────────────────────────────────────────────
-    // Gemini 4 cache writes stop being free: 1.25x input.
+    // Gemini 4 cache writes stop being free: 1.25x input. Gemini reports no
+    // cache-write count (see the undated Gemini 4 rows), so this write rate
+    // stays unused until the API reports one.
     (
         "google-gemini-cli",
         "gemini-4-carbon",
