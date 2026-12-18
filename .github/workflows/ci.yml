@@ -481,14 +481,13 @@ jobs:
             rupu-linux-build \
             cargo check -p rupu-cli --no-default-features --locked
 
-      # Informational only: `main` carries a large number of rustfmt diff
-      # sites predating this workflow. Promote to blocking once a dedicated
-      # formatting-cleanup PR has landed.
-      - name: Format (informational)
-        continue-on-error: true
+      # Blocking since the workspace-wide `cargo fmt --all` cleanup: an
+      # unformatted file now fails the release gate. Run `cargo fmt --all`
+      # before merging.
+      - name: Format
         run: |
           docker run --rm -v "$PWD":/work -w /work rupu-linux-build \
-            cargo fmt --all --check
+            cargo fmt --all -- --check
 
       - name: Hand the artifacts back to the runner user
         if: always()
