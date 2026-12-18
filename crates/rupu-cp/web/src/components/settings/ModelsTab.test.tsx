@@ -397,6 +397,23 @@ describe('ModelsTab', () => {
     render(<ModelsTab />);
     await screen.findByText('claude-demo-new');
     expect(screen.getAllByText('unpriced')).toHaveLength(1);
+    // On the `priced: false` row, with its tooltip; never on the `priced: true` one.
+    const unpricedRow = screen.getByText('claude-demo-new').closest('tr')!;
+    const badge = within(unpricedRow).getByText('unpriced');
+    expect(badge.closest('[title]')).toHaveAttribute('title', 'No price for this model: its usage shows no cost');
+    expect(within(screen.getByText('claude-demo-1').closest('tr')!).queryByText('unpriced')).not.toBeInTheDocument();
+  });
+
+  it('shows no unpriced badge when the server does not say (an older server)', async () => {
+    vi.spyOn(api, 'getModelCatalog').mockResolvedValue([
+      {
+        ...CATALOG[0],
+        models: [{ id: 'claude-demo-old', input_tokens: 200_000, output_tokens: 64_000, source: 'live' }],
+      },
+    ]);
+    render(<ModelsTab />);
+    await screen.findByText('claude-demo-old');
+    expect(screen.queryByText('unpriced')).not.toBeInTheDocument();
   });
 
   it('renders an unknown (null) limit as a dash', async () => {

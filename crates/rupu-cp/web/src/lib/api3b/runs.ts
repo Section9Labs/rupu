@@ -78,6 +78,13 @@ export interface StopSessionResponse {
   id: string;
 }
 
+/** `POST /api/sessions/:id/hibernate` → 200 once the worker is released (or
+ *  when the session had none running). */
+export interface HibernateSessionResponse {
+  ok: boolean;
+  id: string;
+}
+
 export type CompactionOutcome = 'compacted' | 'nothing_to_compact' | 'discarded' | 'failed';
 
 /** How the session's last compaction ended (`last_compaction`). */
@@ -143,6 +150,14 @@ export const runsApi = {
   /** End a session's worker and its running turn. */
   stopSession(id: string): Promise<StopSessionResponse> {
     return post(`/api/sessions/${encodeURIComponent(id)}/stop`, {});
+  },
+
+  /** Release an idle session's worker process now, cancelling nothing: the
+   *  session stays idle and usable, and its next send starts a fresh worker.
+   *  409 while a turn runs or turns are queued, for an `ask`-mode, compacting
+   *  or archived session; local only. */
+  hibernateSession(id: string): Promise<HibernateSessionResponse> {
+    return post(`/api/sessions/${encodeURIComponent(id)}/hibernate`, {});
   },
 
   /** Compact the stored conversation now. `window` (tokens) sizes it in place

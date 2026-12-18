@@ -1,4 +1,4 @@
-// SessionControls — Compact and Stop in the session header (mock §3).
+// SessionControls — Compact, Hibernate and Stop in the session header (mock §3).
 //
 // Compact opens a popover with the context window to size the summary
 // against (empty = the session's own) and starts `POST …/compact`; Stop asks
@@ -7,8 +7,15 @@
 // stopped state from what the record says. Both are local-only (a remote
 // session's host can't run them) and disabled, with the reason, while a
 // compaction runs, as the server answers 409 then.
+//
+// Hibernate (`POST …/hibernate`) releases an idle session's worker process
+// and keeps the session: its next message starts a fresh worker. It shows
+// only when the page says it makes sense (`hibernatable`, from
+// `lib/sessionHibernate`), confirms first, and shows a refusal (409 for
+// queued turns, 501) inline like the others.
 
 import { useId, useState } from 'react';
+import { Moon } from 'lucide-react';
 import { apiErrorMessage } from '../../lib/api';
 import { runsApi } from '../../lib/api3b/runs';
 import { Button } from '../ui/Button';
@@ -16,6 +23,10 @@ import { Input } from '../ui/Input';
 import { DialogFrame } from '../customers/DialogFrame';
 import { ActionPopover } from './ActionPopover';
 
+type Verb = 'compact' | 'stop' | 'hibernate';
+
+const HIBERNATE_HINT =
+  'Releases the idle session’s worker process to free its resources. The session stays usable: your next message wakes it with a fresh worker.';
 const REMOTE_REASON = 'Compacting and stopping a session are local-only.';
 const COMPACTING_REASON = 'The session is compacting.';
 
@@ -25,6 +36,7 @@ export function SessionControls({
   stopped,
   turnRunning,
   remote,
+  hibernatable = false,
   onChanged,
 }: {
   sessionId: string;
@@ -34,14 +46,17 @@ export function SessionControls({
   /** A turn is in flight (the server refuses a compaction then). */
   turnRunning: boolean;
   remote: boolean;
+  /** Offer Hibernate: a local, idle, non-`ask` session (`canHibernate`). */
+  hibernatable?: boolean;
   /** Re-read the session after a write the server accepted. */
   onChanged: () => void;
 }) {
-  const [pending, setPending] = useState<'compact' | 'stop' | null>(null);
+  const [pending, setPending] = useState<Verb | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
+  const [confirmHibernate, setConfirmHibernate] = useState(false);
 
-  async function run(verb: 'compact' | 'stop', call: () => Promise<unknown>) {
+  async function run(verb: Verb, call: () => Promise<unknown>) {
     setPending(verb);
     setError(null);
     try {
@@ -84,6 +99,18 @@ export function SessionControls({
             />
           )}
         </ActionPopover>
+        {hibernatable && (
+          <Button
+            variant="secondary"
+            disabled={pending !== null}
+            title={HIBERNATE_HINT}
+            aria-label="Hibernate"
+            className="gap-1.5"
+            onClick={() => setConfirmHibernate(true)}
+          >
+            <Moon size={14} /> {pending === 'hibernate' ? 'Hibernating…' : 'Hibernate'}
+          </Button>
+        )}
         <Button
           variant="danger-outline"
           disabled={stopReason !== undefined || pending !== null}
@@ -98,6 +125,28 @@ export function SessionControls({
         <p role="alert" className="max-w-md text-right text-ui font-medium text-err">
           {error}
         </p>
+      )}
+      {confirmHibernate && (
+        <DialogFrame title="Hibernate this session?" onRequestClose={() => setConfirmHibernate(false)}>
+          <p className="mt-1.5 text-ui text-ink-dim">{HIBERNATE_HINT}</p>
+          <p className="mt-1.5 text-ui text-ink-dim">
+            Unlike Stop, nothing is cancelled and the session isn’t marked stopped.
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setConfirmHibernate(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="solid"
+              onClick={() => {
+                setConfirmHibernate(false);
+                void run('hibernate', () => runsApi.hibernateSession(sessionId));
+              }}
+            >
+              Hibernate session
+            </Button>
+          </div>
+        </DialogFrame>
       )}
       {confirmStop && (
         <DialogFrame title="Stop this session?" onRequestClose={() => setConfirmStop(false)}>

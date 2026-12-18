@@ -21,6 +21,7 @@ import { cn } from '../lib/cn';
 import { absoluteTime, relativeTime } from '../lib/time';
 import { sessionStatusDot, sessionStatusLabel, sessionStatusTone } from '../lib/sessionStatus';
 import { isSessionActive, pollIntervalFor } from '../lib/sessionPoll';
+import { canHibernate } from '../lib/sessionHibernate';
 import UsageChip from '../components/UsageChip';
 import { AgentName } from '../components/codename/AgentName';
 import { memberLabel } from '../lib/codename';
@@ -389,6 +390,7 @@ export default function SessionDetailPage() {
                 stopped={stopped}
                 turnRunning={active}
                 remote={remote}
+                hibernatable={canHibernate(session, remote)}
                 onChanged={reload}
               />
             )}

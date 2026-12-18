@@ -73,6 +73,14 @@ describe('session ops', () => {
     expect(f.mock.calls[0][1]?.method).toBe('POST');
   });
 
+  it('hibernateSession POSTs to /hibernate', async () => {
+    const f = stubFetch({ ok: true, id: 'ses_1' }, 200);
+    await runsApi.hibernateSession('ses 1');
+    expect(f.mock.calls[0][0]).toBe('/api/sessions/ses%201/hibernate');
+    expect(f.mock.calls[0][1]?.method).toBe('POST');
+    expect(f.mock.calls[0][1]?.body).toBe('{}');
+  });
+
   it('compactSession sends the window only when given', async () => {
     const f = stubFetch({ ok: true, id: 'ses_1', compaction_id: 'cmp_1', log: '/l' });
     await runsApi.compactSession('ses_1');
