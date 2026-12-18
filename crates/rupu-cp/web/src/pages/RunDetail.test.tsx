@@ -1467,7 +1467,7 @@ describe('RunDetail — live usage', () => {
 
     await waitFor(() => expect(screen.getByText(formatTokens(7_654_321))).toBeInTheDocument());
     // …and it keeps polling (the 2 s interval), rather than being written off.
-    await waitFor(() => expect(bCalls).toBeGreaterThanOrEqual(3), { timeout: 3500 });
+    await waitFor(() => expect(bCalls).toBeGreaterThanOrEqual(3));
   });
 
   it('falls back to the graph usage + one-shot timeline when the endpoint 404s', async () => {

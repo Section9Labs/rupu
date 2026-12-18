@@ -61,9 +61,7 @@ describe('usePagedList', () => {
 
     render(<ScrollHarness fetch={fetchFn} />);
 
-    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('45'), {
-      timeout: 3000,
-    });
+    await waitFor(() => expect(screen.getByTestId('count').textContent).toBe('45'));
     expect(screen.getByTestId('ended').textContent).toBe('true');
     expect(screen.getByTestId('hasMore').textContent).toBe('false');
   });
@@ -87,9 +85,7 @@ describe('usePagedList', () => {
 
     render(<ScrollHarness fetch={fetchFn} />);
 
-    await waitFor(() => expect(screen.getByTestId('ended').textContent).toBe('true'), {
-      timeout: 3000,
-    });
+    await waitFor(() => expect(screen.getByTestId('ended').textContent).toBe('true'));
     // The buggy hook settles at 45 (20 duplicated + 20 + 5 remainder short
     // page) — it never self-corrects once the duplicate lands.
     expect(screen.getByTestId('count').textContent).toBe('25');
