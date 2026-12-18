@@ -183,6 +183,44 @@ fn pre_body_failure_preserves_cancel_barrier_and_fails_closed_without_owner_proo
     );
 }
 
+/// The run store rewrites `run.json` (tmp file + rename, without our mutation
+/// lock) while step bodies enter and leave — the runner persists the active
+/// step on every entry. A rename racing a producer's re-read of the owner is
+/// an update, not a reason to revoke the generation.
+#[test]
+fn run_store_rewrites_of_the_owner_record_never_revoke_the_generation() {
+    let (_temp, store, record, dir) = fixture();
+    let owner = ExecutionOwner::start(&path(&store, &record), &record).unwrap();
+    let handle = owner.handle();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (stop, root, mut record) = (Arc::clone(&stop), store.root.clone(), record.clone());
+        std::thread::spawn(move || {
+            let store = RunStore::new(root);
+            let mut writes = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                record.active_step_id = Some(format!("step-{writes}"));
+                store.update(&record).unwrap();
+                writes += 1;
+            }
+            writes
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut bodies = 0u32;
+    while Instant::now() < deadline || bodies < 200 {
+        let guard = handle.enter("body", vec![]).unwrap();
+        guard.finish().unwrap();
+        bodies += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(writer.join().unwrap() > 0);
+    assert!(handle.is_valid());
+    let live = read(&dir, &record);
+    assert_eq!(live.validity, ExecutionValidity::Current, "{live:?}");
+    owner.finish().unwrap();
+}
+
 #[test]
 fn unfinished_body_revokes_the_whole_generation_even_with_handles_retained() {
     let (_temp, store, record, dir) = fixture();
