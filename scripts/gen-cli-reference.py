@@ -2,12 +2,16 @@
 """Generate the CLI reference from the binary's own `--help` output.
 
     scripts/gen-cli-reference.py [path/to/rupu] [--html OUT.html]
+    scripts/gen-cli-reference.py [path/to/rupu] --check
 
 Writes docs/cli-reference.md (and, with --html, a rupu.sh docs page body
-spliced into OUT.html between the CLI-REFERENCE markers). Every command,
+spliced into OUT.html between the CLI-REFERENCE markers). With --check it
+writes nothing and exits 1 when docs/cli-reference.md differs from what the
+binary generates (CI's drift check). Every command,
 argument and flag comes from clap, so the reference cannot drift from the
 binary it was generated from — regenerate after changing the CLI.
 """
+import difflib
 import html
 import os
 import pathlib
@@ -24,8 +28,9 @@ RUN_CHILDREN = [("<agent>", ["run", "_agent_", "--help"]), ("pause", None), ("re
 
 
 def help_text(bin_, path):
-    env = dict(os.environ, RUPU_HOME=tempfile.mkdtemp(), NO_COLOR="1", COLUMNS="10000")
-    p = subprocess.run([bin_, *path], capture_output=True, text=True, env=env)
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(os.environ, RUPU_HOME=home, NO_COLOR="1", COLUMNS="10000")
+        p = subprocess.run([bin_, *path], capture_output=True, text=True, env=env)
     return p.stdout or p.stderr
 
 
@@ -188,6 +193,9 @@ def to_html(cmds):
 
 def main():
     args = sys.argv[1:]
+    check = "--check" in args
+    if check:
+        args.remove("--check")
     html_out = None
     if "--html" in args:
         i = args.index("--html")
@@ -196,7 +204,18 @@ def main():
     bin_ = args[0] if args else str(ROOT / "target/debug/rupu")
     cmds = []
     walk(bin_, [], cmds)
-    (ROOT / "docs/cli-reference.md").write_text(to_md(cmds))
+    md_path = ROOT / "docs/cli-reference.md"
+    if check:
+        want, have = to_md(cmds), md_path.read_text()
+        if want != have:
+            sys.stdout.writelines(difflib.unified_diff(
+                have.splitlines(True), want.splitlines(True),
+                "docs/cli-reference.md (committed)", "docs/cli-reference.md (generated)"))
+            sys.exit("docs/cli-reference.md is out of date: run "
+                     "`cargo build -p rupu-cli && scripts/gen-cli-reference.py` and commit the result")
+        print(f"docs/cli-reference.md is up to date ({len(cmds) - 1} commands)")
+        return
+    md_path.write_text(to_md(cmds))
     print(f"docs/cli-reference.md: {len(cmds) - 1} commands")
     if html_out:
         page = html_out.read_text()

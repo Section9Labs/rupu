@@ -529,6 +529,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the CLI (release)
         run: cargo build --release -p rupu-cli
+      # docs/cli-reference.md is generated from the binary's own `--help`
+      # (scripts/gen-cli-reference.py). This is the binary to check it
+      # against: fail when a CLI change landed without regenerating it.
+      - name: CLI reference is up to date
+        run: python3 scripts/gen-cli-reference.py target/release/rupu --check
 
   # ── control-plane web UI ──────────────────────────────────────────────
   #
