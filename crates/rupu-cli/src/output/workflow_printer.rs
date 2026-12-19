@@ -25,7 +25,7 @@ use super::{
 use crate::cmd::transcript::truncate_single_line;
 use crate::cmd::ui::{LiveViewMode, UiPrefs};
 use crate::output::palette::{self, BRAND, DIM};
-use crate::output::printer::{usage_tally, visible_len, wrap_with_ansi, StepUsage};
+use crate::output::printer::{usage_tally, visible_len, wrap_with_ansi, Prompted, StepUsage};
 use crate::output::rich_payload::{
     render_assistant_content, render_payload, render_payload_preview_lines, render_tool_input,
     RenderedPayload,
@@ -272,7 +272,26 @@ pub enum AttachOutcome {
     Rejected,
     /// User requested cancellation of a running workflow.
     Cancelled,
+    /// A gate decided out of band — in another process, while the prompt
+    /// waited — and nothing has come to apply the decision: no live runner,
+    /// no pending resume request, for [`TAKE_OVER_GRACE`]. The caller, the
+    /// run's own `rupu workflow run`, resumes the run to apply the recorded
+    /// decision(s) itself, exactly as after an inline decision, and
+    /// re-attaches skipping the `seen_step_results` records already
+    /// printed. Only when [`AttachOpts::take_over_decisions`] is set.
+    TakeOver { seen_step_results: usize },
 }
+
+/// How long a gate decision recorded by another process may sit with
+/// nothing applying it — no live runner, no pending resume request —
+/// before the run's own `rupu workflow run` applies it itself
+/// ([`AttachOutcome::TakeOver`]). Every decider rupu ships brings its own
+/// runner (`rupu workflow approve|reject` resumes the run, the CP's resume
+/// worker spawns `workflow resume`), which claims the run well within this;
+/// the takeover is for a decision whose decider went away first. Either
+/// way only one runner applies it: `RunStore::claim_runner` hands a second
+/// one off to the first.
+pub const TAKE_OVER_GRACE: Duration = Duration::from_secs(3);
 
 /// Optional knobs for `attach_and_print`. Defaults preserve the
 /// pre-resume behavior (print header, start from the first step record).
@@ -300,6 +319,11 @@ pub struct AttachOpts {
     /// Prices the run's spend for the step and run footers (the operator's
     /// layered `[pricing]`; the default still carries the built-in table).
     pub pricing: rupu_config::PricingConfig,
+    /// The attach belongs to the run's own invocation (`rupu workflow run`),
+    /// which can resume the run: a gate decided elsewhere that nothing
+    /// applies within [`TAKE_OVER_GRACE`] ends the attach with
+    /// [`AttachOutcome::TakeOver`]. `false` (`rupu watch`) only follows.
+    pub take_over_decisions: bool,
 }
 
 /// An attached run's spend, read from the shared usage fold
@@ -450,6 +474,7 @@ pub fn attach_and_print_with(
     let mut step_count: usize = opts.skip_count;
 
     let mut opened: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut orphan = OrphanWatch::new(opts.take_over_decisions);
 
     loop {
         let record = load_run_record(&run_json);
@@ -517,67 +542,23 @@ pub fn attach_and_print_with(
                 // cursor for that row's cells. Terminal-return paths
                 // below also drop the ticker.
                 printer.stop_ticker();
-                loop {
-                    let ch = printer.approval_prompt(&step_id, &prompt).unwrap_or('q');
-
-                    match ch {
-                        'v' | 'V' => {
-                            let groups = load_findings_groups(&step_results_log, &step_id);
-                            printer.print_findings(&groups);
-                        }
-                        'a' | 'A' => {
-                            let approver = whoami::username();
-                            // The gate this prompt shows — one of several
-                            // when concurrent paths parked together (spec
-                            // §7); the others stay parked.
-                            match run_store.approve_gate(
-                                run_id,
-                                &approver,
-                                chrono::Utc::now(),
-                                record.awaiting_step_id.as_deref(),
-                            ) {
-                                Ok(_) => {
-                                    // Don't print step_done — the resumed run
-                                    // will dispatch the same step's agent and
-                                    // emit a real footer. Hand control back to
-                                    // the caller so it can spawn the resume.
-                                    return Ok(AttachOutcome::Approved {
-                                        awaited_step_id: step_id,
-                                    });
-                                }
-                                Err(e) => {
-                                    eprintln!("rupu: approve failed: {e}");
-                                    return Err(io::Error::other(e.to_string()));
-                                }
-                            }
-                        }
-                        'r' | 'R' => {
-                            let reason = printer.reject_reason_prompt().unwrap_or_default();
-                            let reason = if reason.is_empty() {
-                                "rejected by operator"
-                            } else {
-                                &reason
-                            };
-                            let approver = whoami::username();
-                            if let Err(e) = run_store.reject_gate(
-                                run_id,
-                                &approver,
-                                reason,
-                                chrono::Utc::now(),
-                                record.awaiting_step_id.as_deref(),
-                            ) {
-                                eprintln!("rupu: reject failed: {e}");
-                                return Err(io::Error::other(e.to_string()));
-                            }
-                            println!("Gate `{step_id}` rejected.");
-                            return Ok(AttachOutcome::Rejected);
-                        }
-                        _ => {
-                            println!();
-                            println!("Detached from run. It is still running.");
-                            println!("Re-attach with: rupu watch {run_id}");
-                            return Ok(AttachOutcome::Detached);
-                        }
+                let gate = GatePrompt {
+                    run_id,
+                    record: &record,
+                    step_id: &step_id,
+                    prompt: &prompt,
+                    step_results_log: &step_results_log,
+                };
+                match gate.ask(printer, run_store, &mut orphan)? {
+                    GateEnd::Outcome(outcome) => return Ok(outcome),
+                    // Decided elsewhere, or the run moved on: follow it
+                    // from here (the next poll sees where it went).
+                    GateEnd::Moved => {
+                        orphan.arm();
+                        continue;
+                    }
+                    GateEnd::TakeOver => {
+                        return Ok(AttachOutcome::TakeOver { seen_step_results });
                     }
                 }
             }
@@ -628,10 +609,392 @@ pub fn attach_and_print_with(
                 printer.workflow_cancelled(workflow_name, run_id, reason);
                 return Ok(AttachOutcome::Done);
             }
-            _ => {}
+            _ => {
+                if orphan.tick(run_store, &record) {
+                    printer.gate_note(TAKE_OVER_NOTE);
+                    return Ok(AttachOutcome::TakeOver { seen_step_results });
+                }
+            }
         }
 
         std::thread::sleep(Duration::from_millis(POLL_MS));
+    }
+}
+
+/// How the line printer's gate prompt ended.
+enum GateEnd {
+    /// The operator answered here; the attach returns this.
+    Outcome(AttachOutcome),
+    /// The gate stopped waiting without an answer from here — decided in
+    /// another process, or the run ended or was cancelled — and the note
+    /// saying so is printed. The attach follows the run from here.
+    Moved,
+    /// See [`AttachOutcome::TakeOver`].
+    TakeOver,
+}
+
+/// Why a watched gate prompt stopped.
+enum GateStop {
+    /// The gate is no longer parked; the record that says so.
+    Moved(Box<RunRecord>),
+    /// See [`AttachOutcome::TakeOver`].
+    TakeOver,
+}
+
+/// The line printer's prompt for one parked gate (`record`'s first).
+struct GatePrompt<'a> {
+    run_id: &'a str,
+    record: &'a RunRecord,
+    step_id: &'a str,
+    prompt: &'a str,
+    step_results_log: &'a Path,
+}
+
+impl GatePrompt<'_> {
+    /// Ask the operator about the gate, watching the run record while the
+    /// prompt waits (every [`crate::output::printer::PROMPT_WATCH_POLL`],
+    /// through the store's stat-validated cache): a gate decided in another
+    /// process (`rupu workflow approve|reject|cancel`, the CP), or a run
+    /// that ended meanwhile, stops the prompt with one note saying so.
+    ///
+    /// An answer typed here is recorded through the store's decision APIs,
+    /// which serialize under the run lock: when a decision made elsewhere
+    /// got there first, this one is refused, nothing is applied twice, and
+    /// the prompt ends as if it had been stopped.
+    ///
+    /// Stdin at EOF (`< /dev/null`, a closed pipe) answers nothing: the
+    /// gate is left parked, saying so, and the attach detaches as it always
+    /// has — every detached launcher (`cp serve`'s, SSH and node hosts)
+    /// starts `rupu workflow run --plain` with a null stdin and relies on
+    /// it ending at a park. A stdin that stays open without answering (a
+    /// pipe nobody writes to) is waited on, and the watch above is what
+    /// ends that wait.
+    fn ask(
+        &self,
+        printer: &mut LineStreamPrinter,
+        run_store: &rupu_orchestrator::RunStore,
+        orphan: &mut OrphanWatch,
+    ) -> io::Result<GateEnd> {
+        let gate = self.record.awaiting_step_id.as_deref();
+        let mut watch = || -> Option<GateStop> {
+            let record = run_store.load(self.run_id).ok()?;
+            if !gate_still_parked(&record, gate) {
+                return Some(GateStop::Moved(Box::new(record)));
+            }
+            orphan
+                .tick(run_store, &record)
+                .then_some(GateStop::TakeOver)
+        };
+        loop {
+            let ch = match printer.approval_prompt_watched(self.step_id, self.prompt, &mut watch)? {
+                Prompted::Stopped(stop) => return Ok(self.stopped(printer, run_store, stop)),
+                Prompted::Answer(Some(ch)) => ch,
+                Prompted::Answer(None) => {
+                    printer.gate_note(&format!(
+                        "stdin is closed, so nothing here can answer — gate `{}` stays parked; \
+                         decide it with `rupu workflow approve {}` (or `reject`)",
+                        self.step_id, self.run_id
+                    ));
+                    return Ok(GateEnd::Outcome(self.detach()));
+                }
+            };
+            match ch {
+                'v' | 'V' => {
+                    let groups = load_findings_groups(self.step_results_log, self.step_id);
+                    printer.print_findings(&groups);
+                }
+                'a' | 'A' => return self.approve(printer, run_store, &whoami::username()),
+                'r' | 'R' => {
+                    let reason = match printer.reject_reason_prompt_watched(&mut watch)? {
+                        Prompted::Stopped(stop) => {
+                            return Ok(self.stopped(printer, run_store, stop))
+                        }
+                        // Backed out of the reason: ask again.
+                        Prompted::Answer(None) => continue,
+                        Prompted::Answer(Some(reason)) => reason,
+                    };
+                    let reason = if reason.is_empty() {
+                        "rejected by operator"
+                    } else {
+                        &reason
+                    };
+                    let approver = whoami::username();
+                    if let Err(e) = run_store.reject_gate(
+                        self.run_id,
+                        &approver,
+                        reason,
+                        chrono::Utc::now(),
+                        gate,
+                    ) {
+                        return self.refused(printer, run_store, "reject", e);
+                    }
+                    println!("Gate `{}` rejected.", self.step_id);
+                    return Ok(GateEnd::Outcome(AttachOutcome::Rejected));
+                }
+                _ => return Ok(GateEnd::Outcome(self.detach())),
+            }
+        }
+    }
+
+    /// The operator's `a`: approve the gate this prompt shows — one of
+    /// several when concurrent paths parked together (spec §7); the others
+    /// stay parked.
+    fn approve(
+        &self,
+        printer: &mut LineStreamPrinter,
+        run_store: &rupu_orchestrator::RunStore,
+        approver: &str,
+    ) -> io::Result<GateEnd> {
+        match run_store.approve_gate(
+            self.run_id,
+            approver,
+            chrono::Utc::now(),
+            self.record.awaiting_step_id.as_deref(),
+        ) {
+            // Don't print step_done — the resumed run will dispatch the same
+            // step's agent and emit a real footer. Hand control back to the
+            // caller so it can spawn the resume.
+            Ok(_) => Ok(GateEnd::Outcome(AttachOutcome::Approved {
+                awaited_step_id: self.step_id.to_string(),
+            })),
+            Err(e) => self.refused(printer, run_store, "approve", e),
+        }
+    }
+
+    fn detach(&self) -> AttachOutcome {
+        println!();
+        println!("Detached from run. It is still awaiting approval.");
+        println!("Re-attach with: rupu watch {}", self.run_id);
+        AttachOutcome::Detached
+    }
+
+    fn stopped(
+        &self,
+        printer: &mut LineStreamPrinter,
+        run_store: &rupu_orchestrator::RunStore,
+        stop: GateStop,
+    ) -> GateEnd {
+        match stop {
+            GateStop::Moved(record) => {
+                printer.gate_note(&gate_moved_note(
+                    run_store,
+                    &record,
+                    self.step_id,
+                    self.record.awaiting_since,
+                ));
+                GateEnd::Moved
+            }
+            GateStop::TakeOver => {
+                printer.gate_note(TAKE_OVER_NOTE);
+                GateEnd::TakeOver
+            }
+        }
+    }
+
+    /// The store refused this prompt's decision. When that is because the
+    /// gate is no longer parked — another process decided it first, or the
+    /// run ended — the refusal is not an error: the first decision stands
+    /// and the prompt ends as if stopped. Anything else fails the attach,
+    /// as before.
+    fn refused(
+        &self,
+        printer: &mut LineStreamPrinter,
+        run_store: &rupu_orchestrator::RunStore,
+        verb: &str,
+        e: rupu_orchestrator::ApprovalError,
+    ) -> io::Result<GateEnd> {
+        match run_store.load(self.run_id) {
+            Ok(record) if !gate_still_parked(&record, self.record.awaiting_step_id.as_deref()) => {
+                printer.gate_note(&format!(
+                    "{verb} not recorded — {}",
+                    gate_moved_note(run_store, &record, self.step_id, self.record.awaiting_since)
+                ));
+                Ok(GateEnd::Moved)
+            }
+            _ => {
+                eprintln!("rupu: {verb} failed: {e}");
+                Err(io::Error::other(e.to_string()))
+            }
+        }
+    }
+}
+
+/// Printed when the attach hands the run back to its invocation to apply
+/// a decision nothing else is applying ([`AttachOutcome::TakeOver`]).
+const TAKE_OVER_NOTE: &str =
+    "nothing is applying the gate decision recorded elsewhere — applying it here";
+
+/// Whether `record` still has `gate` parked: the run is awaiting approval
+/// and the gate is in its parked set (`None` — a record that names no gate
+/// — only checks the status).
+fn gate_still_parked(record: &RunRecord, gate: Option<&str>) -> bool {
+    record.status == rupu_orchestrator::RunStatus::AwaitingApproval
+        && gate.is_none_or(|id| record.awaiting_gates().iter().any(|g| g.step_id == id))
+}
+
+/// A decision on a gate, as far as the run's files say who made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeenDecision {
+    verdict: String,
+    via: String,
+    approver: Option<String>,
+    reason: Option<String>,
+}
+
+/// The decision taken on gate `step_id` since it parked (`parked_since`),
+/// wherever the run's files keep it: recorded for a runner and not applied
+/// yet, a legacy rejection's cleanup marker, or — applied already, a fast
+/// decider's runner having resumed the run between two polls — the gate's
+/// own decision row in `step_results.jsonl`.
+fn seen_decision(
+    run_store: &rupu_orchestrator::RunStore,
+    record: &RunRecord,
+    step_id: &str,
+    parked_since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<SeenDecision> {
+    if let Some(d) = record.pending_decision(step_id) {
+        return Some(SeenDecision {
+            verdict: d.verdict.as_str().to_string(),
+            via: d.via.clone(),
+            approver: d.approver.clone(),
+            reason: d.reason.clone(),
+        });
+    }
+    if let Some(m) = record
+        .reject_cleanup_pending
+        .as_ref()
+        .filter(|m| m.step_id == step_id)
+    {
+        return Some(SeenDecision {
+            verdict: "rejected".into(),
+            via: m.via.clone(),
+            approver: m.approver.clone(),
+            reason: Some(m.reason.clone()),
+        });
+    }
+    let rows = run_store.read_step_results(&record.id).ok()?;
+    rows.iter()
+        .rev()
+        .filter(|r| r.step_id == step_id && r.kind == rupu_orchestrator::StepKind::ApprovalGate)
+        .find_map(|r| {
+            let out: serde_json::Value = serde_json::from_str(&r.output).ok()?;
+            let decided_at = out["decided_at"]
+                .as_str()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())?;
+            if parked_since.is_some_and(|since| decided_at < since) {
+                // An earlier iteration's decision (a gate in a loop).
+                return None;
+            }
+            let text = |key: &str| out[key].as_str().map(str::to_string);
+            Some(SeenDecision {
+                verdict: text("decision")?,
+                via: text("via").unwrap_or_else(|| "human".into()),
+                approver: text("approver"),
+                reason: text("reason"),
+            })
+        })
+}
+
+/// [`moved_note`] for gate `step_id` of `record`, with the decision the
+/// run's files hold on it ([`seen_decision`]).
+fn gate_moved_note(
+    run_store: &rupu_orchestrator::RunStore,
+    record: &RunRecord,
+    step_id: &str,
+    parked_since: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    moved_note(
+        record,
+        step_id,
+        seen_decision(run_store, record, step_id, parked_since).as_ref(),
+    )
+}
+
+/// One line saying what became of gate `step_id` while a prompt waited on
+/// it here: who decided it and how (`decision`), or else how the run moved
+/// on or ended.
+fn moved_note(record: &RunRecord, step_id: &str, decision: Option<&SeenDecision>) -> String {
+    use rupu_orchestrator::RunStatus;
+    if let Some(d) = decision {
+        let by = match d.approver.as_deref().filter(|a| !a.is_empty()) {
+            Some(a) => format!(" by {a} (via {})", d.via),
+            None => format!(" (via {})", d.via),
+        };
+        let reason = d
+            .reason
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(|r| format!(": {r}"))
+            .unwrap_or_default();
+        return format!("gate `{step_id}` was {} elsewhere{by}{reason}", d.verdict);
+    }
+    let error = record
+        .error_message
+        .as_deref()
+        .filter(|e| !e.is_empty())
+        .map(|e| format!(": {e}"))
+        .unwrap_or_default();
+    match record.status {
+        RunStatus::Cancelled => {
+            format!("the run was cancelled elsewhere while gate `{step_id}` waited{error}")
+        }
+        RunStatus::Rejected => {
+            format!("the run was rejected elsewhere while gate `{step_id}` waited{error}")
+        }
+        RunStatus::Completed | RunStatus::Failed => format!(
+            "the run ended `{}` while gate `{step_id}` waited{error}",
+            record.status.as_str()
+        ),
+        status => format!(
+            "gate `{step_id}` was decided elsewhere; the run is `{}` again",
+            status.as_str()
+        ),
+    }
+}
+
+/// Watches, after a gate was decided elsewhere, for that decision to sit
+/// with nothing applying it — see [`AttachOutcome::TakeOver`]. Inert until
+/// [`arm`](Self::arm)ed, and for an attach that may not take over.
+struct OrphanWatch {
+    enabled: bool,
+    armed: bool,
+    since: Option<Instant>,
+}
+
+impl OrphanWatch {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            armed: false,
+            since: None,
+        }
+    }
+
+    /// A gate this attach prompted for was decided elsewhere.
+    fn arm(&mut self) {
+        self.armed = self.enabled;
+    }
+
+    /// Whether `record`'s recorded gate decisions have had nothing to apply
+    /// them for [`TAKE_OVER_GRACE`]: no live runner, and no resume
+    /// requested or claimed (the CP's resume worker is on its way).
+    fn tick(&mut self, run_store: &rupu_orchestrator::RunStore, record: &RunRecord) -> bool {
+        use rupu_orchestrator::RunStatus;
+        if !self.armed {
+            return false;
+        }
+        let orphaned = matches!(
+            record.status,
+            RunStatus::Running | RunStatus::AwaitingApproval
+        ) && !record.gate_decisions.is_empty()
+            && record.resume_requested_at.is_none()
+            && record.resume_claimed_at.is_none()
+            && run_store.live_runner(record).is_none();
+        if !orphaned {
+            self.since = None;
+            return false;
+        }
+        self.since.get_or_insert_with(Instant::now).elapsed() >= TAKE_OVER_GRACE
     }
 }
 
@@ -692,12 +1055,44 @@ pub fn attach_and_render_interactive_with(
         let mut state =
             WorkflowInteractiveState::new(opts.skip_count).with_spend(Some(Arc::clone(&spend)));
         let mut last_rows: Vec<String> = Vec::new();
+        let mut orphan = OrphanWatch::new(opts.take_over_decisions);
+        // The gate the view last showed parked: when it stops being parked
+        // without a key from here, it was decided elsewhere (or the run
+        // ended) — said once in the feed, and the view follows the run.
+        let mut shown_gate: Option<String> = None;
+        let mut shown_since: Option<chrono::DateTime<chrono::Utc>> = None;
 
         loop {
             let Some(record) = load_run_record(&run_json) else {
                 std::thread::sleep(Duration::from_millis(POLL_MS));
                 continue;
             };
+            if let Some(gate) = shown_gate.take() {
+                if gate_still_parked(&record, Some(&gate)) {
+                    shown_gate = Some(gate);
+                } else {
+                    state.push_line(
+                        UiStatus::Awaiting,
+                        gate_moved_note(run_store, &record, &gate, shown_since),
+                    );
+                    orphan.arm();
+                }
+            }
+            if shown_gate.is_none()
+                && record.status == rupu_orchestrator::RunStatus::AwaitingApproval
+            {
+                shown_gate = record.awaiting_step_id.clone();
+                shown_since = record.awaiting_since;
+            }
+            if orphan.tick(run_store, &record) {
+                state.push_line(UiStatus::Awaiting, TAKE_OVER_NOTE);
+                break (
+                    AttachOutcome::TakeOver {
+                        seen_step_results: state.seen_step_results,
+                    },
+                    Some(record),
+                );
+            }
 
             drain_step_results_interactive(&step_results_log, &mut state, view_mode, &prefs);
             follow_active_transcript(&record, &mut state, view_mode, &prefs);
@@ -858,8 +1253,10 @@ pub fn attach_and_render_interactive_with(
                 println!("Detached from run. It is still waiting on approval.");
                 println!("Re-attach with: rupu watch {run_id}");
             }
-            AttachOutcome::Approved { .. } | AttachOutcome::Rejected | AttachOutcome::Cancelled => {
-            }
+            AttachOutcome::Approved { .. }
+            | AttachOutcome::Rejected
+            | AttachOutcome::Cancelled
+            | AttachOutcome::TakeOver { .. } => {}
         }
     }
 
@@ -2432,35 +2829,52 @@ fn handle_workflow_approval_keypress(
             let approver = whoami::username();
             // The gate this view shows; any other parked gate stays parked
             // (spec §7).
-            run_store
-                .approve_gate(
-                    run_id,
-                    &approver,
-                    chrono::Utc::now(),
-                    record.awaiting_step_id.as_deref(),
-                )
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            Ok(Some(AttachOutcome::Approved {
-                awaited_step_id: step_id,
-            }))
+            match run_store.approve_gate(
+                run_id,
+                &approver,
+                chrono::Utc::now(),
+                record.awaiting_step_id.as_deref(),
+            ) {
+                Ok(_) => Ok(Some(AttachOutcome::Approved {
+                    awaited_step_id: step_id,
+                })),
+                Err(e) => lost_to_decision_elsewhere(run_id, record, run_store, e),
+            }
         }
         (KeyCode::Char('r'), _) | (KeyCode::Char('R'), _) => {
             let approver = whoami::username();
-            run_store
-                .reject_gate(
-                    run_id,
-                    &approver,
-                    "rejected by operator",
-                    chrono::Utc::now(),
-                    record.awaiting_step_id.as_deref(),
-                )
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            Ok(Some(AttachOutcome::Rejected))
+            match run_store.reject_gate(
+                run_id,
+                &approver,
+                "rejected by operator",
+                chrono::Utc::now(),
+                record.awaiting_step_id.as_deref(),
+            ) {
+                Ok(_) => Ok(Some(AttachOutcome::Rejected)),
+                Err(e) => lost_to_decision_elsewhere(run_id, record, run_store, e),
+            }
         }
         (KeyCode::Char('q'), _)
         | (KeyCode::Esc, _)
         | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Ok(Some(AttachOutcome::Detached)),
         _ => Ok(None),
+    }
+}
+
+/// The store refused the retained view's `a` / `r`. When the gate is no
+/// longer parked — decided in another process first, or the run ended —
+/// the key is dropped (the first decision stands; the view's next poll says
+/// what became of the gate and follows the run). Anything else fails the
+/// view, as before.
+fn lost_to_decision_elsewhere(
+    run_id: &str,
+    record: &RunRecord,
+    run_store: &rupu_orchestrator::RunStore,
+    e: rupu_orchestrator::ApprovalError,
+) -> io::Result<Option<AttachOutcome>> {
+    match run_store.load(run_id) {
+        Ok(now) if !gate_still_parked(&now, record.awaiting_step_id.as_deref()) => Ok(None),
+        _ => Err(io::Error::other(e.to_string())),
     }
 }
 
@@ -4275,6 +4689,195 @@ mod tests {
             codename: None,
             cause: None,
         }
+    }
+
+    /// A run parked at its one gate `gate`, in a fresh store.
+    fn parked_at_gate(dir: &Path) -> (rupu_orchestrator::RunStore, RunRecord) {
+        let store = rupu_orchestrator::RunStore::new(dir.join("runs"));
+        let mut record = sample_run_record();
+        record.id = "run_parked".into();
+        record.status = rupu_orchestrator::RunStatus::AwaitingApproval;
+        record.awaiting = vec![rupu_orchestrator::runs::AwaitingGate {
+            step_id: "gate".into(),
+            prompt: Some("Ship?".into()),
+            since: Utc::now(),
+            expires_at: None,
+        }];
+        record.sync_awaiting_compat();
+        let record = store
+            .create(
+                record,
+                "name: demo\nsteps:\n  - id: gate\n    approval:\n      prompt: Ship?\n",
+            )
+            .unwrap();
+        (store, record)
+    }
+
+    /// The operator's `a` arrives after another process approved the gate:
+    /// the store refuses it (the first decision stands), the prompt ends as
+    /// if its watch had stopped it — not as an approval to resume, not as
+    /// an error — and the record holds the one decision, the other's.
+    #[test]
+    fn an_approve_refused_after_a_decision_elsewhere_ends_the_prompt_as_moved() {
+        let dir = tempdir().unwrap();
+        let (store, record) = parked_at_gate(dir.path());
+        store
+            .approve_gate(&record.id, "alice", Utc::now(), Some("gate"))
+            .unwrap();
+
+        let gate = GatePrompt {
+            run_id: &record.id,
+            record: &record,
+            step_id: "gate",
+            prompt: "Ship?",
+            step_results_log: &dir.path().join("step_results.jsonl"),
+        };
+        let mut printer = LineStreamPrinter::new();
+        let end = gate.approve(&mut printer, &store, "bob").unwrap();
+
+        assert!(matches!(end, GateEnd::Moved), "not an approval of its own");
+        let decisions = store.load(&record.id).unwrap().gate_decisions;
+        assert_eq!(decisions.len(), 1, "applied once: {decisions:?}");
+        assert_eq!(decisions[0].approver.as_deref(), Some("alice"));
+    }
+
+    /// With the gate still parked, `a` is this prompt's own approval.
+    #[test]
+    fn an_approve_with_the_gate_still_parked_is_this_prompts() {
+        let dir = tempdir().unwrap();
+        let (store, record) = parked_at_gate(dir.path());
+        let gate = GatePrompt {
+            run_id: &record.id,
+            record: &record,
+            step_id: "gate",
+            prompt: "Ship?",
+            step_results_log: &dir.path().join("step_results.jsonl"),
+        };
+        let mut printer = LineStreamPrinter::new();
+        let end = gate.approve(&mut printer, &store, "bob").unwrap();
+        assert!(matches!(
+            end,
+            GateEnd::Outcome(AttachOutcome::Approved { ref awaited_step_id }) if awaited_step_id == "gate"
+        ));
+    }
+
+    #[test]
+    fn moved_note_names_the_decision_its_actor_and_how_the_run_ended() {
+        let dir = tempdir().unwrap();
+        let (store, record) = parked_at_gate(dir.path());
+        assert!(gate_still_parked(&record, Some("gate")));
+
+        // A legacy rejection: its cleanup marker says who.
+        store
+            .reject_gate(&record.id, "carol", "not today", Utc::now(), Some("gate"))
+            .unwrap();
+        let rejected = store.load(&record.id).unwrap();
+        assert!(!gate_still_parked(&rejected, Some("gate")));
+        assert_eq!(
+            gate_moved_note(&store, &rejected, "gate", record.awaiting_since),
+            "gate `gate` was rejected elsewhere by carol (via human): not today"
+        );
+
+        // Recorded for a runner, not applied yet.
+        let mut decided = record.clone();
+        decided.status = rupu_orchestrator::RunStatus::Running;
+        decided.awaiting.clear();
+        decided.sync_awaiting_compat();
+        decided.gate_decisions = vec![rupu_orchestrator::runs::GateDecision {
+            step_id: "gate".into(),
+            verdict: rupu_orchestrator::runs::GateVerdict::Approved,
+            via: "timeout".into(),
+            approver: None,
+            reason: None,
+            decided_at: Utc::now(),
+        }];
+        assert_eq!(
+            gate_moved_note(&store, &decided, "gate", record.awaiting_since),
+            "gate `gate` was approved elsewhere (via timeout)"
+        );
+
+        // Applied already, by a runner faster than the watch: the gate's
+        // decision row says who. One from before the gate parked does not.
+        let mut completed = record.clone();
+        completed.status = rupu_orchestrator::RunStatus::Completed;
+        completed.awaiting.clear();
+        completed.sync_awaiting_compat();
+        let row = |approver: &str| {
+            let mut result = rupu_orchestrator::runner::gate_decision_result(
+                "gate",
+                "approved",
+                "human",
+                Some(approver),
+                None,
+                None,
+            );
+            result.run_id = record.id.clone();
+            rupu_orchestrator::runs::StepResultRecord::from(&result)
+        };
+        store.append_step_result(&record.id, &row("dave")).unwrap();
+        assert_eq!(
+            gate_moved_note(&store, &completed, "gate", record.awaiting_since),
+            "gate `gate` was approved elsewhere by dave (via human)"
+        );
+        assert_eq!(
+            gate_moved_note(
+                &store,
+                &completed,
+                "gate",
+                Some(Utc::now() + chrono::Duration::hours(1))
+            ),
+            "the run ended `completed` while gate `gate` waited"
+        );
+
+        let mut cancelled = record.clone();
+        cancelled.status = rupu_orchestrator::RunStatus::Cancelled;
+        cancelled.error_message = Some("cancelled by operator".into());
+        assert_eq!(
+            moved_note(&cancelled, "gate", None),
+            "the run was cancelled elsewhere while gate `gate` waited: cancelled by operator"
+        );
+    }
+
+    /// The takeover clock runs only once armed, only while a recorded
+    /// decision has no runner and no resume request, and restarts when
+    /// either shows up.
+    #[test]
+    fn orphan_watch_fires_only_for_an_unattended_decision() {
+        let dir = tempdir().unwrap();
+        let (store, record) = parked_at_gate(dir.path());
+        store
+            .approve_gate(&record.id, "alice", Utc::now(), Some("gate"))
+            .unwrap();
+        let decided = store.load(&record.id).unwrap();
+
+        let mut disabled = OrphanWatch::new(false);
+        disabled.arm();
+        disabled.since = Some(Instant::now() - TAKE_OVER_GRACE);
+        assert!(
+            !disabled.tick(&store, &decided),
+            "a watcher never takes over"
+        );
+
+        let mut watch = OrphanWatch::new(true);
+        assert!(!watch.tick(&store, &decided), "inert until armed");
+        watch.arm();
+        assert!(!watch.tick(&store, &decided), "the grace starts now");
+        watch.since = Some(Instant::now() - TAKE_OVER_GRACE);
+        assert!(
+            watch.tick(&store, &decided),
+            "nothing came within the grace"
+        );
+
+        let mut requested = decided.clone();
+        requested.resume_requested_at = Some(Utc::now());
+        assert!(!watch.tick(&store, &requested), "a resume worker is coming");
+        assert!(watch.since.is_none(), "and the clock restarts");
+
+        let mut running = decided.clone();
+        running.runner_pid = Some(std::process::id());
+        let _runner = store.register_runner(&running.id);
+        watch.since = Some(Instant::now() - TAKE_OVER_GRACE);
+        assert!(!watch.tick(&store, &running), "a live runner applies it");
     }
 
     #[test]

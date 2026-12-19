@@ -526,6 +526,38 @@ step's work.
 A gate's decision is available downstream as `steps.<gate-id>.decision`
 (already parsed — no `fromjson` needed).
 
+#### Deciding a gate while `rupu workflow run` waits on it
+
+`rupu workflow run` shows an inline prompt (`[a/r/v/q]`) when the run parks at
+a gate. While it waits, it also watches the run record (every 250 ms). If the
+gate is decided somewhere else — `rupu workflow approve|reject|cancel` in
+another terminal, the CP, its gate sweep — or the run ends, the prompt stops,
+prints one line saying what happened (who decided, and how, when the record
+says), and carries on from that decision:
+
+- **approved, or a path-scoped rejection**: the decider's own runner applies
+  it (`rupu workflow approve` resumes the run itself; the CP's resume worker
+  spawns `workflow resume`), and the waiting `rupu workflow run` follows the
+  run to its end and exits with its final status. If nothing picks the
+  decision up within 3 seconds — no live runner, no resume requested — the
+  waiting `rupu workflow run` applies it itself, as if it had been decided
+  inline. Either way the decision is applied once: the store records the
+  first decision under the run lock, and only one runner can claim the run.
+- **rejected (single-path run)**: it reports the rejection and exits 0, as an
+  inline reject does.
+- **cancelled**, or the run **failed**: it reports the final status and exits 1.
+
+An answer typed at the prompt after the gate was already decided elsewhere is
+refused by the store and reported, never applied a second time.
+
+The prompt reads a key when stdin is a terminal and a line otherwise. A stdin
+that stays open without answering (a pipe nobody writes to) is simply waited
+on — the watch above is what ends that wait. A stdin at end-of-file
+(`< /dev/null`, which is how detached launchers such as `cp serve` start
+`rupu workflow run --plain`) can answer nothing, so the prompt says the gate
+stays parked, names the commands that decide it, and detaches: it neither
+blocks nor decides.
+
 #### Unattended timeout routing requires `rupu cp serve`
 
 **`timeout_seconds` and `on_timeout` are only acted on by a running
