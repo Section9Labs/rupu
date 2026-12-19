@@ -5887,8 +5887,14 @@ async fn execute_workflow_invocation(
             view_mode: ctx.live_view,
             suppress_done_line: print_summary,
             pricing: cfg.pricing.clone(),
+            // This invocation owns the run: a gate decided elsewhere that
+            // nothing applies is applied here (`AttachOutcome::TakeOver`).
+            take_over_decisions: true,
         };
         let mut current_runner = runner_task;
+        // Whether `current_runner` is a takeover's (`AttachOutcome::TakeOver`),
+        // which may find the run already claimed by the decider's runner.
+        let mut current_is_takeover = false;
         let mut current_run_id = rid.clone();
         let shared_printer = ctx.shared_printer.clone();
 
@@ -5963,6 +5969,19 @@ async fn execute_workflow_invocation(
 
             let result = match current_runner.await {
                 Ok(Ok(result)) => result,
+                // A takeover whose claim lost to the decider's own runner —
+                // it ran (or is running) the run in its process. The printer
+                // followed the run there; its record is the outcome.
+                Ok(Err(e)) if current_is_takeover && lost_the_run_to_another_runner(&e) => {
+                    OrchestratorRunResult {
+                        step_results: Vec::new(),
+                        run_id: current_run_id.clone(),
+                        awaiting: None,
+                        // Handed off to a runner whose pid this process never
+                        // learned: `outcome_from_record` reads the record.
+                        handed_off_to: Some(0),
+                    }
+                }
                 // The printer has finished; the shared summary below still
                 // prints before the runner's error propagates (the printer's
                 // own failure line above keeps the `error:` text).
@@ -5974,8 +5993,12 @@ async fn execute_workflow_invocation(
             };
 
             match outcome {
+                // The run may have ended in another process — a gate decided
+                // elsewhere and applied by the decider's runner, a cancel —
+                // after this process's runner parked or handed off: the
+                // record, not that stale result, is the outcome.
                 AttachOutcome::Done | AttachOutcome::Detached => {
-                    break Ok(result);
+                    break outcome_from_record(&run_store_for_resume, &current_run_id, result);
                 }
                 // A legacy reject finalized the run. A path-scoped run's
                 // (spec §7) is a decision a runner applies — pruning only the
@@ -5991,11 +6014,24 @@ async fn execute_workflow_invocation(
                 AttachOutcome::Cancelled => {
                     unreachable!("cancelled outcome is handled before join")
                 }
-                outcome @ (AttachOutcome::Approved { .. } | AttachOutcome::Rejected) => {
-                    let awaited_step_id = match outcome {
-                        AttachOutcome::Approved { awaited_step_id } => awaited_step_id,
-                        _ => String::new(),
+                // An inline decision — or a decision recorded elsewhere that
+                // nothing else is applying (`TakeOver`) — is applied by
+                // resuming the run here. A takeover adds no decision of its
+                // own (`awaited_step_id` empty: `ResumeState::from_decisions`),
+                // so the recorded one is applied once; and the resume claims
+                // the run (`RunStore::claim_runner`), so a decider's runner
+                // that got there first keeps it and this one follows.
+                outcome @ (AttachOutcome::Approved { .. }
+                | AttachOutcome::Rejected
+                | AttachOutcome::TakeOver { .. }) => {
+                    let (awaited_step_id, seen_step_results) = match outcome {
+                        AttachOutcome::Approved { awaited_step_id } => (awaited_step_id, None),
+                        AttachOutcome::TakeOver { seen_step_results } => {
+                            (String::new(), Some(seen_step_results))
+                        }
+                        _ => (String::new(), None),
                     };
+                    current_is_takeover = seen_step_results.is_some();
                     // Unreadable step results end the invocation like a
                     // runner error — through the summary and the
                     // portable-metadata persist below, not an early return.
@@ -6072,11 +6108,13 @@ async fn execute_workflow_invocation(
                     current_run_id = result.run_id.clone();
                     attach_opts = crate::output::workflow_printer::AttachOpts {
                         skip_header: true,
-                        skip_count: prior_count,
+                        // A takeover's printer already showed what it saw.
+                        skip_count: seen_step_results.unwrap_or(prior_count),
                         live_event_hook: ctx.live_event_hook.clone(),
                         view_mode: ctx.live_view,
                         suppress_done_line: print_summary,
                         pricing: cfg.pricing.clone(),
+                        take_over_decisions: true,
                     };
                     let _ = result;
                 }
@@ -6174,6 +6212,73 @@ async fn finish_operator_cancel(
         backend_id: Some(prepared.backend_id.clone()),
         worker_id: prepared.worker_id.clone(),
     })
+}
+
+/// Whether a resume's runner refused because another runner has the run:
+/// it finished it meanwhile (`RunAlreadyFinished`), or holds its execution
+/// lease and is about to claim it (the lease is taken before
+/// `RunStore::claim_runner` records the runner, so a resume arriving in
+/// between sees `WouldBlock` rather than a live runner to hand off to).
+fn lost_the_run_to_another_runner(e: &RunWfErr) -> bool {
+    match e {
+        RunWfErr::RunAlreadyFinished { .. } => true,
+        RunWfErr::Io(io) => io.kind() == io::ErrorKind::WouldBlock,
+        _ => false,
+    }
+}
+
+/// The invocation's outcome for a run whose last stretch did not run in
+/// this process's runner: it parked at a gate (and the gate was then
+/// decided, or the run cancelled, in another process while the attach
+/// followed it), or it handed the run off to another process's runner.
+/// The record's status decides, as a run that went that way here would
+/// have: completed — or rejected, as an inline reject ends — is `Ok`;
+/// failed and cancelled are the errors (exit 1) a runner of this process
+/// would have returned. A run still parked (the operator detached) or
+/// still running elsewhere keeps the result it has.
+fn outcome_from_record(
+    store: &rupu_orchestrator::RunStore,
+    run_id: &str,
+    result: OrchestratorRunResult,
+) -> anyhow::Result<OrchestratorRunResult> {
+    use rupu_orchestrator::RunStatus;
+    if result.awaiting.is_none() && result.handed_off_to.is_none() {
+        return Ok(result);
+    }
+    let Ok(record) = store.load(run_id) else {
+        return Ok(result);
+    };
+    let reason = record.error_message.clone().unwrap_or_default();
+    match record.status {
+        RunStatus::Completed | RunStatus::Rejected => {
+            let step_results = store
+                .read_step_results(run_id)
+                .map(|records| {
+                    records
+                        .iter()
+                        .map(rupu_orchestrator::StepResult::from)
+                        .collect()
+                })
+                .unwrap_or(result.step_results);
+            Ok(OrchestratorRunResult {
+                step_results,
+                run_id: result.run_id,
+                awaiting: None,
+                handed_off_to: result.handed_off_to,
+            })
+        }
+        RunStatus::Failed => Err(anyhow::anyhow!("workflow run {run_id} failed: {reason}")),
+        RunStatus::Cancelled => {
+            Err(
+                anyhow::Error::new(RunWorkflowError::RunCancelled { aborted: 0 })
+                    .context(format!("workflow run {run_id} was cancelled: {reason}")),
+            )
+        }
+        RunStatus::AwaitingApproval
+        | RunStatus::Running
+        | RunStatus::Pending
+        | RunStatus::Paused => Ok(result),
+    }
 }
 
 /// The attach loop's printer ending as the loop acts on it: its outcome,

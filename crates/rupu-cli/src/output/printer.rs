@@ -911,14 +911,25 @@ impl LineStreamPrinter {
         self.print_rail_only();
     }
 
-    /// `├─ ⏸ <step_id>` + prompt + options.
+    /// `├─ ⏸ <step_id>` + prompt + options, then the operator's key —
+    /// while `watch` says the question still stands.
     ///
-    /// Reads a single keypress via crossterm raw mode. Falls back to
-    /// line-buffered read when stdin is not a TTY (CI / piped).
-    /// Echoes the chosen character and emits a newline.
-    /// Returns `'a'`, `'r'`, `'v'`, `'q'`, or another typed char. Ctrl-C
-    /// and Esc map to `'q'`.
-    pub fn approval_prompt(&mut self, step_id: &str, prompt: &str) -> io::Result<char> {
+    /// Reads a single keypress via crossterm raw mode when stdin is a TTY,
+    /// otherwise a line (its first character) from the process's one stdin
+    /// reader ([`stdin_lines`]). Either way `watch` is called about every
+    /// [`PROMPT_WATCH_POLL`] while nothing has been typed: the moment it
+    /// returns `Some`, the prompt ends with [`Prompted::Stopped`] and no key
+    /// is read for it (a gate decided in another process, a run that ended).
+    ///
+    /// The answer is `Some(ch)`: `'a'`, `'r'`, `'v'`, `'q'`, or another typed
+    /// char (a blank line is `'q'`; Ctrl-C and Esc map to `'q'`). `None`
+    /// means stdin is closed (EOF): nobody can answer here.
+    pub fn approval_prompt_watched<S>(
+        &mut self,
+        step_id: &str,
+        prompt: &str,
+        watch: &mut dyn FnMut() -> Option<S>,
+    ) -> io::Result<Prompted<Option<char>, S>> {
         // Suspend the ticker — it could overwrite the inline `[a/r/v/q]:`
         // tail or eat the user's typed character before crossterm reads it.
         // We're paused waiting on input; nothing's happening that needs a
@@ -957,29 +968,76 @@ impl LineStreamPrinter {
         let _ = palette::write_bold_colored(&mut b, "[a/r/v/q]: ", AWAITING);
         self.out_partial(&b);
 
-        let ch = if io::stdin().is_terminal() {
-            read_single_key()?
+        let answer = if io::stdin().is_terminal() {
+            match read_single_key_watched(watch)? {
+                Prompted::Answer(ch) => Prompted::Answer(Some(ch)),
+                Prompted::Stopped(s) => Prompted::Stopped(s),
+            }
         } else {
-            read_line_first_char()?
+            match read_stdin_line_watched(watch)? {
+                Prompted::Answer(Some(line)) => {
+                    Prompted::Answer(Some(line.trim().chars().next().unwrap_or('q')))
+                }
+                Prompted::Answer(None) => Prompted::Answer(None),
+                Prompted::Stopped(s) => Prompted::Stopped(s),
+            }
         };
 
-        // Echo the chosen character and a newline.
-        let mut echo = String::new();
-        let _ = palette::write_bold_colored(&mut echo, &ch.to_string(), AWAITING);
-        self.out(&echo);
-        Ok(ch)
+        match &answer {
+            // Echo the chosen character and a newline.
+            Prompted::Answer(Some(ch)) => {
+                let mut echo = String::new();
+                let _ = palette::write_bold_colored(&mut echo, &ch.to_string(), AWAITING);
+                self.out(&echo);
+            }
+            // End the `[a/r/v/q]: ` line so what the caller prints next
+            // starts on its own.
+            Prompted::Answer(None) | Prompted::Stopped(_) => self.out(""),
+        }
+        Ok(answer)
     }
 
-    /// Optional reason prompt for reject. Returns the typed line.
-    /// Line-buffered: the user really does need to type a sentence here.
-    pub fn reject_reason_prompt(&mut self) -> io::Result<String> {
+    /// Optional reason prompt for reject, watched like
+    /// [`approval_prompt_watched`](Self::approval_prompt_watched). Returns
+    /// the typed line (empty to skip, and at EOF), or `None` when the
+    /// operator backed out with Esc / Ctrl-C (a TTY only): no reject.
+    pub fn reject_reason_prompt_watched<S>(
+        &mut self,
+        watch: &mut dyn FnMut() -> Option<S>,
+    ) -> io::Result<Prompted<Option<String>, S>> {
+        let tty = io::stdin().is_terminal();
         let mut b = String::new();
         self.push_content_prefix(&mut b);
-        b.push_str("Reason (optional, Enter to skip): ");
+        b.push_str(if tty {
+            "Reason (optional, Enter to skip, Esc to go back): "
+        } else {
+            "Reason (optional, Enter to skip): "
+        });
         self.out_partial(&b);
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        Ok(line.trim().to_string())
+        let answer = if tty {
+            read_tty_line_watched(watch)?
+        } else {
+            match read_stdin_line_watched(watch)? {
+                Prompted::Answer(line) => {
+                    Prompted::Answer(Some(line.unwrap_or_default().trim().to_string()))
+                }
+                Prompted::Stopped(s) => Prompted::Stopped(s),
+            }
+        };
+        // The prompt line is still open: a TTY line is typed in raw mode (no
+        // echoed newline), a piped one is never echoed at all.
+        self.out("");
+        Ok(answer)
+    }
+
+    /// One amber `│  ↳ <text>` line under the gate: what became of a prompt
+    /// that ended without an answer typed here.
+    pub fn gate_note(&mut self, text: &str) {
+        self.stop_ticker();
+        let mut b = String::new();
+        self.push_content_prefix(&mut b);
+        let _ = palette::write_colored(&mut b, &format!("↳ {text}"), AWAITING);
+        self.out(&b);
     }
 
     /// Pretty-print a slice of `FindingRecord`s grouped by source step.
@@ -1490,37 +1548,166 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Read a single keypress from stdin using crossterm raw mode.
-/// No Enter required. Ctrl-C / Esc map to `'q'`.
-fn read_single_key() -> io::Result<char> {
-    terminal::enable_raw_mode()?;
-    let result = loop {
-        match event::read()? {
-            Event::Key(key) => {
-                let ch = match key.code {
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => 'q',
-                    KeyCode::Esc => 'q',
-                    KeyCode::Char(c) => c,
-                    KeyCode::Enter => '\n',
-                    _ => continue,
-                };
-                break ch;
-            }
-            _ => continue,
-        }
-    };
-    terminal::disable_raw_mode()?;
-    Ok(result)
+/// How often a watched prompt calls its `watch` while nothing is typed.
+pub const PROMPT_WATCH_POLL: Duration = Duration::from_millis(250);
+
+/// What a watched prompt ended with: the operator's answer, or what its
+/// `watch` returned when the question stopped standing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prompted<T, S> {
+    Answer(T),
+    Stopped(S),
 }
 
-/// Fallback: read a line, return its first char (or `'q'` on EOF / blank).
-fn read_line_first_char() -> io::Result<char> {
-    let mut line = String::new();
-    let n = io::stdin().read_line(&mut line)?;
-    if n == 0 {
-        return Ok('q');
+/// Raw mode for the span of one watched TTY read, left however the read
+/// ends — an answer, a stop, or an error.
+struct RawMode;
+
+impl RawMode {
+    fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        Ok(Self)
     }
-    Ok(line.trim().chars().next().unwrap_or('q'))
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// One keypress from the TTY in crossterm raw mode (no Enter needed;
+/// Ctrl-C / Esc map to `'q'`), polled so `watch` runs between polls.
+fn read_single_key_watched<S>(
+    watch: &mut dyn FnMut() -> Option<S>,
+) -> io::Result<Prompted<char, S>> {
+    let _raw = RawMode::enter()?;
+    loop {
+        if let Some(stop) = watch() {
+            return Ok(Prompted::Stopped(stop));
+        }
+        if !event::poll(PROMPT_WATCH_POLL)? {
+            continue;
+        }
+        if let Event::Key(key) = event::read()? {
+            let ch = match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => 'q',
+                KeyCode::Esc => 'q',
+                KeyCode::Char(c) => c,
+                KeyCode::Enter => '\n',
+                _ => continue,
+            };
+            return Ok(Prompted::Answer(ch));
+        }
+    }
+}
+
+/// A line typed on the TTY in raw mode (echoed as typed, Backspace
+/// erases), polled so `watch` runs between polls. `None` when the operator
+/// backs out with Esc / Ctrl-C.
+fn read_tty_line_watched<S>(
+    watch: &mut dyn FnMut() -> Option<S>,
+) -> io::Result<Prompted<Option<String>, S>> {
+    let _raw = RawMode::enter()?;
+    let mut line = String::new();
+    let mut stdout = io::stdout();
+    loop {
+        if let Some(stop) = watch() {
+            return Ok(Prompted::Stopped(stop));
+        }
+        if !event::poll(PROMPT_WATCH_POLL)? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        match key.code {
+            KeyCode::Enter => return Ok(Prompted::Answer(Some(line.trim().to_string()))),
+            KeyCode::Esc => return Ok(Prompted::Answer(None)),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok(Prompted::Answer(None));
+            }
+            KeyCode::Backspace if line.pop().is_some() => {
+                let _ = write!(stdout, "\u{8} \u{8}");
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                line.push(c);
+                let _ = write!(stdout, "{c}");
+            }
+            _ => {}
+        }
+        let _ = stdout.flush();
+    }
+}
+
+/// One line read from stdin by the process's one reader thread.
+enum StdinLine {
+    Line(String),
+    Eof,
+    Failed(io::Error),
+}
+
+/// The process's one stdin reader, started by the first watched prompt
+/// that reads a non-TTY stdin. A blocking `read_line` can't be given up
+/// on, so it runs on its own thread, handing each line over a channel that
+/// a prompt waits on with a timeout — and a prompt that stops (its gate
+/// decided elsewhere) leaves the read in flight for the next prompt rather
+/// than losing what it reads. The thread ends at EOF or a read error;
+/// every later receive is then `Disconnected`, read as EOF.
+fn stdin_lines() -> &'static std::sync::Mutex<std::sync::mpsc::Receiver<StdinLine>> {
+    use std::io::BufRead as _;
+    static LINES: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<StdinLine>>> =
+        std::sync::OnceLock::new();
+    LINES.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rupu-stdin".into())
+            .spawn(move || loop {
+                let mut line = String::new();
+                let read = io::stdin().lock().read_line(&mut line);
+                let (msg, last) = match read {
+                    Ok(0) => (StdinLine::Eof, true),
+                    Ok(_) => (StdinLine::Line(line), false),
+                    Err(e) => (StdinLine::Failed(e), true),
+                };
+                if tx.send(msg).is_err() || last {
+                    break;
+                }
+            });
+        if let Err(e) = spawned {
+            // No reader: every prompt then reads EOF (the sender is gone).
+            tracing::warn!(error = %e, "could not start the stdin reader");
+        }
+        std::sync::Mutex::new(rx)
+    })
+}
+
+/// The next stdin line (`None` at EOF), waited for in
+/// [`PROMPT_WATCH_POLL`] slices so `watch` runs between them.
+fn read_stdin_line_watched<S>(
+    watch: &mut dyn FnMut() -> Option<S>,
+) -> io::Result<Prompted<Option<String>, S>> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let lines = stdin_lines()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(stop) = watch() {
+            return Ok(Prompted::Stopped(stop));
+        }
+        match lines.recv_timeout(PROMPT_WATCH_POLL) {
+            Ok(StdinLine::Line(line)) => return Ok(Prompted::Answer(Some(line))),
+            Ok(StdinLine::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                return Ok(Prompted::Answer(None));
+            }
+            Ok(StdinLine::Failed(e)) => return Err(e),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

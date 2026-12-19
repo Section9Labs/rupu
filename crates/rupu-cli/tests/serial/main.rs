@@ -246,6 +246,7 @@ mod coverage_audit_cli;
 mod customer_cli;
 mod customer_layer;
 mod engagement_resume;
+mod gate_prompt_out_of_band;
 mod home_isolation;
 mod host_local;
 mod launch_kinds;
