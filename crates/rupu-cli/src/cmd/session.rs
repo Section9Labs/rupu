@@ -9336,18 +9336,24 @@ fn selected_session_reads(
     .into_iter()
     .filter(|(name, introduced)| {
         if version.is_some_and(|v| v >= *introduced) {
-            declared.is_some_and(|entries| entries.iter().any(|entry| {
-                entry.as_str() == *name || entry == "*"
-                    || entry.strip_suffix(".*").is_some_and(|namespace| {
-                        name.strip_prefix(namespace).is_some_and(|rest| rest.starts_with('.'))
-                    })
-            }))
+            declared.is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.as_str() == *name
+                        || entry == "*"
+                        || entry.strip_suffix(".*").is_some_and(|namespace| {
+                            name.strip_prefix(namespace)
+                                .is_some_and(|rest| rest.starts_with('.'))
+                        })
+                })
+            })
         } else {
             // Old frozen wildcards cannot acquire a newly introduced reader.
             // A deliberate settings revision may select its exact name.
-            settings.revision > 0 && settings.tools.as_ref().is_some_and(|entries| {
-                entries.iter().any(|entry| entry.as_str() == *name)
-            })
+            settings.revision > 0
+                && settings
+                    .tools
+                    .as_ref()
+                    .is_some_and(|entries| entries.iter().any(|entry| entry.as_str() == *name))
         }
     })
     .map(|(name, _)| name.to_owned())

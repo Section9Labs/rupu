@@ -265,7 +265,11 @@ async fn workflow_messaging_false_turns_its_steps_off() {
         naming: None,
     };
     let res = run_workflow(opts).await.unwrap();
-    assert!(res.step_results.iter().all(|s| s.success), "{:#?}", res.step_results);
+    assert!(
+        res.step_results.iter().all(|s| s.success),
+        "{:#?}",
+        res.step_results
+    );
 
     let requests = requests.lock().unwrap().clone();
     let tools: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();

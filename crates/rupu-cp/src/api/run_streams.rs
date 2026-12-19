@@ -206,7 +206,11 @@ fn run_process_running(
 ) -> bool {
     let live = |pid: Option<u32>| pid.is_some_and(rupu_orchestrator::runs::pid_is_running);
     match runs.load(parent) {
-        Ok(rec) if !rec.workflow_name.starts_with(rupu_orchestrator::AGENT_RUN_PREFIX) => {
+        Ok(rec)
+            if !rec
+                .workflow_name
+                .starts_with(rupu_orchestrator::AGENT_RUN_PREFIX) =>
+        {
             matches!(
                 rec.status,
                 rupu_orchestrator::RunStatus::Running | rupu_orchestrator::RunStatus::Pending
@@ -243,8 +247,8 @@ fn continued_run(global: &std::path::Path, id: &str) -> ApiResult<ContinuedRun> 
         )
     } else if crate::host::connector::valid_run_id(id) {
         let transcript = agent_run_transcript(global, id).ok_or_else(not_found)?;
-        let running = run_process_running(global, &runs, id)
-            .then(|| "it is still running".to_string());
+        let running =
+            run_process_running(global, &runs, id).then(|| "it is still running".to_string());
         (transcript, running)
     } else {
         return Err(ApiError::bad_request(format!(
@@ -3372,6 +3376,9 @@ mod tests {
         .expect("ok");
 
         assert_eq!(rows.len(), 1, "only the Aug 10 cycle falls in range");
-        assert_eq!(rows[0]["started_at"], serde_json::json!(day(10).to_rfc3339()));
+        assert_eq!(
+            rows[0]["started_at"],
+            serde_json::json!(day(10).to_rfc3339())
+        );
     }
 }

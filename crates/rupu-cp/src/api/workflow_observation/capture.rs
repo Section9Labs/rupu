@@ -275,14 +275,32 @@ pub(super) fn capture_mode(
     let mut builder = Builder::new();
     let mut evidence = serde_json::Map::new();
     let source = input.read("workflow.yaml", 1024 * 1024, false)?;
-    let origin = input.read_optional("webhook_origin.json", super::super::workflow_webhook_origin::MAX_ORIGIN)?;
+    let origin = input.read_optional(
+        "webhook_origin.json",
+        super::super::workflow_webhook_origin::MAX_ORIGIN,
+    )?;
     let origin_source = if origin.bytes().is_some() {
-        input.read_optional("workflow.yaml", super::super::workflow_webhook_origin::MAX_SOURCE)?
-    } else { super::input::OptionalRead::Missing };
+        input.read_optional(
+            "workflow.yaml",
+            super::super::workflow_webhook_origin::MAX_SOURCE,
+        )?
+    } else {
+        super::input::OptionalRead::Missing
+    };
     let origin_evidence = match &origin {
-        super::input::OptionalRead::Unavailable => super::super::workflow_webhook_origin::unavailable(),
-        _ if origin_source.bytes().is_some() && origin_source.bytes() != source.as_ref().map(|r| r.bytes.as_slice()) => super::super::workflow_webhook_origin::unavailable(),
-        _ => super::super::workflow_webhook_origin::project(&opened.run, origin.bytes(), origin_source.bytes()),
+        super::input::OptionalRead::Unavailable => {
+            super::super::workflow_webhook_origin::unavailable()
+        }
+        _ if origin_source.bytes().is_some()
+            && origin_source.bytes() != source.as_ref().map(|r| r.bytes.as_slice()) =>
+        {
+            super::super::workflow_webhook_origin::unavailable()
+        }
+        _ => super::super::workflow_webhook_origin::project(
+            &opened.run,
+            origin.bytes(),
+            origin_source.bytes(),
+        ),
     };
     super::super::workflow_webhook_origin::attach(&mut run_value, &origin_evidence);
     let source_info = match source {

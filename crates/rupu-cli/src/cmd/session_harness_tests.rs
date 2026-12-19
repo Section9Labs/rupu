@@ -661,12 +661,21 @@ async fn private_approval_handoff_allows_exact_ask_preparation_without_worker() 
         Some(rupu_agent::builtin::SESSION_TOOLS_PRESET)
     );
     let empty_request = args(&[
-        "--mode", "ask", "--provider", "openai", "--model", "fixture-model",
-        "--workspace-id", &ws.id, "--mcp-tools", "[]", "--no-tools",
+        "--mode",
+        "ask",
+        "--provider",
+        "openai",
+        "--model",
+        "fixture-model",
+        "--workspace-id",
+        &ws.id,
+        "--mcp-tools",
+        "[]",
+        "--no-tools",
     ]);
-    let (empty, _) = prepare_start_with_approval(
-        &empty_request, global.clone(), project, true,
-    ).await.unwrap();
+    let (empty, _) = prepare_start_with_approval(&empty_request, global.clone(), project, true)
+        .await
+        .unwrap();
     assert_eq!(empty.agent_tools, Some(Vec::new()));
     assert_eq!(empty.scoped_reads_version, Some(2));
     assert_eq!(empty.written_version(), 6);
@@ -676,7 +685,6 @@ async fn private_approval_handoff_allows_exact_ask_preparation_without_worker() 
     assert!(record.runs.is_empty());
     assert!(!global.join("sessions").join(&record.session_id).exists());
 }
-
 
 #[test]
 fn tool_ceiling_cli_is_exact_optional_and_rejects_invalid_before_preparation() {
@@ -883,7 +891,9 @@ fn project_note_readers_require_current_creation_or_deliberate_exact_selection()
     let inherited = vec!["*".into(), "project.*".into(), "project.notes.*".into()];
     for version in [None, Some(1), Some(99)] {
         let selected = selected_session_reads(version, Some(&inherited), &settings);
-        assert!(!selected.iter().any(|name| name.starts_with("project.notes.")));
+        assert!(!selected
+            .iter()
+            .any(|name| name.starts_with("project.notes.")));
     }
     let selected = selected_session_reads(Some(2), Some(&inherited), &settings);
     assert!(selected.iter().any(|name| name == "project.notes.list"));

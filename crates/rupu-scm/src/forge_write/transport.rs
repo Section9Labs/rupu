@@ -106,7 +106,8 @@ impl ForgeSession {
             .headers(self.auth.clone());
         if self.provider == IssueTracker::Github
             && path.starts_with("/repos/")
-            && path.split('/').nth(4) == Some("actions") {
+            && path.split('/').nth(4) == Some("actions")
+        {
             req = req.header("X-GitHub-Api-Version", "2022-11-28");
         }
         if let Some(body) = payload {
@@ -155,8 +156,7 @@ impl ForgeSession {
         if validation.action == ForgeAction::WorkflowDispatch {
             request = request.header("X-GitHub-Api-Version", "2022-11-28");
         }
-        let request = request.build()
-            .map_err(|_| ForgeError::invalid())?;
+        let request = request.build().map_err(|_| ForgeError::invalid())?;
         Ok(Box::new(Mutation {
             session: self,
             request,
@@ -181,7 +181,9 @@ async fn bounded(mut response: reqwest::Response) -> Result<(Value, bool), ()> {
     if bytes.is_empty() {
         Ok((Value::Null, true))
     } else {
-        serde_json::from_slice(&bytes).map(|value| (value, false)).map_err(|_| ())
+        serde_json::from_slice(&bytes)
+            .map(|value| (value, false))
+            .map_err(|_| ())
     }
 }
 pub(crate) struct Validation {
@@ -233,8 +235,16 @@ impl PreparedMutation for Mutation {
             if value.get("id").is_some()
                 || value.get("data").is_some_and(|v| !v.is_null())
                 || (self.validation.action == ForgeAction::WorkflowDispatch
-                    && ["workflow_run_id", "run_url", "html_url", "run_id", "check_suite_id", "workflow_runs"]
-                        .iter().any(|key| value.get(key).is_some()))
+                    && [
+                        "workflow_run_id",
+                        "run_url",
+                        "html_url",
+                        "run_id",
+                        "check_suite_id",
+                        "workflow_runs",
+                    ]
+                    .iter()
+                    .any(|key| value.get(key).is_some()))
                 || (self.validation.action == ForgeAction::BranchCreate
                     && ["ref", "name", "commit", "object"]
                         .iter()
@@ -295,7 +305,9 @@ fn id(v: &Value) -> Option<String> {
 impl Validation {
     fn accept(&self, v: &Value, status: u16) -> Option<Value> {
         if self.action == ForgeAction::WorkflowDispatch {
-            if self.provider != IssueTracker::Github || status != 204 || !v.is_null() { return None; }
+            if self.provider != IssueTracker::Github || status != 204 || !v.is_null() {
+                return None;
+            }
             let mut result = self.workflow_dispatch.clone()?;
             result["effect"] = json!("provider_acknowledged");
             result["verification"] = json!("not_performed");
@@ -972,12 +984,16 @@ mod tests {
     fn workflow_dispatch_accepts_only_empty_204_without_run_identity() {
         let mut check = validation("https://api.github.com".into());
         check.action = ForgeAction::WorkflowDispatch;
-        check.workflow_dispatch = Some(json!({"workflow_id":"42","ref_name":"main","ref_kind":"branch","ref_sha":"a".repeat(40),"provider_project_id":"1"}));
+        check.workflow_dispatch = Some(
+            json!({"workflow_id":"42","ref_name":"main","ref_kind":"branch","ref_sha":"a".repeat(40),"provider_project_id":"1"}),
+        );
         let result = check.accept(&Value::Null, 204).unwrap();
         assert_eq!(result["verification"], "not_performed");
         assert!(result.get("run_id").is_none() && result.get("resource_id").is_none());
         assert!(check.accept(&json!({"id":123}), 200).is_none());
-        assert!(check.accept(&json!({"error":"contradiction"}), 204).is_none());
+        assert!(check
+            .accept(&json!({"error":"contradiction"}), 204)
+            .is_none());
         assert!(check.accept(&Value::Null, 202).is_none());
         check.provider = IssueTracker::Gitlab;
         assert!(check.accept(&Value::Null, 204).is_none());
@@ -988,11 +1004,20 @@ mod tests {
         crate::install_default_crypto_provider();
         let server = MockServer::start_async().await;
         for (path, body, expected_empty) in [("/empty", "", true), ("/null", "null", false)] {
-            let read = server.mock(|when, then| { when.method(GET).path(path); then.status(200).body(body); });
-            let response = http("github", Arc::new(rupu_netflow::NullSink)).unwrap().get(server.url(path)).send().await.unwrap();
+            let read = server.mock(|when, then| {
+                when.method(GET).path(path);
+                then.status(200).body(body);
+            });
+            let response = http("github", Arc::new(rupu_netflow::NullSink))
+                .unwrap()
+                .get(server.url(path))
+                .send()
+                .await
+                .unwrap();
             let (value, empty) = bounded(response).await.unwrap();
-            assert!(value.is_null()); assert_eq!(empty, expected_empty); read.assert_hits(1);
+            assert!(value.is_null());
+            assert_eq!(empty, expected_empty);
+            read.assert_hits(1);
         }
     }
-
 }

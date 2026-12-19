@@ -799,15 +799,13 @@ async fn an_id_two_workspaces_share_needs_ws_id() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    let tags_of = |ws: &'static str| {
-        async move {
-            let v: serde_json::Value = get(format!("/api/findings/fnd_dup?ws_id={ws}"))
-                .await
-                .json()
-                .await
-                .unwrap();
-            v["tags"].clone()
-        }
+    let tags_of = |ws: &'static str| async move {
+        let v: serde_json::Value = get(format!("/api/findings/fnd_dup?ws_id={ws}"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        v["tags"].clone()
     };
     assert_eq!(tags_of("ws_a").await, serde_json::json!(["triaged"]));
     // An empty tag list is omitted from the record.

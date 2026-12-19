@@ -186,8 +186,11 @@ async fn missing_snapshot_preserves_actual_graph_results_without_fabricated_decl
         "step_id":"inspect","run_id":"run_agent","transcript_path":"/fixture/agent.jsonl",
         "output":"recorded result","success":true,"skipped":false,"rendered_prompt":"inspect",
         "finished_at":"2026-11-06T10:01:00Z"
-    })).unwrap();
-    s.run_store.append_step_result("run_recorded", &row).unwrap();
+    }))
+    .unwrap();
+    s.run_store
+        .append_step_result("run_recorded", &row)
+        .unwrap();
     fs::remove_file(s.run_store.workflow_snapshot_path("run_recorded")).unwrap();
     let response = super::super::graph::routes()
         .with_state(s.clone())

@@ -34,7 +34,8 @@ To ship now instead of tomorrow morning: `gh workflow run release-beta.yml`.
 
 ## CI is a release gate, not a merge gate
 
-The full suite (`ci.yml`: musl build ×2, test, clippy, the darwin build, the
+The full suite (`ci.yml`: musl build ×2, test, clippy, `cargo fmt --check`,
+the darwin build, the CP web UI's vitest suite and production build, the
 packaging and script checks) runs **once per release**, inside
 `release-beta.yml`, against the exact commit that gets tagged. It does not run
 on pull requests and there is no run on push to `main`. Before this, every

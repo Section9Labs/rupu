@@ -325,7 +325,12 @@ async fn children_http_legacy_compatibility_local_owner_gate_and_typed_query() {
         .any(|f| f == super::super::CAPABILITY));
     assert_eq!(
         host["children_paging_root_types"],
-        json!(["recorded_run", "standalone_agent", "session_turn", "agentiflow"])
+        json!([
+            "recorded_run",
+            "standalone_agent",
+            "session_turn",
+            "agentiflow"
+        ])
     );
     append(&_owner, "run_unowned", "orphan", "sub_orphan");
     let (status, unsupported) = request(&state, "/api/runs/run_unowned/children?limit=50").await;

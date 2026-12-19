@@ -85,6 +85,16 @@ These apply to every command.
 - [`rupu config`](#rupu-config)
   - [`rupu config get`](#rupu-config-get)
   - [`rupu config set`](#rupu-config-set)
+- [`rupu project-notes`](#rupu-project-notes)
+  - [`rupu project-notes list`](#rupu-project-notes-list)
+  - [`rupu project-notes show`](#rupu-project-notes-show)
+  - [`rupu project-notes history`](#rupu-project-notes-history)
+  - [`rupu project-notes create`](#rupu-project-notes-create)
+  - [`rupu project-notes preview-import`](#rupu-project-notes-preview-import)
+  - [`rupu project-notes import`](#rupu-project-notes-import)
+  - [`rupu project-notes update`](#rupu-project-notes-update)
+  - [`rupu project-notes archive`](#rupu-project-notes-archive)
+  - [`rupu project-notes restore`](#rupu-project-notes-restore)
 - [`rupu customer`](#rupu-customer)
   - [`rupu customer list`](#rupu-customer-list)
   - [`rupu customer show`](#rupu-customer-show)
@@ -858,6 +868,7 @@ rupu message send [OPTIONS] <RUN_ID> <TEXT>...
 | Option | Description |
 |---|---|
 | `--to <ADDRESS>` | Who the message is for: a participant, a codename, `role:<agent>`, `step:<id>`, `lead` or `broadcast` |
+| `--expected-run-id <RUN_ID>` | Enqueue only if this participant still belongs to the exact live run |
 | `--urgent` | Put the message first; an agentiflow lead ends its round early |
 
 <a id="rupu-message-participants"></a>
@@ -1314,6 +1325,187 @@ rupu config set [OPTIONS] <KEY> <VALUE>
 |---|---|
 | `<KEY>` | Dotted key to write in the global `config.toml`, e.g. `ui.theme` |
 | `<VALUE>` | Value to store, parsed as a TOML scalar; text that doesn't parse is stored as a string |
+
+<a id="rupu-project-notes"></a>
+### `rupu project-notes`
+
+Shared revisioned notes for an exact registered project
+
+```
+rupu project-notes [OPTIONS] --project <PROJECT> <COMMAND>
+```
+
+| Subcommand | Description |
+|---|---|
+| [`list`](#rupu-project-notes-list) | Browse a bounded page of shared project notes |
+| [`show`](#rupu-project-notes-show) | Read a note; optionally select a retained revision |
+| [`history`](#rupu-project-notes-history) | Read retained revision summaries |
+| [`create`](#rupu-project-notes-create) | Create a note. Retain note_id for readback after uncertain delivery |
+| [`preview-import`](#rupu-project-notes-preview-import) | Review exact source bytes, digest and project binding without importing |
+| [`import`](#rupu-project-notes-import) | Import reviewed bytes under .rupu/memory without modifying the source |
+| [`update`](#rupu-project-notes-update) | Save only if the current revision still matches |
+| [`archive`](#rupu-project-notes-archive) | Hide a note while retaining its full history |
+| [`restore`](#rupu-project-notes-restore) | Restore an archived note with its identity and history intact |
+
+| Option | Description |
+|---|---|
+| `--project <PROJECT>` | Exact registered workspace ID on this Rupu instance (ws_...) |
+
+<a id="rupu-project-notes-list"></a>
+### `rupu project-notes list`
+
+Browse a bounded page of shared project notes
+
+```
+rupu project-notes --project <PROJECT> list [OPTIONS]
+```
+
+| Option | Description |
+|---|---|
+| `--offset <OFFSET>` | [default: 0] |
+| `--limit <LIMIT>` | [default: 25] |
+| `--archived` |  |
+| `--query <QUERY>` |  |
+
+<a id="rupu-project-notes-show"></a>
+### `rupu project-notes show`
+
+Read a note; optionally select a retained revision
+
+```
+rupu project-notes --project <PROJECT> show [OPTIONS] <NOTE_ID>
+```
+
+| Argument | Description |
+|---|---|
+| `<NOTE_ID>` |  |
+
+| Option | Description |
+|---|---|
+| `--revision <REVISION>` |  |
+| `--expected-project-binding <EXPECTED_PROJECT_BINDING>` |  |
+
+<a id="rupu-project-notes-history"></a>
+### `rupu project-notes history`
+
+Read retained revision summaries
+
+```
+rupu project-notes --project <PROJECT> history [OPTIONS] <NOTE_ID>
+```
+
+| Argument | Description |
+|---|---|
+| `<NOTE_ID>` |  |
+
+| Option | Description |
+|---|---|
+| `--offset <OFFSET>` | [default: 0] |
+| `--limit <LIMIT>` | [default: 25] |
+
+<a id="rupu-project-notes-create"></a>
+### `rupu project-notes create`
+
+Create a note. Retain note_id for readback after uncertain delivery
+
+```
+rupu project-notes --project <PROJECT> create [OPTIONS] --title <TITLE> --content <CONTENT> <NOTE_ID>
+```
+
+| Argument | Description |
+|---|---|
+| `<NOTE_ID>` |  |
+
+| Option | Description |
+|---|---|
+| `--title <TITLE>` |  |
+| `--content <CONTENT>` |  |
+
+<a id="rupu-project-notes-preview-import"></a>
+### `rupu project-notes preview-import`
+
+Review exact source bytes, digest and project binding without importing
+
+```
+rupu project-notes --project <PROJECT> preview-import [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+|---|---|
+| `<PATH>` |  |
+
+<a id="rupu-project-notes-import"></a>
+### `rupu project-notes import`
+
+Import reviewed bytes under .rupu/memory without modifying the source
+
+```
+rupu project-notes --project <PROJECT> import [OPTIONS] --title <TITLE> --path <PATH> --expected-sha256 <EXPECTED_SHA256> --expected-project-binding <EXPECTED_PROJECT_BINDING> <NOTE_ID>
+```
+
+| Argument | Description |
+|---|---|
+| `<NOTE_ID>` |  |
+
+| Option | Description |
+|---|---|
+| `--title <TITLE>` |  |
+| `--path <PATH>` |  |
+| `--expected-sha256 <EXPECTED_SHA256>` |  |
+| `--expected-project-binding <EXPECTED_PROJECT_BINDING>` |  |
+
+<a id="rupu-project-notes-update"></a>
+### `rupu project-notes update`
+
+Save only if the current revision still matches
+
+```
+rupu project-notes --project <PROJECT> update [OPTIONS] --expected-revision <EXPECTED_REVISION> --title <TITLE> --content <CONTENT> <NOTE_ID>
+```
+
+| Argument | Description |
+|---|---|
+| `<NOTE_ID>` |  |
+
+| Option | Description |
+|---|---|
+| `--expected-revision <EXPECTED_REVISION>` |  |
+| `--title <TITLE>` |  |
+| `--content <CONTENT>` |  |
+
+<a id="rupu-project-notes-archive"></a>
+### `rupu project-notes archive`
+
+Hide a note while retaining its full history
+
+```
+rupu project-notes --project <PROJECT> archive [OPTIONS] --expected-revision <EXPECTED_REVISION> <NOTE_ID>
+```
+
+| Argument | Description |
+|---|---|
+| `<NOTE_ID>` |  |
+
+| Option | Description |
+|---|---|
+| `--expected-revision <EXPECTED_REVISION>` |  |
+
+<a id="rupu-project-notes-restore"></a>
+### `rupu project-notes restore`
+
+Restore an archived note with its identity and history intact
+
+```
+rupu project-notes --project <PROJECT> restore [OPTIONS] --expected-revision <EXPECTED_REVISION> <NOTE_ID>
+```
+
+| Argument | Description |
+|---|---|
+| `<NOTE_ID>` |  |
+
+| Option | Description |
+|---|---|
+| `--expected-revision <EXPECTED_REVISION>` |  |
 
 <a id="rupu-customer"></a>
 ### `rupu customer`
@@ -1913,7 +2105,14 @@ rupu session start [OPTIONS] <AGENT> [TARGET] [PROMPT]
 
 | Option | Description |
 |---|---|
-| `--skill-preset <SKILL_PRESET>` | Installed Rupu skill preset for a new builtin session, or `none` [possible values: rupu-session-v1, none] |
+| `--project-notes <PROJECT_NOTES>` | Explicit revision-bound project notes for the first turn |
+| `--tool-ceiling <TOOL_CEILING>` | Immutable exact tool ceiling as a JSON array; [] denies all tools |
+| `--mcp-tools <MCP_TOOLS>` | Exact configured MCP tool identities as a JSON array; omit for host defaults |
+| `--mcp-catalog-revision <MCP_CATALOG_REVISION>` | Opaque discovery revision required with a nonempty explicit MCP selection |
+| `--tool <TOOL>` | Declared runtime tool grant for every turn, replacing the agent's list. Repeatable |
+| `--no-tools` | Declare no tools; context-owned ambient and origin grants still apply |
+| `--effort <EFFORT>` | Reasoning depth for an explicit provider and model [possible values: auto, low, medium, high, max] |
+| `--skill-preset <SKILL_PRESET>` | Installed Rupu skill preset for a new builtin session, or `none` [possible values: rupu-session-v1, rupu-session-full-v1, none] |
 | `--provider <PROVIDER>` | Provider account for the first and later turns (requires --model) |
 | `--model <MODEL>` | Model identifier for the first and later turns |
 | `--idle` | Create an idle session without a first turn or provider worker |
@@ -2047,6 +2246,7 @@ rupu session send [OPTIONS] <SESSION_ID> [PROMPT]
 
 | Option | Description |
 |---|---|
+| `--project-notes <JSON>` | Exact project-note revisions to prepare for this existing local session |
 | `--skill <SKILL>` | A skill to invoke in this turn (`name`, `global:name` or `project:name`): any installed skill, granted or not. Its instructions go ahead of the prompt, and the session may load it from then on. Repeatable |
 | `--detach` | Start the turn without auto-attaching |
 | `--view <VIEW>` | Live renderer mode when auto-attaching [possible values: focused, compact, full] |
@@ -2761,15 +2961,19 @@ rupu cp serve [OPTIONS]
 |---|---|
 | `--bind <BIND>` | Address to bind. Defaults to 127.0.0.1:7878 [default: 127.0.0.1:7878] |
 | `--token <TOKEN>` | Optional access token. If set, every `/api/*` call needs it, as `Authorization: Bearer <token>` or the browser's token cookie. The printed (and auto-opened) URL carries `?token=<token>`; opening it signs that browser in (cookie set, token dropped from the URL). `/healthz` and the page shell stay open; the UI shows no data until the browser is signed in |
-| `--no-open` | Do not open the served URL in a browser on startup. By default the URL is opened when running interactively (a terminal); the URL is always printed regardless |
+| `--token-file <TOKEN_FILE>` | Read the access token from a private owner-only file for a managed desktop launch. Requires --ready-file and --launch-id; never prints a token-bearing URL. The native client removes its token file |
+| `--ready-file <READY_FILE>` | Publish a new private rupu.cp.bootstrap.v1 JSON receipt after bind. The parent directory must already exist, be owned by this user, and have mode 0700. An existing receipt is never overwritten |
+| `--launch-id <LAUNCH_ID>` | Unique UUID supplied by the native app for this exact launch |
+| `--no-open` | Do not open the served URL in a browser on startup. By default the URL is opened when running interactively (a terminal); the URL is printed unless this is a managed desktop launch |
 | `--no-web` | Serve no web UI or page shell: `/api/*`, `/healthz` and `/mcp` only. Implies `--no-open` |
 | `--no-mcp` | Do not serve the MCP endpoint (`/mcp` is a 404) |
+| `--enable-session-tool-approvals` | Opt in to per-call Ask approvals for authenticated local session workers. Does not change session modes or enable the operator MCP endpoint |
 | `--tools <TOOLS>` | Narrow the MCP to these tools (exact names, `ns.*`, `*`; comma-separated). Default: every tool |
 
 <a id="rupu-usage"></a>
 ### `rupu usage`
 
-Aggregate token spend across persisted transcripts
+Aggregate token spend across persisted transcripts. Costs are list-price estimates from `[pricing]` and the built-in table, priced per call (long-context tiers, cache reads and writes); `*` marks a cost that is partial or inexact.
 
 ```
 rupu usage [OPTIONS] [COMMAND]

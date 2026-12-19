@@ -723,7 +723,11 @@ mod tests {
 
         let price = test_pricing().models["priced"]["m"];
         let want_usd = price.cost_usd(1_000_000, 200_000, 0, 0);
-        assert!((got.usd - want_usd).abs() < 1e-9, "{} vs {want_usd}", got.usd);
+        assert!(
+            (got.usd - want_usd).abs() < 1e-9,
+            "{} vs {want_usd}",
+            got.usd
+        );
         assert_eq!(got.tokens, 1_200_000 + 4_000_000 + 500_000);
         // Deterministic (BTreeMap) order; the cache-only bucket is absent.
         assert_eq!(
@@ -746,7 +750,10 @@ mod tests {
     #[test]
     fn price_ledgers_with_everything_priced_names_nothing() {
         let rig = Rig::new();
-        write_ledger(&rig.lead_usage, &[row("01A", "priced", "m", 1000, 100, 0, 0)]);
+        write_ledger(
+            &rig.lead_usage,
+            &[row("01A", "priced", "m", 1000, 100, 0, 0)],
+        );
         let got = price_ledgers(std::slice::from_ref(&rig.lead_usage), &test_pricing());
         assert!(got.usd > 0.0);
         assert!(got.unpriced.is_empty());

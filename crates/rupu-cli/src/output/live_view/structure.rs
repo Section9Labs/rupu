@@ -599,12 +599,18 @@ fn right_hand_state(mut line: Line, facts: &Facts<'_>) -> Line {
     // pane can't clip it — the #5 gap: resumed marks never showed in a real
     // terminal because they rode in the truncatable identity.
     if let Some(mark) = facts.resumed {
-        line = line.status(Status::Retrying, format!("{RESUMED_GLYPH} {}", mark.label()));
+        line = line.status(
+            Status::Retrying,
+            format!("{RESUMED_GLYPH} {}", mark.label()),
+        );
         wrote = true;
     }
     if let Some((ns, text)) = &facts.state {
         let st = palette_status(*ns);
-        line = line.status(st, format!("{}{} {}", space(&mut wrote), st.glyph(), printable(text)));
+        line = line.status(
+            st,
+            format!("{}{} {}", space(&mut wrote), st.glyph(), printable(text)),
+        );
     }
     if facts.warnings > 0 {
         let marker = match facts.warnings {
@@ -3109,7 +3115,10 @@ steps:
         v.step_mut("hunt").state = StepState::Failed;
         let rows = structure_pane(&v, &wf, &NavState::default(), W, 40);
         let header = plain(row(&rows, "for_each"));
-        assert!(header.contains("✗ failed"), "keeps terminal state: {header}");
+        assert!(
+            header.contains("✗ failed"),
+            "keeps terminal state: {header}"
+        );
         assert!(
             header.contains("oracle-assessor-cyber"),
             "and the agent: {header}"

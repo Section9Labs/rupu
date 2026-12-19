@@ -190,10 +190,16 @@ impl HostRegistry {
     /// Exact collision check for local execution provenance. Does not resolve a
     /// connector, read tokens, or treat a malformed host record as absent.
     pub(crate) fn has_persisted_identity(&self, id: &str) -> std::io::Result<bool> {
-        if id.is_empty() || id.len() > 128
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid host identity"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid host identity",
+            ));
         }
         match std::fs::symlink_metadata(self.store.root.join(format!("{id}.toml"))) {
             Ok(_) => Ok(true),

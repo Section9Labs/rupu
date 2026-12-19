@@ -74,7 +74,10 @@ impl Ledger {
 #[serde(tag = "ledger", rename_all = "lowercase")]
 pub enum StreamLine {
     /// First line of every stream: proves the host streams at all.
-    Begin { v: u32, run_id: String },
+    Begin {
+        v: u32,
+        run_id: String,
+    },
     Runs {
         scope_name: String,
         record: RunManifest,

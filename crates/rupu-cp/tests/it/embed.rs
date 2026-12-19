@@ -126,7 +126,12 @@ async fn healthz_still_ok() {
 #[tokio::test]
 async fn index_carries_shell_meta_v1_by_default() {
     let addr = spawn_server().await;
-    let body = reqwest::get(format!("http://{addr}/")).await.unwrap().text().await.unwrap();
+    let body = reqwest::get(format!("http://{addr}/"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(
         body.contains(r#"<meta name="rupu-shell" content="v1">"#),
         "expected v1 shell meta, got: {body}"
@@ -136,7 +141,12 @@ async fn index_carries_shell_meta_v1_by_default() {
 #[tokio::test]
 async fn index_carries_shell_meta_v2_when_configured() {
     let addr = spawn_server_with_config("[ui.cp]\nshell = \"v2\"\n").await;
-    let body = reqwest::get(format!("http://{addr}/")).await.unwrap().text().await.unwrap();
+    let body = reqwest::get(format!("http://{addr}/"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(body.contains(r#"<meta name="rupu-shell" content="v2">"#));
 }
 
@@ -144,6 +154,10 @@ async fn index_carries_shell_meta_v2_when_configured() {
 async fn spa_fallback_also_carries_shell_meta() {
     let addr = spawn_server_with_config("[ui.cp]\nshell = \"v2\"\n").await;
     let body = reqwest::get(format!("http://{addr}/overview"))
-        .await.unwrap().text().await.unwrap();
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(body.contains(r#"<meta name="rupu-shell" content="v2">"#));
 }

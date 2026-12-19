@@ -968,7 +968,14 @@ fn a_leading_slash_skill_in_the_prompt_invokes_it() {
     let out = mock_run(
         home.path(),
         cwd.path(),
-        &["run", "a", "--continue", "run_slash", "--run-id", "run_slash2"],
+        &[
+            "run",
+            "a",
+            "--continue",
+            "run_slash",
+            "--run-id",
+            "run_slash2",
+        ],
     );
     run_ok(&out);
     let (rows, _) = skill_index_and_prompt(&transcript_events(home.path(), "run_slash2"));

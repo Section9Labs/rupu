@@ -70,7 +70,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/agentiflows/:id", get(get_agentiflow))
         .route("/api/agentiflows/:id/snapshot", get(observation::snapshot))
-        .route("/api/agentiflows/:id/snapshot/pages", get(observation::page))
+        .route(
+            "/api/agentiflows/:id/snapshot/pages",
+            get(observation::page),
+        )
         .route("/api/agentiflows/:id/events", get(get_agentiflow_events))
         .route(
             "/api/agentiflows/:id/usage-timeline",
@@ -1592,9 +1595,16 @@ fn read_record(id: &str, run_dir: &std::path::Path) -> ApiResult<AgentiflowRecor
 
 fn usage_page_routes() -> Router<AppState> {
     #[cfg(unix)]
-    { Router::new().route("/api/agentiflows/:id/usage-timeline/page", get(usage_pages::page)) }
+    {
+        Router::new().route(
+            "/api/agentiflows/:id/usage-timeline/page",
+            get(usage_pages::page),
+        )
+    }
     #[cfg(not(unix))]
-    { Router::new() }
+    {
+        Router::new()
+    }
 }
 
 #[cfg(test)]

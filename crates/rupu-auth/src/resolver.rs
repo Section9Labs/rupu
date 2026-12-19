@@ -157,10 +157,21 @@ impl CredentialEnrollmentRevision {
     /// Check a resolver result against the captured account/mode/credential.
     /// Prevents transient file publications (including an absent-store ABA)
     /// from entering a connector under another snapshot's enrollment.
-    pub fn matches_resolution(&self, name: &str, mode: AuthMode, credentials: &AuthCredentials) -> bool {
-        let Some((_, Some(selected))) = self.selected.iter().find(|(account, _)| account == name) else { return false };
-        let expected = selected.get(1).map(|value| value.get("credentials").unwrap_or(value));
-        selected.get(0) == Some(&serde_json::json!(mode)) && expected == Some(&serde_json::json!(credentials))
+    pub fn matches_resolution(
+        &self,
+        name: &str,
+        mode: AuthMode,
+        credentials: &AuthCredentials,
+    ) -> bool {
+        let Some((_, Some(selected))) = self.selected.iter().find(|(account, _)| account == name)
+        else {
+            return false;
+        };
+        let expected = selected
+            .get(1)
+            .map(|value| value.get("credentials").unwrap_or(value));
+        selected.get(0) == Some(&serde_json::json!(mode))
+            && expected == Some(&serde_json::json!(credentials))
     }
 }
 

@@ -69,9 +69,11 @@ fn shipped_round_trips_and_defaults_to_false() {
     );
     let unshipped = serde_json::to_string(&entry(false)).unwrap();
     assert!(!unshipped.contains("shipped"), "{unshipped}");
-    assert!(!serde_json::from_str::<SkillIndexEntry>(&unshipped)
-        .unwrap()
-        .shipped);
+    assert!(
+        !serde_json::from_str::<SkillIndexEntry>(&unshipped)
+            .unwrap()
+            .shipped
+    );
 }
 
 #[test]

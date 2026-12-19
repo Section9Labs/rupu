@@ -267,7 +267,13 @@ fn agentiflow_messaging_false_strips_the_leads_messaging_tools() {
             .any(|n| n.starts_with("board.") || n.starts_with("msg.")),
         "{names:?}"
     );
-    for kept in ["read_file", "goal.status", "budget.status", "dispatch", "agents.list"] {
+    for kept in [
+        "read_file",
+        "goal.status",
+        "budget.status",
+        "dispatch",
+        "agents.list",
+    ] {
         assert!(names.iter().any(|n| n == kept), "{kept} in {names:?}");
     }
     let on: Vec<String> = lead_toolset_of(def_with("messaging: true\n"), "[read_file]")
@@ -278,7 +284,11 @@ fn agentiflow_messaging_false_strips_the_leads_messaging_tools() {
         .collect();
     assert!(on.iter().any(|n| n == "board.directive"), "{on:?}");
     for descriptor in rupu_tools::work_queue::DESCRIPTORS {
-        assert!(on.iter().any(|name| name == descriptor.name), "{} in {on:?}", descriptor.name);
+        assert!(
+            on.iter().any(|name| name == descriptor.name),
+            "{} in {on:?}",
+            descriptor.name
+        );
     }
 }
 

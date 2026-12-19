@@ -12,9 +12,9 @@ pub mod cp_admin_ops;
 pub mod cp_agent_launcher;
 pub mod cp_agentiflow_launcher;
 pub mod cp_definition_generator;
+pub mod cp_forge_writer;
 pub mod cp_inventory;
 pub mod cp_issues;
-pub mod cp_forge_writer;
 pub mod cp_launcher;
 pub(crate) mod cp_managed_mcp;
 pub mod cp_model_catalog;
@@ -22,8 +22,8 @@ pub mod cp_repos;
 mod cp_review_detail;
 mod cp_review_pages;
 pub mod cp_scm;
-pub mod cp_session_mutator;
 pub mod cp_session_commands;
+pub mod cp_session_mutator;
 pub mod cp_session_sender;
 pub mod cp_session_starter;
 pub mod cp_transcript_mutator;
@@ -32,8 +32,8 @@ pub mod exit;
 pub mod findings_opts;
 pub mod fleet_unit_dispatcher;
 pub mod logging;
-pub(crate) mod managed_compaction;
 pub mod managed_command_supervisor;
+pub(crate) mod managed_compaction;
 pub(crate) mod managed_producer;
 pub mod netflow_sink;
 pub mod output;
@@ -415,8 +415,7 @@ fn owns_live_terminal(cmd: &Cmd) -> bool {
                     | cmd::session::Action::RunTurn(_)
             }
             | Cmd::Workflow {
-                action: cmd::workflow::Action::Run { .. }
-                    | cmd::workflow::Action::Resume { .. }
+                action: cmd::workflow::Action::Run { .. } | cmd::workflow::Action::Resume { .. }
             }
             | Cmd::Autoflow {
                 action: cmd::autoflow::Action::Run { .. }
@@ -505,15 +504,15 @@ pub async fn run(args: Vec<String>) -> ExitCode {
     // agents exhausts). Children — detached runs, sub-agents — inherit it.
     // Fan-out admission (`rupu_agent::fd_budget`) grows it further on
     // demand, up to this value when set.
-    let env_max_open_files = std::env::var("RUPU_MAX_OPEN_FILES")
-        .ok()
-        .and_then(|v| match v.trim().parse::<u64>() {
+    let env_max_open_files = std::env::var("RUPU_MAX_OPEN_FILES").ok().and_then(|v| {
+        match v.trim().parse::<u64>() {
             Ok(n) => Some(n),
             Err(_) => {
                 tracing::warn!(value = %v, "ignoring RUPU_MAX_OPEN_FILES: not a positive integer");
                 None
             }
-        });
+        }
+    });
     let fd_report = rupu_agent::fd_budget::configure(
         cli.max_open_files
             .or(env_max_open_files)
@@ -1179,15 +1178,15 @@ mod arg_parse_tests {
 
     #[test]
     fn cron_list_honours_all_columns() {
-        let cli = crate::Cli::try_parse_from(["rupu", "cron", "list", "--all-columns"])
-            .expect("parses");
+        let cli =
+            crate::Cli::try_parse_from(["rupu", "cron", "list", "--all-columns"]).expect("parses");
         assert!(cli.all_columns);
     }
 
     #[test]
     fn agent_list_honours_absolute() {
-        let cli = crate::Cli::try_parse_from(["rupu", "agent", "list", "--absolute"])
-            .expect("parses");
+        let cli =
+            crate::Cli::try_parse_from(["rupu", "agent", "list", "--absolute"]).expect("parses");
         assert!(cli.absolute);
     }
 }

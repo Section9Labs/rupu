@@ -842,7 +842,10 @@ async fn a_dead_runs_claim_is_taken_over_unless_it_started_the_child() {
 
     let home = kinds_home();
     crashed_parent_with_a_workflow_child(&home);
-    ledger::append(&runs_dir(&home, "parent_run_1"), &claim(&home, "parent_run_2"));
+    ledger::append(
+        &runs_dir(&home, "parent_run_1"),
+        &claim(&home, "parent_run_2"),
+    );
     let backend = running();
     let l = home.launcher_with(home.assembler(config()), backend.clone(), None);
     l.continue_children("parent_run_1", &attempt(&home, "parent_run_3"))
@@ -855,7 +858,10 @@ async fn a_dead_runs_claim_is_taken_over_unless_it_started_the_child() {
 
     let home = kinds_home();
     crashed_parent_with_a_workflow_child(&home);
-    ledger::append(&runs_dir(&home, "parent_run_1"), &claim(&home, "parent_run_2"));
+    ledger::append(
+        &runs_dir(&home, "parent_run_1"),
+        &claim(&home, "parent_run_2"),
+    );
     ledger::append(
         &runs_dir(&home, "parent_run_2"),
         &orphan_line("ch_1", ChildKind::Workflow, "run_wf"),

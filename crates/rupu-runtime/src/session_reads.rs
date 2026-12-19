@@ -271,8 +271,12 @@ impl SessionReads {
             || allowed.iter().any(|name| {
                 !matches!(
                     name.as_str(),
-                    "session.context" | "session.workflows" | "run.inspect" | "run.netflows"
-                        | "project.notes.list" | "project.notes.read"
+                    "session.context"
+                        | "session.workflows"
+                        | "run.inspect"
+                        | "run.netflows"
+                        | "project.notes.list"
+                        | "project.notes.read"
                 )
             })
         {
@@ -760,12 +764,15 @@ impl SessionReadPort for SessionReads {
             SessionReadRequest::Context => {
                 json!({"schema_version":1,"session_id":self.owner.session_id,"run_id":self.owner.run_id,"workspace_id":self.owner.workspace_id,"host_id":"local","applies":"frozen_current_turn","selection":self.snapshot,"provider":ctx.identity.provider,"model":ctx.identity.model,"notice":"selection_is_not_execution_evidence"})
             }
-            SessionReadRequest::ProjectNotes { offset, limit, query } => {
-                self.project_notes(offset, limit, query)?
-            }
-            SessionReadRequest::ProjectNote { note_id, expected_revision } => {
-                self.project_note(&note_id, expected_revision)?
-            }
+            SessionReadRequest::ProjectNotes {
+                offset,
+                limit,
+                query,
+            } => self.project_notes(offset, limit, query)?,
+            SessionReadRequest::ProjectNote {
+                note_id,
+                expected_revision,
+            } => self.project_note(&note_id, expected_revision)?,
             SessionReadRequest::Workflows { offset, limit } => {
                 self.workflows(offset, limit, &mut budget)?
             }

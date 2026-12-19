@@ -284,7 +284,9 @@ async fn session_list_survives_a_malformed_config_across_all_formats() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"kind\": \"session_list\""))
-        .stdout(predicate::str::contains("\"session_id\": \"ses_cfgfail01\""));
+        .stdout(predicate::str::contains(
+            "\"session_id\": \"ses_cfgfail01\"",
+        ));
 
     Command::cargo_bin("rupu")
         .unwrap()
@@ -1032,7 +1034,11 @@ async fn session_command_reads_do_not_reconcile_records() {
     rupu(&home, tmp.path())
         .env_remove("RUPU_SESSION_READ_ONLY")
         .args(["session", "show", "ses_inspect", "--no-pager"])
-        .assert().success();
-    assert_ne!(std::fs::read(&path).unwrap(), before, "ordinary CLI inspection still reconciles the stale fixture");
-
+        .assert()
+        .success();
+    assert_ne!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "ordinary CLI inspection still reconciles the stale fixture"
+    );
 }

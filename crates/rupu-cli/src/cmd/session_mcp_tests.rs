@@ -172,9 +172,8 @@ async fn worker_stale_policy_fails_before_provider_or_tool_invocation() {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            TranscriptEvent::RunStart { .. }
-        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, TranscriptEvent::RunStart { .. })));
     }
 }

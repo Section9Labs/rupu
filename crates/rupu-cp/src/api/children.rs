@@ -26,7 +26,12 @@ pub(crate) mod pages;
 pub(crate) mod search;
 
 pub(crate) const CAPABILITY: &str = "run.children.pages.v1";
-pub(crate) const ROOT_TYPES: &[&str] = &["recorded_run", "standalone_agent", "session_turn", "agentiflow"];
+pub(crate) const ROOT_TYPES: &[&str] = &[
+    "recorded_run",
+    "standalone_agent",
+    "session_turn",
+    "agentiflow",
+];
 
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ChildrenQuery {

@@ -20,7 +20,9 @@ pub(crate) fn to_entry(p: Platform, account: &AccountId, r: &rupu_scm::Repo) -> 
 
 #[async_trait::async_trait]
 impl RepoLister for CpRepoLister {
-    fn forge_writer(&self) -> Option<&dyn rupu_cp::forge_writer::ForgeWriter> { Some(self) }
+    fn forge_writer(&self) -> Option<&dyn rupu_cp::forge_writer::ForgeWriter> {
+        Some(self)
+    }
     fn issue_reader(&self) -> Option<&dyn rupu_cp::issue_reader::IssueReader> {
         Some(self)
     }

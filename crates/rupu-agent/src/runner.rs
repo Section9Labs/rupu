@@ -8353,7 +8353,8 @@ mod reasoning_tests {
                 while !marker.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await;
+            })
+            .await;
             // Read before cancellation, while the real command is held. Always
             // cancel even if the regression fails, so the fixture cleans up.
             let recorded = std::fs::read_to_string(observed_transcript);
@@ -8364,9 +8365,12 @@ mod reasoning_tests {
         let provider = MockProvider::new(vec![
             ScriptedTurn::AssistantBlocks {
                 content: vec![
-                    ContentBlock::Text { text: "Running the bounded check.".into() },
+                    ContentBlock::Text {
+                        text: "Running the bounded check.".into(),
+                    },
                     ContentBlock::ToolUse {
-                        id: "active_command".into(), name: "bash".into(),
+                        id: "active_command".into(),
+                        name: "bash".into(),
                         input: serde_json::json!({"command":"printf started > started; sleep 20"}),
                     },
                 ],
@@ -8377,21 +8381,40 @@ mod reasoning_tests {
         let mut opts = opts_for(Box::new(provider), tmp.path(), transcript.clone());
         opts.tool_context.services.active_run_cancel = Some(cancel);
         let result = tokio::time::timeout(Duration::from_secs(7), run_agent(opts))
-            .await.expect("bounded Stop").unwrap();
-        let active: Vec<Event> = observer.await.unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).collect();
+            .await
+            .expect("bounded Stop")
+            .unwrap();
+        let active: Vec<Event> = observer
+            .await
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         assert!(active.iter().any(|event| matches!(event,
             Event::AssistantMessage { content, .. } if content == "Running the bounded check.")));
         assert!(active.iter().any(|event| matches!(event,
             Event::ToolCall { call_id, tool, input } if call_id == "active_command"
                 && tool == "bash" && input["command"] == "printf started > started; sleep 20")));
-        assert!(!active.iter().any(|event| matches!(event,
-            Event::ToolResult { .. } | Event::RunComplete { .. })), "no outcome is invented while running");
+        assert!(
+            !active
+                .iter()
+                .any(|event| matches!(event, Event::ToolResult { .. } | Event::RunComplete { .. })),
+            "no outcome is invented while running"
+        );
         assert_eq!(result.status, RunStatus::Aborted);
-        let terminal: Vec<Event> = std::fs::read_to_string(transcript).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(terminal.iter().filter(|event| matches!(event,
-            Event::ToolCall { call_id, .. } if call_id == "active_command")).count(), 1);
+        let terminal: Vec<Event> = std::fs::read_to_string(transcript)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            terminal
+                .iter()
+                .filter(|event| matches!(event,
+            Event::ToolCall { call_id, .. } if call_id == "active_command"))
+                .count(),
+            1
+        );
         assert!(terminal.iter().any(|event| matches!(event,
             Event::ToolResult { call_id, structured: Some(value), .. }
                 if call_id == "active_command" && value["schema"] == "tool.interruption.v1"

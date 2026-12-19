@@ -57,7 +57,10 @@ async fn hibernate_reaches_the_port_for_a_live_session_and_refuses_the_rest() {
     let s = spawn_setup(true, true).await;
     let (st, v) = post(&s, &format!("/api/sessions/{LIVE}/hibernate"), json!({})).await;
     assert_eq!((st, v), (200, json!({"ok": true, "id": LIVE})));
-    assert_eq!(*s.mutator.0.lock().unwrap(), vec![format!("hibernate {LIVE}")]);
+    assert_eq!(
+        *s.mutator.0.lock().unwrap(),
+        vec![format!("hibernate {LIVE}")]
+    );
 
     let missing = "ses_01J9ZQ3K4M5N6P7Q8R9S0T1NON";
     assert_eq!(

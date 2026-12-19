@@ -185,9 +185,20 @@ mod tests {
         assert!(tool.declared && tool.granted && tool.permission_allowed);
         assert!(!tool.available && !tool.service_available);
         assert_eq!(tool.effect, Effect::Record);
-        assert!(tool.reason.as_deref().unwrap().contains("evaluated when the turn starts"));
+        assert!(tool
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("evaluated when the turn starts"));
         let off = inspect(false, Some(&declared), false, PermissionMode::Readonly).unwrap();
-        assert_eq!(off.iter().find(|t| t.name == "board.work_post").unwrap().reason.as_deref(), Some("Messaging is disabled for this session"));
+        assert_eq!(
+            off.iter()
+                .find(|t| t.name == "board.work_post")
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("Messaging is disabled for this session")
+        );
     }
     #[test]
     fn config_revision_is_separate_and_strict() {
