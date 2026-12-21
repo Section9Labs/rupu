@@ -1,0 +1,20 @@
+Package: rupu
+Version: 0.90.0~beta.1
+Architecture: amd64
+Maintainer: Section9Labs <matias@section9labs.com>
+Installed-Size: 206940
+Depends: ripgrep
+Recommends: git
+Suggests: ast-grep
+Filename: pool/beta/rupu_0.90.0~beta.1_amd64.deb
+Size: 79586486
+MD5sum: 994e5b8ce6cdb27d4288f4946d31d704
+SHA1: a58ed8233f84d62565a90d150d970d94087f0118
+SHA256: dd5b0805332d9ecd47273233cd10b60f69bd315410603f0bafd01c34408c4038
+Section: devel
+Priority: optional
+Homepage: https://github.com/Section9Labs/rupu
+Description: Agentic code-development CLI.
+ Runs agents and workflows against your repositories from the terminal.
+License: Apache-2.0
+
