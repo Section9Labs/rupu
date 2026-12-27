@@ -13,7 +13,7 @@
     ] (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        version = "0.89.0";
+        version = "0.90.0";
         # Asset name per rupu's own convention — the same string
         # `rupu update --print-platform` prints on that platform.
         asset = {
@@ -22,9 +22,9 @@
           "aarch64-darwin" = "rupu-darwin-arm64";
         }.${system};
         sha256 = {
-          "x86_64-linux"   = "d15840a33987c7c65733c0cfc29dbce3f02488d77a263a20b15341ae9602092e";
-          "aarch64-linux"  = "a213b024ce0b9d51de4e2d91a6e0e098e44be221950cbaa060e3f8094441f5a6";
-          "aarch64-darwin" = "89e9b586b61b0f42d082f009a4e6d13ef2f4b9603ad48f01fdada13c154829c3";
+          "x86_64-linux"   = "e35fc52eefe4de59c930a82d1991327f4e1ecc8a2dd7fe554012968d50318bbd";
+          "aarch64-linux"  = "eb7f5d8a3468f7290c82e166f19b19f86171993cd90c813acb423c1f1b167995";
+          "aarch64-darwin" = "3d9d7f1f5d54acd751d0fcd5963fcb5ea361aa27116589764a8f226ac6ee4cc2";
         }.${system};
       in {
         packages.default = pkgs.stdenv.mkDerivation {
