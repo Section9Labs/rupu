@@ -1,0 +1,31 @@
+Architectures: amd64 arm64
+Codename: beta
+Components: main
+Date: Mon, 28 Dec 2026 18:54:42 +0000
+Label: rupu
+Origin: Section9Labs
+Suite: beta
+MD5Sum:
+ 2d063c2d09dcf480382863a8c44f209e              142 Release
+ 0cd21d39515a8482c9996f184b7f1b02              625 main/binary-amd64/Packages
+ 0ca956972236a90dcb3a58b3714ef261              460 main/binary-amd64/Packages.gz
+ 2532de203b606c87ab62057dcf5c3323              625 main/binary-arm64/Packages
+ 0da71fd34d410f140fac5e8e3206a07c              459 main/binary-arm64/Packages.gz
+SHA1:
+ b954a590755f55327620961d27130585fe1edeeb              142 Release
+ c21439cd96f49cd342fac6bb04bbb162a3ebd050              625 main/binary-amd64/Packages
+ e1114f95c18517a501c2e099647c21724fdef386              460 main/binary-amd64/Packages.gz
+ 4d7853c08a56cbd4413cc6f35426b448362b91cd              625 main/binary-arm64/Packages
+ 68c590ad57e105dacf990a80bb7e85b975046a91              459 main/binary-arm64/Packages.gz
+SHA256:
+ 8971e1233539158d258889327f9c480d7abeb8531979425e1fdab528eb4d6d17              142 Release
+ a22689607f341130fdd33576a232f29a9075e2d85fcaa43ddad04356f2a97e75              625 main/binary-amd64/Packages
+ 8beda29e88bded48a58ae5b9c5916bd7778c9639f8a5cb4af3bbdf242d627104              460 main/binary-amd64/Packages.gz
+ be64530aff65f46e5f33f0f90bb0e584f914e812ec3d301e84f0d43cbd0197ef              625 main/binary-arm64/Packages
+ 554c769003741482db4b0187062d657edb2041e571d465b4a114fd9754ea0f41              459 main/binary-arm64/Packages.gz
+SHA512:
+ 35f1d38db4032298064e0ccf3d03f7a7d84d1998a1fbab11d47bc15c91a6bfe5545d5edeef68f04aaf31a1a4e8d5f99fa07a4fa4bdd3452427b44e209eb4b719              142 Release
+ 4b648764b295e8183fc071499ceb253e57cbaca6b8ea192ee9a71c311467c76102f2c203cad3702955f7111a1f08f834abd0bb9589695ba4068e0994563a77e8              625 main/binary-amd64/Packages
+ 5b67aca3e4f94bf4edcec5f2453d49459b2c3160cd23b70f6bc32786ec5f3b0f51f07daee0cf75d80d8d3ae7a481e3e5b19e257579e452e04a60a0daa8421e15              460 main/binary-amd64/Packages.gz
+ a535b4cc7a766d54fabe676ed94539a50e8f11c1533b4261ed82014fa661cd81087f7ce333761264a7acf3ae316d0e7280445ffa4ec2406cf1d515a1c0eee8ac              625 main/binary-arm64/Packages
+ d1b530c8712ad504c38f5d53181a441128d3c5db0318cb4d81c52bc5ca601b517b63a10eca5d9f34d9cdc97ba9c3a223373c5e2edd3e396055d28b9e1b2e6abf              459 main/binary-arm64/Packages.gz

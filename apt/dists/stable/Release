@@ -1,0 +1,31 @@
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Sun, 27 Dec 2026 16:35:45 +0000
+Label: rupu
+Origin: Section9Labs
+Suite: stable
+MD5Sum:
+ a29aa25f15bba1ae08e4375a30f323b9              146 Release
+ 00ff6ced2e324967029e7334d4db4173              613 main/binary-amd64/Packages
+ 85743e1d1bc6e8d92a398e45eefb9f9f              455 main/binary-amd64/Packages.gz
+ 931bc7ad500133c8611d64f65031fecf              613 main/binary-arm64/Packages
+ efd83a54a23d014adaaf91e1c42f7a9d              454 main/binary-arm64/Packages.gz
+SHA1:
+ 709f711d65e520a5c4d4df8c7549e9a8c9fe45b4              146 Release
+ f7eb7af86db7e73b1c68033dcdf6a9c81bd6e78d              613 main/binary-amd64/Packages
+ e3254699bbb4c7f2faa781731be24d851c48cb4b              455 main/binary-amd64/Packages.gz
+ 43cd2c03836e10caace833bd5d3f5a9f5bf2fc26              613 main/binary-arm64/Packages
+ 0ec9062e6205f6a1e6995a2aacfedc3cf354e01b              454 main/binary-arm64/Packages.gz
+SHA256:
+ 22dce50d44042be3080dae0b612eb68e8477e42b210040531d8d77eee6af0664              146 Release
+ 34e193de801744a16e5a862dc8f728911ec4181aa5b48a311200311e884626c5              613 main/binary-amd64/Packages
+ b222689a32a118515caf07781b6966d432ff660b9bdff863bf7daf3af0e78a97              455 main/binary-amd64/Packages.gz
+ 8176560e51b9412c59270cedde9eba93187dcee449fe08c5f54012c5a5f631d9              613 main/binary-arm64/Packages
+ cd64ba4dc5aa89c75f3d62b6bfcf1929c02e4856ac99b43c861c38a02e5674eb              454 main/binary-arm64/Packages.gz
+SHA512:
+ 472336cc20924d00f8f8306703e8d1e337a46327dd1c2e1db68ac16bac458579a1bb95fa7820a794c717e7c0f52a5ab498473237ebb8687c5d04db251391785b              146 Release
+ c138553361b82343907318f6d0f152c69465a1253e0713f22fd1a74962f7a9c2ea5560262d6c252aafba69efa6d8dfc193a22493c18e4555676f50aeca1ff408              613 main/binary-amd64/Packages
+ 9a504671eeaad7dc1037b9bb9ad6f38279c6ee55ea7f93bda3e4e589c842961f06f21979279c2bce0bf74587a4c3252b593f4fa6a51cf1040f8a14eff355be55              455 main/binary-amd64/Packages.gz
+ 8cdfd6cb5933bea710b3f147760842cec1ae2476875a2f5082d27d32ca5c1201f0ab8945c8b9e4b6a26a16bae12ab4d6b765ad0f72e23900a5fdb04283d8df57              613 main/binary-arm64/Packages
+ a1f2f4e53c344481435ed2774260b9bc91b69c7c266ce3a75413ad8a6aca2b9b466ebef3cf5c8ac437c15d829c4a8d8f94b1083b8b760a4d6ae755dd886bb669              454 main/binary-arm64/Packages.gz
